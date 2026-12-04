@@ -22,7 +22,12 @@ Revised a fourth time after the owner's second Codex round (2026-12-04, four fin
 go on all, option (b)): the synthetic buy's coin fee always comes from the order's posted
 `CFEE` (the broker-holding path could absorb external coins), it is stored as the order's
 total and the remainder derived at booking and floored at 0, and the carried allowance is
-never reset. Marked "Codex R2". Choices made here that D23 does not fix
+never reset. Marked "Codex R2".
+Revised a fifth time after the owner's third Codex round (2026-12-04, three findings, owner
+go on all, option (a)): a `CFEE` cannot be attributed to an order (the buy record carries no
+`order_id`), so `repair fills-missing` is narrowed to sell rows and a buy row with missing
+fills gets a manual runbook procedure; the two allowance pools are tracked apart; a flagged
+row's status-only path survives an activities timeout. Marked "Codex R3". Choices made here that D23 does not fix
 are marked **(builder call)**.
 
 ## 1. Scope and intent
@@ -45,8 +50,8 @@ today**, so that 1.6d can switch order writes on without the ledger drifting fro
    order row before booking; the same `fill_id` with different values inside one update is
    `fill_mismatch` (section 5).
 5. **Fills that don't show up:** a fallback read by time and, past 80 s, the self-clearing
-   incident `fills_missing` (section 6.1), and `repair fills-missing` for fills that never
-   appear (section 6.2).
+   incident `fills_missing` (section 6.1), and `repair fills-missing` for a sell whose fills
+   never appear (section 6.2; a buy gets a manual runbook procedure).
 6. **The cash check tolerance** goes from 1 to 2 cents per booked fill (section 5).
 7. **The 1.6a follow-ups** PLAN lists for 1.6b, and M8 (section 7).
 
@@ -133,8 +138,7 @@ or to nearest), the sum of per-fill ceilings is never smaller, so:
 
 The rule is one pure function (`broker/base.py`, **builder call** for its name) taking side,
 qty, price and the `FeeSchedule`; `AlpacaBroker.order_fills` and the ledger's synthetic sell
-fill (6.2) both call it (Fable R2 I6). The only fill outside this rule is 6.2's synthetic buy
-fill, whose coin fee comes from evidence (Codex P1).
+fill (6.2) both call it (Fable R2 I6). There is no synthetic buy fill (6.2, Codex R3).
 
 The quantum is a property of the fee rule, so `FeeSchedule` gains
 `coin_fee_quantum: Decimal | None` (None = fees are exact). `AlpacaBroker` sets `1e-9` for
@@ -195,8 +199,12 @@ So `symbol_dust` gains `rounding_allowance` (Money, not null, default 0):
 - When `_maybe_close` writes a remainder (`position.qty > 0`) to `symbol_dust`, it also adds
   the position's unused allowance (`quantum * n - fee_rounding_qty`). A position that closes
   at 0 carries nothing: its exit sold the broker's whole holding.
-- `_sell` consumes, in order: carried dust, the position's allowance, the symbol's carried
-  allowance (also persisted in `fee_rounding_qty`), then `excess_external`, then `oversell`.
+- `_sell` consumes, in order: carried dust, the position's own allowance, the symbol's
+  carried allowance, then `excess_external`, then `oversell`. **The two pools are tracked
+  apart** (Codex R3 P2): `positions.fee_rounding_qty` records only what the position's own
+  allowance absorbed (so `quantum * n - fee_rounding_qty` never goes negative), and carried
+  use is debited from `symbol_dust.rounding_allowance` directly. `ledger.fee_rounding` logs
+  both parts.
 - `_external_sale` consumes it the same way after the dust (Fable R2 M3), so a holding sold
   as external does not report its last 1e-9 as `external_qty`.
 - **It is never reset** (Codex R2 P2). Every reset rule tried (per fill, on a `filled`
@@ -334,46 +342,51 @@ unsettled order. So a shortfall gets a fallback read and, if it persists, a boun
   anomaly is `oversell`) is enough; the row then books as `excess_external`, settles and
   clears the incident.
 
-### 6.2 `repair fills-missing` (D23, owner 2026-12-04: option Aa)
+### 6.2 `repair fills-missing`, sell rows only (D23, owner 2026-12-04: options Aa, then (a))
 
-If the fills never appear, the row stays unsettled for good: a buy's coins get no stop,
-take-profit or time exit (no journal position) and flatten skips the symbol; a partly filled
-sell classifies as `settling`, so the Position Manager never retries the remainder; the cash
-check stays skipped and after a restart admission never opens (D21 (2)). Selling the coins by
-hand at Alpaca does not settle the row. So the operator gets a command, in the shape of the
-existing ones (core stopped, journal lock, evidence required, `OperatorRepair` audit event,
-conditional write; spec 2026-11-10 5):
+If the fills never appear, the row stays unsettled for good: a partly filled sell classifies
+as `settling`, so the Position Manager never retries the remainder; a buy's coins get no stop,
+take-profit or time exit (no journal position) and flatten skips the symbol; either way the
+cash check stays skipped and after a restart admission never opens (D21 (2)). Selling coins
+by hand at Alpaca does not settle the row.
 
-`autotrader repair fills-missing <row> --evidence "..."`
+**Why sells only** (Codex R3 P1, owner option (a)). Settling a row whose fills are missing
+means booking them from the order status alone. A sell's fee is USD, estimated per 3.2, and
+the cash check bounds any error in it. A buy's fee comes out of the coins, and it cannot be
+known: no padding bounds it (Alpaca's per-fill rounding can in the worst case approach the
+whole qty), the broker holding cannot give it (an empty journal does not prove an empty
+broker, D21 (8)), and a posted `CFEE` cannot be tied to the order (the recorded buy `CFEE`
+carries symbol, price, qty and timestamps but no `order_id`, and its `date` is not the
+trade date; two buys of a symbol are indistinguishable). A wrong coin fee settles the journal
+above the broker, which keeps admission closed. So:
 
-`autotrader repair fills-missing <row> --evidence "..." [--coin-fee <qty>]`
+- **A buy row** stays a `fills_missing` incident. The runbook gives the manual procedure:
+  investigate the order and its activities at Alpaca, book its fills by hand with the core
+  stopped (SQL), with the coin fee from a `CFEE` the operator has tied to this order, then
+  restart. Until then its coins are unmanaged and its symbol blocked. The event needs Alpaca
+  to omit the fills from both the `order_id` read and the time read; 1.6d's paper tests show
+  whether it occurs. A buy repair command can return before live if it does (PLAN 1.6 row).
+- **A sell row** gets the command below.
 
-- **Preconditions:** the row's incident is `fills_missing`, it is unsettled, and a fresh
-  `get_order` of its broker id (bound to the CLI's broker, as `repair link`'s lookup) is final
-  with `filled_qty > 0` and an `avg_fill_price`. A row already flagged may be flagged again:
-  the new evidence replaces the old (the way out of a wrong `--coin-fee`).
-- **A buy needs `--coin-fee`** (Codex P1, owner option (b), 2026-12-04): the order's **total**
-  coin fee from Alpaca's posted `CFEE` activity (the sum of its records). No padding can bound
-  the synthetic fill's fee: without the number of real fills, Alpaca's per-fill rounding can
-  in the worst case approach the whole qty. Nor can the broker holding (Codex R2 P1): an empty
-  journal does not mean an empty broker (D21 (8) and the flatten runbook allow external
-  holdings), so a fee derived from the holding could silently absorb external coins into the
-  managed position. Until the `CFEE` posts the row stays an incident and its coins stay
-  unmanaged (runbook: what to watch, and that selling them by hand at Alpaca does not settle
-  the row). The command refuses `--coin-fee` on a sell, requires it on a buy, and refuses a
-  negative value or one above `filled_qty`.
-- A **sell** row needs no coin fee; its USD fee is estimated per 3.2 (see below).
+`autotrader repair fills-missing <row> --evidence "..."`, in the shape of the existing repairs
+(core stopped, journal lock, evidence required, `OperatorRepair` audit event, conditional
+write; spec 2026-11-10 5):
+
+- **Preconditions:** the row is a sell, its incident is `fills_missing`, it is unsettled, and
+  a fresh `get_order` of its broker id (bound to the CLI's broker, as `repair link`'s lookup)
+  is final with `filled_qty > 0` and an `avg_fill_price`. A buy row is refused with a pointer
+  to the runbook procedure.
 - **Write:** the command does not book (repairs never touch fills or positions, as today). It
-  flags the row: new columns `orders.fills_override` (bool, default false) and
-  `orders.override_coin_fee` (Money, nullable; the order's **total** coin fee for a buy, NULL
-  for a sell), with the `filled_qty`, `avg_fill_price` and `--coin-fee` stored in the audit
-  event as evidence.
-- **Booking, in the ledger** (Fable R2 I4). The engine reads the row as in 6.1 and passes the
-  status's `avg_fill_price` in `OrderUpdate`. **For a flagged row a failing `order_fills`
-  does not fail the row** (Codex P2): the operator authorised booking from the order
-  status, so the engine passes the status with no fills, and `_book` computes the synthetic
-  fill against the fills already **booked** (kept as they are). A failing `get_order` still
-  fails the row (the status is the evidence the synthetic fill is built from). `_book` reads `fills_override` in its own
+  flags the row: new column `orders.fills_override` (bool, default false), with the
+  `filled_qty` and `avg_fill_price` it read stored in the audit event as evidence.
+- **Reading a flagged row** (Codex P2, R3 P2). The engine reads it as in 6.1 and passes the
+  status's `avg_fill_price` in `OrderUpdate`. `_read_order` resolves the symbol's asset rules
+  **before** the activities read, and for a flagged row a failing `order_fills`, **error or
+  timeout**, does not fail the row: the operator authorised booking from the order status,
+  so the engine passes the status with no fills and `_book` builds the synthetic fill against
+  the fills already **booked** (kept as they are). A failing `get_order` still fails the row
+  (the status is the evidence).
+- **Booking, in the ledger** (Fable R2 I4). `_book` reads `fills_override` in its own
   transaction (as it reads `incident`) and, after booking the real fills it was given, if
   `u.status` is final and `u.filled_qty > applied` (`applied` = booked + new, exact), adds
   **one synthetic fill**:
@@ -383,25 +396,15 @@ conditional write; spec 2026-11-10 5):
     quantized to 1e-12 (the journal's precision, as `_reprice`); if that is not positive
     (Alpaca's rounded average, amplified by `filled_qty / qty`, can make it so for a small
     shortfall), `avg_fill_price` itself, with a `ledger.override_price_fallback` warning;
-  - `ts` = the row's `submitted_at` (Fable R2 I6): IOC entries and market exits fill within
-    seconds of it, and it sets `opened_at`, so an overdue time exit fires at once rather
-    than late;
-  - fee: for a buy, derived **at booking** from the stored total (Codex R2 P1):
-    `Fs = max(0, override_coin_fee - Fb)`, where `Fb` is the coin fee of every fill booked on
-    the row **including the real fills booked in this same unit**. So real fills that arrive
-    after the repair, all or some, change `Fb` and the remainder follows; nothing goes
-    stale. The floor at 0: our per-fill estimates round up each, so `Fb` can exceed the
-    total of a once-per-order rounder (two fills estimated 4 + 4 quanta, `CFEE` 7); the
-    over-estimate left in the journal is at most one quantum per booked fill, keeps the
-    journal at or below the broker, and the allowance absorbs it on the exit. `Fs > S` (the
-    remaining qty) means the evidence contradicts the order: `invalid_fill` (manual pause);
-    the operator re-runs the command with the corrected `--coin-fee`. `fee_estimated` False
-    (it rests on evidence); the fill counts once in the allowance `n`.
-  - fee for a sell: the shared fee function (3.2), `fee_estimated` True; it can
-    under-estimate Alpaca's per-fill fees by a few cents, so one `CashDiscrepancy` pause is
-    possible after the repair (runbook).
-  The row then settles and the incident clears (6.1). If the real fills have appeared
-  meanwhile, `u.filled_qty == applied` and no synthetic fill is added.
+  - `ts` = the row's `submitted_at` (Fable R2 I6): market exits fill within seconds of it;
+    it orders the fill among the symbol's bookings and can set the position's `closed_at`;
+  - fee: the shared fee function (3.2), `fee_estimated` True. It can under-estimate Alpaca's
+    per-fill fees by a few cents, so one `CashDiscrepancy` pause is possible after the repair
+    (runbook).
+  The fill goes through `_sell` like any sell fill: if it exceeds position + dust +
+  allowances it is an `oversell`, which `repair oversell` accepts (6.1). The row then
+  settles and the incident clears (6.1). If the real fills have appeared meanwhile,
+  `u.filled_qty == applied` and no synthetic fill is added.
 - **A settled row is never read again** (Fable R2 I1): the sync reads only unsettled rows
   (`repo.unsettled_orders`). Real fills that become visible later are not seen; the synthetic
   fill stands and nothing double counts. Differences between the synthetic fill and the real
@@ -412,9 +415,9 @@ conditional write; spec 2026-11-10 5):
   transaction, a **settled** row that holds an `override:` fill drops such an update
   (`ledger.late_fill_after_override` warning, outcome `noop`) instead of raising
   `fill_after_settle`; every other settled row keeps the anomaly.
-- The runbook gets the procedure: check the order and its activities at Alpaca, then run the
-  command; the possible single cash-check pause after a synthetic sell; that late real fills
-  are not booked.
+- The runbook gets both procedures (sell: check the order and its activities at Alpaca, then
+  run the command; the possible single cash-check pause; late real fills are not booked. Buy:
+  the manual procedure above).
 
 This is separate from 1.6d's I1 precondition (a linked row whose `get_order` keeps failing
 deterministically), which 1.6d still decides.
@@ -470,7 +473,8 @@ built for both outcomes.
   dust + quantum books with no `oversell`, also when its first fill empties the dust; it is
   never reset: a filled sell while another sell reserves the rest, and an external sell
   cancelled after selling exactly the dust, both keep it (regressions, Codex P2 / R2 P2); an
-  external sale consumes it; a close at 0 carries nothing.
+  external sale consumes it; a close at 0 carries nothing; a multi-fill exit that uses the
+  own and the carried pool books both without a negative own allowance (Codex R3 P2).
 - Fills that don't show up: the time read filters before it validates (a foreign malformed
   activity is ignored, a malformed match fails), caps at 3 pages and merges; a final shortfall
   is a candidate, a caught-up row is not, and `fills_missing` is emitted 80 s after
@@ -482,25 +486,24 @@ built for both outcomes.
   and is never a type (b) candidate; it books when its fills appear and the settling unit
   clears the incident; `repair link`/`not-submitted` refuse it, `repair oversell` accepts it
   after an `oversell` anomaly and the row settles; entries on other symbols are not blocked.
-- `repair fills-missing`: each refused precondition (`--coin-fee` missing on a buy, given on
-  a sell, negative, above `filled_qty`); re-flagging replaces the evidence; the flag and audit
-  event; the synthetic fill built in `_book` (qty from the booked total, also when a booked
-  fill is missing from the read; price, its 1e-12 quantization and the non-positive fallback;
-  `ts`); its coin fee from the stored total minus all booked fees, also when some or all real
-  fills arrive after the repair (partial arrival books and settles, Codex R2); the floor at 0
-  under order-level rounding (fills 1,201 + 1,201 booked at 4 + 4 quanta, 100 missing,
-  `CFEE` 7 quanta: `Fs` 0, journal <= broker, the exit books with no `oversell`); `Fs > S` is
-  `invalid_fill`; a flagged row whose `order_fills` starts failing after the incident opened
-  still books and settles, a failing `get_order` does not; no synthetic fill when the real
-  ones appeared; a settled row is not read again; the interleaving: one pass settles with
-  the override while another's update with real fills reaches `_book` afterwards and is a
-  `noop`, while an ordinary settled row keeps `fill_after_settle`.
+- `repair fills-missing`: each refused precondition (a buy row refused with the runbook
+  pointer, a non-`fills_missing` row, a non-final or zero-fill status); the flag and audit
+  event; the synthetic sell fill built in `_book` (qty from the booked total, also when a
+  booked fill is missing from the read; price, its 1e-12 quantization and the non-positive
+  fallback; `ts`; fee per 3.2); partial or full arrival of real fills after the repair books
+  and settles; a synthetic fill beyond position + dust + allowances is `oversell` and
+  `repair oversell` then settles it; a flagged row whose `order_fills` starts failing after
+  the incident opened, by an immediate `BrokerError` and by a hang until the deadline, still
+  books and settles (rules resolved first), a failing `get_order` does not; no synthetic fill
+  when the real ones appeared; a settled row is not read again; the interleaving: one pass
+  settles with the override while another's update with real fills reaches `_book`
+  afterwards and is a `noop`, while an ordinary settled row keeps `fill_after_settle`.
 - Cash check: a single-fill sell off by 1.9 cents is `ok`, 2.1 cents is `discrepancy`;
   n fills scale the tolerance.
 - Ledger hardening: each `invalid_fill` case, the in-update duplicate `fill_mismatch`, a
   zero-qty fill no longer reaches `_reprice`.
 - Migration up/down for `positions.fee_rounding_qty`, `symbol_dust.rounding_allowance`,
-  `fills.fee_estimated`, `orders.fills_override`, `orders.override_coin_fee`.
+  `fills.fee_estimated`, `orders.fills_override`.
 - `risk/` stays at 100 % branch coverage.
 
 ## 10. Docs aligned in the implementation PR
@@ -534,11 +537,10 @@ in `ledger.py` `_book`, the incident skip in `engine.py` `_read`; Fable R2 M7).
 8. `order_fills(order_id, *, since, filled_qty)`; the incident-cleared event's name is left
    to the builder.
 9. A `fills_missing` row is re-read at most every 30 s while the incident is open.
-10. `repair fills-missing` flags the row (`orders.fills_override`); the ledger builds the one
-    synthetic fill (`override:<broker id>`) in `_book` on the next pass, so repairs still
-    never touch fills or positions.
-11. The synthetic fill's `ts` is the row's `submitted_at`; a buy's total coin fee is stored
-    on the row (`orders.override_coin_fee`) and the remainder derived at booking.
+10. `repair fills-missing` (sell rows only) flags the row (`orders.fills_override`); the
+    ledger builds the one synthetic fill (`override:<broker id>`) in `_book` on the next
+    pass, so repairs still never touch fills or positions.
+11. The synthetic fill's `ts` is the row's `submitted_at`.
 12. The `fills_missing` bound is anchored on `submitted_at`, not an in-memory clock.
 
 Owner decisions (D23, 2026-12-04): fee source option A; missing fills option 1a (fallback
@@ -546,4 +548,5 @@ read, `fills_missing` at 80 s); cash tolerance 2 cents per fill; after the Fable
 repair command for `fills_missing` (Aa), partial-IOC and multi-fill evidence deferred to 1.6d
 paper acceptance (Ba); after the Codex review: the synthetic buy coin fee from the broker
 holding when exact, else from `--coin-fee` (option (a)); after the second Codex round:
-always from `--coin-fee`, the order's posted `CFEE` (option (b)).
+always from `--coin-fee`, the order's posted `CFEE` (option (b)); after the third Codex
+round: the repair covers sell rows only, a buy row gets a manual runbook procedure (a).
