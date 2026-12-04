@@ -3,7 +3,11 @@
 Date: 2026-12-04. Status: owner decisions in chat 2026-12-04 (fee source option A; missing
 fills option 1a; cash tolerance 2 cents per fill), recorded as PLAN D23; this written spec is
 in review. Revised before review after a cold builder check (dust before the rounding
-allowance, estimated fees not re-compared, missing fills, cash tolerance). Choices made here that D23 does not fix
+allowance, estimated fees not re-compared, missing fills, cash tolerance), and after a Fable
+review of PR #45 (2026-12-04, verdict "approve with changes"; owner go on all fixes and on
+options Aa and Ba): the `fills_missing` path specified end to end with a repair command
+(6.1, 6.2), allowance carried with dust (4.1), the time read filters before it validates
+(6.1), a slower re-read cadence for short rows, and the minor fixes. Marked "Fable". Choices made here that D23 does not fix
 are marked **(builder call)**.
 
 ## 1. Scope and intent
@@ -26,7 +30,8 @@ today**, so that 1.6d can switch order writes on without the ledger drifting fro
    order row before booking; the same `fill_id` with different values inside one update is
    `fill_mismatch` (section 5).
 5. **Fills that don't show up:** a fallback read by time and, past 80 s, the self-clearing
-   incident `fills_missing` (section 6.1).
+   incident `fills_missing` (section 6.1), and `repair fills-missing` for fills that never
+   appear (section 6.2).
 6. **The cash check tolerance** goes from 1 to 2 cents per booked fill (section 5).
 7. **The 1.6a follow-ups** PLAN lists for 1.6b, and M8 (section 7).
 
@@ -74,13 +79,14 @@ From Alpaca's API reference (read 2026-12-04) and the recorded paper payloads
   `side`, `symbol` (`BTC/USD`, with slash, in both paper samples), `transaction_time`, `type`
   (`fill`/`partial_fill`), `cum_qty`, `leaves_qty`, `order_status`, `swap_rate`.
 - **It carries no fee.** The fee is a separate `CFEE` activity (buy: coin `qty`, rounded up
-  to 1e-9; sell: USD `net_amount`, rounded to a cent; one record per order in both samples,
-  each order had one fill), posted later.
+  to 1e-9; sell: USD `net_amount`, 0.0243 rounded **up** to 0.03 in the one sample; one
+  record per order in both samples, each order had one fill), posted later.
 
 Not verified yet, checked by the read-only probe (section 8): the `order_id` filter on
 paper, `page_token` paging with `asc`, and that a `FILL` symbol never comes without the slash.
 Whether Alpaca charges the coin fee per fill or per order is not observable on paper without
-a multi-fill order and is **not needed** (3.2).
+a multi-fill order and is **not needed** (3.2). Whether the `order_id` filter returns the fills
+of a partly filled, then cancelled IOC order is open as well (section 8, owner option Ba).
 
 ### 3.2 The fee rule (D23, option A)
 
@@ -156,6 +162,25 @@ they get the same allowance. An `external` sell without a journal position has n
 Admission's holdings check (D21 (8)) is unchanged: it allows a broker holding larger than the
 journal, which is the only deviation 3.2 permits.
 
+### 4.1 Unused allowance carried with dust (Fable 3)
+
+A position that closes with dust leaves its remainder in `symbol_dust`, but the broker may
+hold up to the position's unused allowance more (for example a two-fill IOC entry that fills
+below `min_qty` while Alpaca rounds the fee once per order). The next position's exit sells
+`qty_available`, so its excess is dust plus that quantum, which its own allowance does not
+cover: a false `oversell` and a manual pause.
+
+So `symbol_dust` gains `rounding_allowance` (Money, not null, default 0):
+
+- When `_maybe_close` writes a remainder (`position.qty > 0`) to `symbol_dust`, it also adds
+  the position's unused allowance (`quantum * n - fee_rounding_qty`). A position that closes
+  at 0 carries nothing: its exit sold the broker's whole holding.
+- `_sell` consumes, in order: carried dust, the position's allowance, the symbol's carried
+  allowance (also persisted in `fee_rounding_qty`), then `excess_external`, then `oversell`.
+- When a sell or an external sale empties `symbol_dust.qty`, `rounding_allowance` goes to 0:
+  the coins it could stand for are gone, so it cannot grow across trades.
+- The holdings check does not count it: it is a bound, not a holding.
+
 ## 5. Ledger hardening (1.5b review)
 
 `_book` validates every fill of an update before booking any of them; a failure rolls back
@@ -163,7 +188,8 @@ the update as an anomaly (manual pause, as for the existing kinds):
 
 - `fill.order_id` equals the row's broker order id, `fill.symbol` equals `order.symbol`,
   `fill.side` equals `order.side`;
-- `qty > 0`, `price > 0`, `fee >= 0`, and for a `base` fee `fee < qty`.
+- `qty > 0`, `price > 0`, `fee >= 0`, and for a `base` fee `fee <= qty` (Fable 6: a 1e-9
+  fill has a 1e-9 fee).
 
 A failure is the new anomaly kind **`invalid_fill`** **(builder call: it is a broker data
 contradiction, not a difference from a booked fill, so `fill_mismatch` would mislead the
@@ -187,7 +213,8 @@ any movement like the unexplained -19.84 USD (`docs/alpaca-notes.md`).
 booked, the recomputed fee of an already booked fill would differ and `_same` would call it
 `fill_mismatch`. So `Fill` gains `fee_estimated: bool` (Alpaca True, SimBroker False), and for
 an estimated fee `_same` compares everything but the fee; the booked row keeps its first fee
-**(builder call)**. Reconciling it with the posted `CFEE` is WP 3.1.
+**(builder call)**. Reconciling it with the posted `CFEE` is WP 3.1, so the flag is persisted
+too: `fills.fee_estimated` (bool, not null, default false, same migration; Fable 11).
 
 `AlpacaBroker.order_fills` already refuses malformed data (section 6), so these checks are the
 ledger's own line of defence, independent of the broker, and tested with SimBroker fills.
@@ -198,16 +225,23 @@ ledger's own line of defence, independent of the broker, and tested with SimBrok
   `page_token=<last id>` until a page has fewer than 100 entries. At most 10 pages (1,000
   fills); more raises `BrokerError` **(builder call: our orders are at most a few hundred
   dollars; an order with more fills is not ours to guess about)**. All pages run inside the
-  caller's deadline (the engine's `_within`); the transport and its error contract are 1.6a's.
+  caller's deadline (the engine's `_within`, which in `check()` is the entry's own budget);
+  the transport and its error contract are 1.6a's.
 - `_check_order_id(order_id)` before the request (it goes into a query string).
 - Each activity must be a JSON object with `activity_type` `FILL`, `order_id` equal to the
   requested id (case-insensitive hex, as `get_order`), `side` `buy`/`sell` (`sell_short` is an
   error), positive plain-decimal `qty` and `price`, an aware `transaction_time`, an `id` that
   matches `^\d{17}::<uuid>$` and fits `fills.broker_fill_id` (64 chars). Anything else raises
   `BrokerError` with the field shown through `diag`, never mapped to a default (D22).
+- `Fill.order_id` is the **requested** id, not the response's spelling (Fable 7: the id
+  compare ignores hex case, the ledger's identity check does not).
 - `symbol` goes through `_safe_symbol` (accepts `BTC/USD` and `BTCUSD`).
 - Duplicate ids across pages: identical copies collapse; different ones raise `BrokerError`.
-- `ts` is `transaction_time`; `fee`/`fee_asset` per 3.2.
+- `ts` is `transaction_time`; `fee`/`fee_asset` per 3.2, `fee_estimated` True.
+- A deterministically failing `order_fills` (a malformed activity of our own, the page cap)
+  puts the row in `failed` every pass, which rejects entries on every symbol, like a failing
+  `get_order` today. Its typed error and bounded path join 1.6d's I1 precondition (Fable 4).
+
 ### 6.1 Fills that don't show up (D23, owner 2026-12-04: option 1a)
 
 Alpaca documents the `order_id` filter as returning the fills of a "completely filled
@@ -220,27 +254,73 @@ unsettled order. So a shortfall gets a fallback read and, if it persists, a boun
   `submitted_at`, `filled_qty` the status just read. SimBroker ignores both **(builder call:
   the broker cannot know either without another read)**.
 - **Fallback read.** If the `order_id` read sums to less than `filled_qty`, `AlpacaBroker`
-  reads the account's `FILL` activities by time (`after = since - 60 s`, since `after`'s
-  inclusivity and clock skew are unknown; `direction=asc`, the same paging and 10-page cap),
-  keeps those whose `order_id` matches, and merges them with the first read by `id`
-  (identical copies collapse; different values raise `BrokerError`). Every activity of the
-  time read is validated as in section 6 before filtering, so a malformed foreign fill fails
-  the read rather than being skipped.
-- **Shortfall clock.** The engine starts a per-row clock when a final status reports more
-  `filled_qty` than the fills read return in total (booked ones included), and clears it when
-  they catch up. The clock is in memory and restarts with the process **(builder call: a
-  restart delays the alert, it never hides the shortfall)**. While it runs, a rate-limited
-  `risk.fills_pending` warning names the row.
-- **Incident.** At `order_resolution_timeout_s` (80 s) the resolver emits the incident
-  `fills_missing` for the row: `risk.order_incident_open` reminders, and the row blocks
-  entries on its own symbol (D20 (5)). Entries on other symbols go on: a lagging row blocks
-  only its own symbol, as unsettled rows do today.
+  reads the account's `FILL` activities by time: `after = since - CREATED_AT_SKEW` (the
+  resolver's 5 min, `risk/resolve.py`; `after`'s inclusivity and our clock's skew are
+  unknown; Fable 8), `direction=asc`, at most **3 pages** (Fable 9: it runs inside an entry's
+  budget; more raises `BrokerError`). **It filters before it validates** (Fable 4): an entry
+  must be a JSON object with a string `order_id`; only those whose `order_id` matches are
+  validated as in section 6, so an unrelated activity (another symbol, an equity fill,
+  `sell_short`) cannot fail the read. The matches merge with the first read by `id`
+  (identical copies collapse; different values raise `BrokerError`).
+- **Shortfall clock.** After a row's read, the engine compares a final status's `filled_qty`
+  with the total of the fills read (booked ones included). Short: a per-row clock starts (or
+  keeps running); caught up: it clears. The clock is in memory and restarts with the process
+  **(builder call: a restart delays the alert, it never hides the shortfall)**. While it
+  runs, a rate-limited `risk.fills_pending` warning names the row.
+- **Incident.** At `order_resolution_timeout_s` (80 s) the engine adds an `OrderResolution`
+  (`action="incident"`, `reason="fills_missing"`, `broker_order_id` = the row's) to the sync
+  result. `Ledger._incident` gets a **third guard** for this reason: `incident IS NULL`,
+  `settled_at IS NULL`, `broker_order_id` = the decision's, `status` final (the type (a) and
+  type (b) guards match neither a linked final row nor an in-memory clock). The row blocks
+  entries on its own symbol (D20 (5)); entries on other symbols go on, as for any unsettled
+  row. `risk.order_incident_open` reminds every 60 s.
+- **It is still read.** `_read` skips incident rows before any broker call today; a
+  `fills_missing` row is the exception: it is read like a linked row (`get_order`, then
+  `order_fills`) but at most every **30 s** while the incident is open **(builder call;
+  Fable 5: a short row read every 2 s costs about 90 requests/min against Alpaca's 200/min)**,
+  and it stays in `read.incidents` so its symbol stays blocked. Until the bound it is read
+  every pass like any unsettled row. 1.6d's request-rate measurement includes one
+  `fills_missing` row.
+- **Its reads fail:** the row lands in `failed` as any linked row whose read fails. It
+  already has an incident, so the type (b) clock does not start (`start_clock` refuses
+  incident rows); this joins 1.6d's I1 precondition.
 - **It clears itself.** Unlike the other reasons, `_book` does not defer a `fills_missing`
   row: when the fills become visible they are booked, and the unit that settles the row also
-  clears the incident (its own event, **builder call** for the name). `repair link`,
-  `repair not-submitted` and `repair oversell` refuse it. No repair command is added; the
-  runbook says what to check in the Alpaca activities and to contact Alpaca if the fills
-  never appear (as for `unknown_status`, D22 (7)).
+  clears `incident` and `incident_at` and publishes an `OrderIncidentCleared` event **(builder
+  call for the name)**. The ledger module docstring ("only an operator repair clears it") and
+  D20 (10) get a dated note: a `fills_missing` row books and clears itself.
+- `repair link`, `repair not-submitted` and `repair oversell` refuse it.
+
+### 6.2 `repair fills-missing` (D23, owner 2026-12-04: option Aa)
+
+If the fills never appear, the row stays unsettled for good: a buy's coins get no stop,
+take-profit or time exit (no journal position) and flatten skips the symbol; a partly filled
+sell classifies as `settling`, so the Position Manager never retries the remainder; the cash
+check stays skipped and after a restart admission never opens (D21 (2)). Selling the coins by
+hand at Alpaca does not settle the row. So the operator gets a command, in the shape of the
+existing ones (core stopped, journal lock, evidence required, `OperatorRepair` audit event,
+conditional write; spec 2026-11-10 5):
+
+`autotrader repair fills-missing <row> --evidence "..."`
+
+- **Preconditions:** the row's incident is `fills_missing`, it is unsettled, and a fresh
+  `get_order` of its broker id (bound to the CLI's broker, as `repair link`'s lookup) is final
+  with `filled_qty > 0` and an `avg_fill_price`.
+- **Write:** the command does not book (repairs never touch fills or positions, as today). It
+  flags the row: new column `orders.fills_override` (bool, default false), set with the
+  `filled_qty` and `avg_fill_price` it read stored in the audit event as evidence.
+- **Booking:** on the next pass the engine reads the row as in 6.1. If the broker's fills
+  still fall short, it adds **one synthetic fill** for the shortfall: `fill_id`
+  `override:<broker order id>`, qty = `filled_qty` - the fills read, price such that all fills
+  together reach `filled_qty * avg_fill_price` (quantized to the price's precision; it must
+  be positive or the row stays an incident and logs why), fee per 3.2, `fee_estimated` True.
+  The ledger books it like any fill, the row settles and the incident clears (6.1). If the
+  real fills have appeared meanwhile, no synthetic fill is added.
+- **Real fills arriving later** hit the existing `fill_after_settle` anomaly (manual pause):
+  the synthetic fill and the real ones would double count, and the operator investigates.
+  Fails closed.
+- The runbook gets the procedure: check the order and its activities at Alpaca, then run the
+  command; what `fill_after_settle` afterwards means.
 
 This is separate from 1.6d's I1 precondition (a linked row whose `get_order` keeps failing
 deterministically), which 1.6d still decides.
@@ -274,35 +354,56 @@ sanitized fixture under `tests/fixtures/alpaca/`:
 Results are recorded in `docs/alpaca-notes.md` as a dated, bounded observation. If a result
 contradicts section 6, the spec is revised before the plan.
 
+**Not covered by this probe (owner option Ba, 2026-12-04):** a partly filled, then cancelled
+IOC order (does the `order_id` filter return its fills?) and a multi-fill order (does Alpaca
+round the coin fee per fill or per order?). Both need real orders. They are recorded as open in
+`docs/alpaca-notes.md` and become 1.6d paper acceptance tests, where writes are enabled anyway.
+1.6b's design does not depend on either answer: the fallback read and the per-fill ceiling are
+built for both outcomes.
+
 ## 9. Tests
 
 - `order_fills` against recorded payloads (the existing fixtures and the probe's): mapping,
   fee rule per side and tier, paging (multi-page, exact multiples of 100, the 10-page cap),
-  every refusal in section 6.
+  every refusal in section 6; `Fill.order_id` is the requested id.
 - Fee bound properties (hypothesis): for any split of a buy into fills, the sum of per-fill
   ceilings >= the per-order ceiling and < it + `n * 1e-9`.
 - Ledger: an exit selling `journal qty + k * 1e-9` books with `fee_rounding_qty`, closes,
   and the cash/P&L match; `k > n` (beyond the allowance, no dust) is `oversell`; allowance
   dust then allowance then external in that order, and a symbol with carried dust passes the
   holdings check after its exit; SimBroker (quantum None) stays strict.
-- Fills that don't show up: the fallback read merges and validates; the clock starts on a
-  final shortfall, clears on catch-up, and emits `fills_missing` at 80 s; a `fills_missing`
-  row books when its fills appear and the settling unit clears the incident; the repair
-  commands refuse it; entries on other symbols are not blocked.
+- Carried allowance (4.1): a dust close carries the unused allowance; the next exit's
+  dust + quantum books with no `oversell`; emptying `symbol_dust` resets it; a close at 0
+  carries nothing.
+- Fills that don't show up: the time read filters before it validates (a foreign malformed
+  activity is ignored, a malformed match fails), caps at 3 pages and merges; the clock starts
+  on a final shortfall, clears on catch-up, and emits `fills_missing` at 80 s; the third
+  incident guard (and that it refuses a non-final or re-linked row); the row is re-read at
+  most every 30 s while open and stays blocking; it books when its fills appear and the
+  settling unit clears the incident; the existing repair commands refuse it; entries on
+  other symbols are not blocked.
+- `repair fills-missing`: each refused precondition; the flag and audit event; the synthetic
+  fill's qty and price (one and several real fills already read); no synthetic fill when the
+  real ones appeared; a real fill after settlement is `fill_after_settle`.
 - Cash check: a single-fill sell off by 1.9 cents is `ok`, 2.1 cents is `discrepancy`;
   n fills scale the tolerance.
 - Ledger hardening: each `invalid_fill` case, the in-update duplicate `fill_mismatch`, a
   zero-qty fill no longer reaches `_reprice`.
-- Migration up/down for `positions.fee_rounding_qty`.
+- Migration up/down for `positions.fee_rounding_qty`, `symbol_dust.rounding_allowance`,
+  `fills.fee_estimated`, `orders.fills_override`.
 - `risk/` stays at 100 % branch coverage.
 
 ## 10. Docs aligned in the implementation PR
 
-PLAN (1.6 row, state line, D23 dated notes), `docs/alpaca-notes.md` (probe, fee rule,
-G10 consequence 3 now implemented as an upper-bound estimate), `docs/runbook.md`
-(`invalid_fill`, `ledger.fee_rounding`, `risk.fills_pending`, the `fills_missing` incident, the
-2-cent cash tolerance), the 1.5b spec's 1.6 note
-(section 4.4) via a dated note, code comments that say `order_fills` lands in 1.6b.
+PLAN (1.6 row, state line, D23 dated notes, a dated note on D20 (10): a `fills_missing` row
+books and clears itself; the 1.6d list gains the partial-IOC and multi-fill paper tests, a
+deterministically failing `order_fills` under I1, and a `fills_missing` row in the rate
+measurement), `docs/alpaca-notes.md` (probe, fee rule, G10 consequence 3 now implemented as
+an upper-bound estimate, the two open questions of section 8), `docs/runbook.md`
+(`invalid_fill`, `ledger.fee_rounding`, `risk.fills_pending`, the `fills_missing` incident and
+`repair fills-missing`, the 2-cent cash tolerance), the ledger and repair module docstrings,
+the 1.5b spec's 1.6 note (section 4.4) via a dated note, code comments that say `order_fills`
+lands in 1.6b.
 
 ## 11. Calls made in this spec (for the owner's review)
 
@@ -310,13 +411,22 @@ G10 consequence 3 now implemented as an upper-bound estimate), `docs/runbook.md`
 2. `FeeSchedule.coin_fee_quantum` (Alpaca 1e-9, SimBroker None) carries the bound;
    `OrderUpdate.fee_quantum` hands it to the ledger.
 3. Allowance per position = quantum x booked base-fee buy fills, applied after carried dust
-   (revised after the builder check); absorbed qty in `positions.fee_rounding_qty`.
-4. `Fill.fee_estimated`; an estimated fee is not compared on re-read.
+   (revised after the builder check); absorbed qty in `positions.fee_rounding_qty`; the
+   unused part carried with dust in `symbol_dust.rounding_allowance` (Fable).
+4. `Fill.fee_estimated`, persisted as `fills.fee_estimated`; an estimated fee is not
+   compared on re-read.
 5. New anomaly kind `invalid_fill`.
-6. `order_fills` caps at 10 pages (also for the time read).
+6. `order_fills` caps at 10 pages, the time read at 3; the time read starts 5 min
+   (`CREATED_AT_SKEW`) before `submitted_at`.
 7. M8 is done here, not in 1.6d.
 8. `order_fills(order_id, *, since, filled_qty)`; the shortfall clock is in memory; the
    incident-cleared event's name is left to the builder.
+9. A `fills_missing` row is re-read at most every 30 s while the incident is open.
+10. `repair fills-missing` flags the row (`orders.fills_override`); the engine adds the one
+    synthetic fill (`override:<broker id>`) on the next pass, so repairs still never touch
+    fills or positions.
 
 Owner decisions (D23, 2026-12-04): fee source option A; missing fills option 1a (fallback
-read, `fills_missing` at 80 s); cash tolerance 2 cents per fill.
+read, `fills_missing` at 80 s); cash tolerance 2 cents per fill; after the Fable review: a
+repair command for `fills_missing` (Aa), partial-IOC and multi-fill evidence deferred to 1.6d
+paper acceptance (Ba).
