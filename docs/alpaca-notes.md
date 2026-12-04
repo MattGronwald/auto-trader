@@ -163,6 +163,25 @@ Two owner-run probe runs against the paper trading API, plain HTTP with 3 s conn
 - **Status codes, not body codes, carry the meaning.** 403 and 422 on submit were refusals (no order created). 404 means unknown. Cancel is idempotent for a cancelled order (204) but not for a filled one (422).
 - **Visibility within 0.3 s is three samples, not a guarantee.** The 60 s `order_visibility_allowance_s` stays an operational bound.
 
+## Fill activities probe (WP 1.6b, 2026-12-04, paper, read-only)
+
+Spec `docs/superpowers/specs/2026-12-04-alpaca-fills-ledger-design.md` section 8. GET requests only (60, all 200), no orders. The account's history: the two fee-check orders and the 1.6a probe orders, 17 closed orders with fills, 18 `FILL` activities. Raw responses (ids replaced): `tests/fixtures/alpaca/fills_probe_20261204.json`.
+
+| Probe | Observed |
+|---|---|
+| `GET /account/activities/FILL?order_id=<id>` | For each of the 17 orders: only that order's fills (no foreign activity), summing exactly to the order's `filled_qty`. |
+| Multi-fill order | One: a ~$15 BTC/USD market sell (one of the 1.6a probe orders) filled in two executions 13 µs apart, `type` `partial_fill` then `fill`, `cum_qty` / `leaves_qty` consistent. The `order_id` filter returned both. |
+| Paging, `page_size=1`, `direction=asc`, `page_token` = last id | 18 activities, no repeats, same ids in the same order as one `page_size=100` page; an empty page at the end. |
+| Symbols, ids | Every `FILL` symbol has the slash (`BTC/USD`, `ETH/USD`, `SOL/USD`); every id matches `^\d{17}::<uuid>$`, at most 55 chars. Keys: `activity_type`, `cum_qty`, `id`, `leaves_qty`, `order_id`, `order_status`, `price`, `qty`, `side`, `swap_rate`, `symbol`, `transaction_time`, `type`. No fee field. |
+| Time read (`after` = order `created_at` - 5 min, no `order_id`) | For each order, the activities with its `order_id` were exactly those of the `order_id` read. |
+| `after` / `until` precision | `after` = an activity's exact `transaction_time` (microseconds) **excluded** it; `after` = the same time truncated to the second included it. `until` = the exact time excluded it. Both bounds behave as strict at microsecond precision in this sample. |
+| `CFEE` | 18 records: 7 coin records (symbol `BTCUSD`/`ETHUSD`/`SOLUSD`, `qty`, `price`, `net_amount` 0) for the 7 buy fills, each **equal** to `ceil(qty x 25 bps, 1e-9)` of its fill; 11 USD records (no symbol, no qty) for 12 sell fills, summing to 0.28 where the per-fill ceilings (spec 3.2) sum to 0.30. Still **no `order_id`** on any `CFEE`. |
+
+- **The `order_id` filter and paging behave as spec 6 assumes,** for fully filled orders. A partly filled, then cancelled IOC order was not available: whether the filter returns its fills stays open (1.6d paper acceptance, spec 8).
+- **The coin fee rule matched every buy** (7 single-fill buys). Per-fill versus per-order coin rounding stays unobserved: no buy had more than one fill.
+- **The USD sell fees posted were not above the per-fill estimate** (0.28 against 0.30 over 12 fills). The records can't be mapped to fills reliably (no `order_id`; `created_at` is not unique), so whether the two-fill sell got one record or two is not established. Consistent with the spec's upper-bound rule and inside the 2-cent-per-fill cash tolerance. *Bounded:* one account, one multi-fill order, paper only.
+- **`after` is exclusive at microsecond precision** in this sample, so the spec's 5-minute lead before `submitted_at` is what makes the time read safe, not the bound's inclusivity.
+
 ## Trading transport (WP 1.6a, verified 2026-11-22)
 
 Since WP 1.6a every trading-API call (orders, account, positions, asset rules) goes through
@@ -299,6 +318,7 @@ the owner.
 
 - **`CFEE`/`FEE` posting time, paper and live.** Paper posted a `CFEE` per leg (re-query 2026-10-14), but when a record first becomes visible is unverified. Check live behaviour on the first live fills (Phase 5).
 - **Unexplained paper cash change of -19.84 USD** between the 2026-10-12 18:03Z and 2026-10-14 16:37Z snapshots, with the activities reconciling the earlier balance (re-query section). Re-check, and ask Alpaca if it persists.
+- **Partly filled, then cancelled IOC orders, and multi-fill buys** (WP 1.6b, 2026-12-04). Whether the `FILL` `order_id` filter returns the fills of an order that ended `canceled` after a partial fill, and whether Alpaca rounds a multi-fill buy's coin fee per fill or once per order. Neither occurred in the paper history (fill activities probe above). Both need real orders: 1.6d paper acceptance tests (PLAN D23 (5)).
 - **Exact cash rounding rule** (truncate vs round) at sizes where the difference exceeds one cent. One $10 sample can't settle it.
 - **Stop-limit behaviour** on crypto (trigger price source, gaps). Paper-test in WP 1.5 if a broker-side backup stop is wanted.
 - **Order placement for WP 1.6 (order resolver, WP 1.5d-2, 2026-11-11).** Exits are now a market sell of an exact qty through `submit_order`, not `close_position`. 1.6 must verify, per traded symbol, that an exact-qty sell of the free holding closes cleanly (the 2026-10-12 probe was one BTC sample), confirm the `qty_available` mapping in `AlpacaBroker.positions` (already read from the API), and document what Alpaca does on a duplicate `client_order_id` at submit (rejection text, whether the existing order is returned). 1.6 also implements `get_order_by_client_id` (today `repair link` fails with `OrderMethodsUnavailable`) and must check the lookup is visible for `order_visibility_allowance_s` (60 s) after a submit. *Added 2026-11-11 (PR #35 review, m2):* when mapping the lookup to `BrokerOrderView`, also map order type, limit price and time in force (the match check needs them), and verify the order's `qty` comes back exactly as submitted for market and limit orders on each traded symbol: the match is exact, so any normalisation must be found here, not at the first lost response (PLAN 1.6 row).
