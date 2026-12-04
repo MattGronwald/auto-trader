@@ -182,6 +182,17 @@ Spec `docs/superpowers/specs/2026-12-04-alpaca-fills-ledger-design.md` section 8
 - **The USD sell fees posted were not above the per-fill estimate** (0.28 against 0.30 over 12 fills). The records can't be mapped to fills reliably (no `order_id`; `created_at` is not unique), so whether the two-fill sell got one record or two is not established. Consistent with the spec's upper-bound rule and inside the 2-cent-per-fill cash tolerance. *Bounded:* one account, one multi-fill order, paper only.
 - **`after` is exclusive at microsecond precision** in this sample, so the spec's 5-minute lead before `submitted_at` is what makes the time read safe, not the bound's inclusivity.
 
+**2026-12-05, follow-up probe (1.6b plan, Fable review I2), read-only, paper.** The time read as the plan builds it: `after` + `until` + `direction=asc` together, `page_size=100` and `page_size=1` with `page_token`. 10 GETs, all 200, no orders. Fixture: `tests/fixtures/alpaca/fills_until_probe_20261205.json`.
+
+| Probe | Observed |
+|---|---|
+| Window `after` = an activity's time - 5 min, `until` = halfway between two later activities, `page_size=100` | Exactly the 6 activities strictly inside the window, in order. |
+| Same window, `page_size=1`, `page_token` = last id | The same 6 ids in the same order over 6 pages, then an empty page (7 requests). |
+| `until` = an activity's exact `transaction_time` (with `after` set) | That activity was **included**. |
+
+- **The combination works,** so the time read can send its upper bound as `until` (plan call 3).
+- **`until`'s inclusivity is not settled:** included here with `after` set; the 2026-12-04 `until`-only sample returned nothing at the earliest activity's exact time. The design does not depend on it: the upper bound is 5 min + 10 s past `submitted_at`, far from any of the order's own fills. *Bounded:* one account, one window, paper only.
+
 ## Trading transport (WP 1.6a, verified 2026-11-22)
 
 Since WP 1.6a every trading-API call (orders, account, positions, asset rules) goes through

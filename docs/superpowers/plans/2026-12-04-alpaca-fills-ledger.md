@@ -33,6 +33,14 @@ ruff clean, `risk/` 100 %; owner "go" on the three design recommendations, marke
   read and `apply`; it is kept and tested through `Ledger.apply` (Tasks 10, 11).
 - C: `ledger.fee_rounding` is logged after the unit commits, never for a rolled-back unit (Task 4).
 - The snippet and expectation fixes are folded into Tasks 1, 3, 4, 5, 7-12.
+**Revised 2026-12-05 after a Fable review of this plan** (verdict "ready with fixes", no
+critical finding; owner "go" on all, marked "Fable"): `read_order_status` gets its own `risk/`
+tests in Task 9 (I1); the `after` + `until` + paging combination was probed read-only on paper
+and works (I2, call 3, `docs/alpaca-notes.md` 2026-12-05); the `ledger.fee_rounding` bound is
+defined (I3); SPEC.md and the runbook's new log lines join Task 14 (M1, M2); call 13's side
+effects are stated and pinned (M3); Task 10's oversell test runs through `repair oversell`
+(M4); nits N1-N4 and N6 folded in. N5 (trailer naming the implementing model) is not taken: the
+owner's rule is the exact trailer below in every dispatch.
 
 ## Global Constraints
 
@@ -68,10 +76,14 @@ ruff clean, `risk/` 100 %; owner "go" on the three design recommendations, marke
    so one field carries both. The quantum is `fees.coin_fee_quantum`.
 2. **Fee function:** `estimate_fee(side, qty, price, fees) -> tuple[Decimal, FeeAsset]` in
    `broker/base.py`; constant `COIN_FEE_QUANTUM = Decimal("1e-9")`.
-3. **Time read upper bound sent as `until`** (the probe saw `until` strict at microsecond
-   precision). Paging then ends on its own, and a foreign activity's `transaction_time` is never
-   parsed, which keeps "filter before validate" whole. The spec's "paging stops at the first
-   activity past it" is met by the server.
+3. **Time read upper bound sent as `until`.** Paging then ends on its own, and a foreign
+   activity's `transaction_time` is never parsed, which keeps "filter before validate" whole.
+   The spec's "paging stops at the first activity past it" is met by the server. *(Fable I2)*
+   The exact combination (`after` + `until` + `direction=asc` + `page_size` + `page_token`) was
+   probed read-only on paper on 2026-12-05: one page and `page_size=1` paging both returned
+   exactly the window's activities (`docs/alpaca-notes.md`, fixture
+   `fills_until_probe_20261205.json`). `until`'s inclusivity is not settled (included with
+   `after` set, not in the 12-04 `until`-only sample); nothing depends on it.
 4. **`FILLS_LOOKBACK = timedelta(minutes=5)`** and `FILLS_LOOKAHEAD = timedelta(seconds=10)` live
    in `broker/alpaca.py` (the broker does not import `risk/`); a test pins
    `FILLS_LOOKBACK == risk.resolve.CREATED_AT_SKEW`.
@@ -104,7 +116,9 @@ ruff clean, `risk/` 100 %; owner "go" on the three design recommendations, marke
 ## Review Focus
 
 1. **A time-read page with foreign activities of any shape** (an equity fill, `sell_short`,
-   missing `qty`) must not fail the read; only a non-object entry or a non-string `order_id` does.
+   missing `qty`) must not fail the read; only a non-object entry or a non-string `order_id` does,
+   and *(Fable N1)* an off-pattern `id` on the last entry of a full page, foreign or not, since it
+   becomes the next `page_token`.
    Task 6, `test_the_time_read_ignores_malformed_foreign_activities`.
 2. **The journal's broker id is upper-case hex** (set by SQL or an old row) while Alpaca answers
    lower case: the filter matches, and `Fill.order_id` is the requested spelling, so the ledger's
@@ -184,7 +198,9 @@ def test_per_fill_ceilings_bound_the_per_order_fee(parts: list[int]) -> None:
 
 In `tests/unit/broker/test_alpaca.py` add
 `test_every_fee_tier_carries_the_coin_fee_quantum` (`all(s.coin_fee_quantum == D("1e-9") for s in
-FEE_TIERS.values())`), and in `tests/unit/broker/test_sim.py` add
+FEE_TIERS.values())`) and *(Fable N6)* `test_the_fee_follows_each_tiers_taker_rate`
+(parametrized over `FEE_TIERS`: buy `0.01` BTC -> `ceil(0.01 * taker / 10_000, 1e-9)`, sell
+`0.01 @ 50000` -> `ceil(500 * taker / 10_000, 0.01)`; tier 8: `1E-5` and `0.50`), and in `tests/unit/broker/test_sim.py` add
 `test_sim_order_fills_ignores_since_and_filled_qty` (same list with and without the keywords).
 
 - [ ] **Step 2: Run** `uv run pytest tests/unit/broker/test_fees.py -q` — FAIL (`ImportError: estimate_fee`).
@@ -192,7 +208,9 @@ FEE_TIERS.values())`), and in `tests/unit/broker/test_sim.py` add
 - [ ] **Step 3: Implement.** `estimate_fee` uses `Decimal.quantize(q, rounding=ROUND_CEILING)`:
   buy with `buy_fee_asset == "base"` -> `qty * taker_bps / 10_000` to `COIN_FEE_QUANTUM`, `"base"`;
   every other case -> `qty * price * taker_bps / 10_000` to `Decimal("0.01")`, `"quote"`. Its
-  docstring states the bound (spec 3.2). Add the two fields, set `coin_fee_quantum` in
+  docstring states the bound (spec 3.2) and *(Fable N3)* that a base fee rounds to the constant
+  `COIN_FEE_QUANTUM`, not `fees.coin_fee_quantum`: only Alpaca's schedule and the synthetic sell
+  call it, and Alpaca's quantum is that constant. Add the two fields, set `coin_fee_quantum` in
   `FEE_TIERS`, change the protocol and both implementations (Alpaca still raises
   `OrderMethodsUnavailable`), and in `_read_order` call
   `partial(self._broker.order_fills, broker_id, since=row.submitted_at, filled_qty=status.filled_qty)`.
@@ -363,7 +381,8 @@ async def test_an_exit_selling_one_quantum_more_books_it_as_fee_rounding(ledger,
     # exit sells 0.000199501 (journal qty + 1e-9, the broker's holding), status filled
     # -> "applied"; position closed, qty 0, fee_rounding_qty == Q, no anomaly,
     #    realized_pnl == sum of cash effects; log `ledger.fee_rounding` own="0.000000001"
-    #    carried="0" (values as `str(_norm(x))`), logged once, after the commit
+    #    carried="0" bound="0.000000001" (values as `str(_norm(x))`; fields position_id, own,
+    #    carried, bound), logged once, after the commit
 
 
 async def test_fee_rounding_is_not_logged_for_a_rolled_back_unit(ledger, sessions):
@@ -441,7 +460,8 @@ if rest > 0 and not order.excess_external:
 ```
 
   *(dry run C)* `_Unit` gains `fee_rounding: list[tuple[int, Decimal, Decimal, Decimal]]`;
-  `_sell` gets the unit passed in. `Ledger.apply` logs one `ledger.fee_rounding` (info;
+  `_sell` gets the unit passed in. `bound` *(Fable I3)* is the position's total own allowance,
+  `quantum * n` (not what is left of it). `Ledger.apply` logs one `ledger.fee_rounding` (info;
   `position_id`, `own`, `carried`, `bound` as `str(_norm(...))`) per entry only when
   `publish_tx` returned an event and `unit.error is None`, so a rolled-back or anomalous unit
   logs nothing.
@@ -583,6 +603,11 @@ async def test_no_time_read_when_the_order_id_read_is_complete(): ...  # exactly
 
 def test_the_lookback_is_the_resolvers_created_at_skew() -> None:
     assert FILLS_LOOKBACK == CREATED_AT_SKEW  # risk.resolve
+
+
+def test_the_lookahead_is_the_engines_io_budget() -> None:  # Fable N2
+    default = inspect.signature(RiskEngine.__init__).parameters["io_timeout_s"].default
+    assert FILLS_LOOKAHEAD == timedelta(seconds=default)
 ```
 
 - [ ] **Step 2: Run** — FAIL.
@@ -638,8 +663,9 @@ async def test_fills_missing_is_raised_80_s_after_submitted_at(): ...
     # sync_at(2) books the final status; sync_at(79): no incident; sync_at(80): incident
     # "fills_missing", OrderIncident event, risk.order_incident_open logged
 async def test_a_first_final_read_past_the_bound_raises_one_pass_later(): ...
-    # plan call 13: no pass before sync_at(90); sync_at(90): status booked, no incident;
-    # sync_at(92): incident
+    # plan call 13: no pass before sync_at(90); sync_at(90): status booked, no incident row
+    # yet, though that pass's SyncResult already carries the incident resolution (Fable M3:
+    # risk.order_incident_open may name it one pass early); sync_at(92): incident written
 async def test_check_reads_but_never_raises_fills_missing(): ...
     # r.engine.check(...) at +120 s: rejected (BTC unsettled), row incident still None
 async def test_a_caught_up_row_is_no_candidate(): ...  # fills visible again before 80 s: settles
@@ -665,6 +691,12 @@ violated (incl. a re-linked row with another broker id, and status `new`) writes
   `settled_at IS NULL`, `broker_order_id == r.broker_order_id`, `status IN FINAL` (no clock, no
   type (a) clause). Engine module docstring: the shortfall path (spec 6.1). Prune
   `_fills_pending_logged` to unsettled rows each pass.
+  *(Fable M3)* Call 13's side effects, stated in the `_resolve` comment and the D23 note
+  (Task 14): on the delayed pass `_resolve` already lists the row in `incidents` (the reminder
+  can name it one pass before the ledger writes it) and Task 8's cadence stamp is set (pruned by
+  the next `_read` if no incident was written). If the row's own update never books because an
+  earlier row holds its symbol, its journal status never turns final, so no incident is raised;
+  the earlier row's own failure or incident is what the operator sees.
 - [ ] **Step 4: Run** `uv run pytest -q` plus the `risk/` coverage command — PASS, 100 %.
 - [ ] **Step 5: Commit** `feat(risk): fills_missing incident for final orders whose fills stay missing`.
 
@@ -777,7 +809,12 @@ In `test_cli_repair.py`: `test_fills_missing_reads_the_status_and_closes_the_bro
 `test_a_connect_that_hangs_is_refused_after_the_deadline` (a fake `connect_broker` awaiting an
 unset event; `CONNECT_TIMEOUT_S` patched to 0.01; exit 1, "refused: broker lookup failed:
 TimeoutError"), `test_a_failing_aclose_is_logged_not_raised` (the command's own outcome is kept;
-`repair.broker_close_failed` warning). Existing: `test_help_lists_the_three_commands` lists
+`repair.broker_close_failed` warning). *(Fable I1)* In `tests/unit/risk/test_resolver.py`, next
+to the `read_order_by_client_id` tests (around line 1044), add
+`test_read_order_status_returns_the_brokers_status`,
+`test_read_order_status_propagates_a_broker_error` and
+`test_read_order_status_times_out` (a hanging `get_order`, `timeout_s=0.01` -> `TimeoutError`),
+so `risk/` stays at 100 % at this commit. Existing: `test_help_lists_the_three_commands` lists
 `fills-missing` too (rename it `test_help_lists_the_repair_commands`).
 
 - [ ] **Step 2: Run** — FAIL.
@@ -792,7 +829,7 @@ TimeoutError"), `test_a_failing_aclose_is_logged_not_raised` (the command's own 
   `fills_missing` both use it. `_show` titles the view "broker order found by client id:" for
   `link` and "broker order status:" for `fills_missing`. Docstrings of both modules list the
   command (spec 6.2: sell rows only, a flag, booking happens in the ledger).
-- [ ] **Step 4: Run** `uv run pytest -q` — PASS.
+- [ ] **Step 4: Run** `uv run pytest -q` plus the `risk/` coverage command — PASS, 100 %.
 - [ ] **Step 5: Commit** `feat(repair): fills-missing for sell rows; bounded connect and safe close`.
 
 ---
@@ -823,7 +860,12 @@ async def test_qty_counts_from_the_booked_total_when_a_booked_fill_is_missing_fr
 async def test_a_non_positive_price_falls_back_to_the_average(): ...  # warning logged
 async def test_no_synthetic_fill_when_the_real_fills_arrived(): ...  # filled == applied
 async def test_real_fills_arriving_partly_after_the_repair_book_and_the_rest_is_synthetic(): ...
-async def test_a_synthetic_fill_beyond_the_position_is_oversell(): ...
+async def test_a_synthetic_fill_beyond_the_position_is_oversell_and_repair_oversell_settles_it(): ...
+    # Fable M4 (spec 9): the synthetic fill exceeds position + dust + allowances -> "anomaly",
+    # kind oversell, incident stays; prepare_oversell + commit; the next apply books the
+    # excess as external, settles, clears the incident, ExternalHoldingSold reported
+async def test_the_override_never_builds_a_fill_on_a_buy_row(): ...
+    # Fable N4: a buy row with fills_override set by SQL -> invalid_fill anomaly, nothing booked
 async def test_a_flagged_update_without_avg_price_books_no_fill(): ...
     # -> "applied" (the status still moves to canceled), no fill row, unsettled,
     # ledger.override_without_price logged
@@ -840,8 +882,9 @@ async def test_a_late_update_after_the_override_settled_is_a_noop(): ...
   `u.avg_fill_price is None` log and skip; else build the synthetic `Fill` (qty `u.filled_qty -
   applied`; price `((u.filled_qty * avg) - booked and new notional) / qty` quantized to
   `Decimal("1e-12")`, or `avg` with `ledger.override_price_fallback` when not positive; `ts =
-  order.submitted_at`; fee from `estimate_fee("sell", qty, price, u.fees)`; `u.fees` None or
-  `order.broker_order_id` None -> `_Anomaly("invalid_fill", ...)`, never `assert` (S101)),
+  order.submitted_at`; fee from `estimate_fee("sell", qty, price, u.fees)`; `u.fees` None,
+  `order.broker_order_id` None or `order.side != "sell"` (Fable N4) ->
+  `_Anomaly("invalid_fill", ...)`, never `assert` (S101)),
   append it to `new` and set `applied = u.filled_qty`. For a settled row: when `new` is
   non-empty and a booked `broker_fill_id` starts with `"override:"`, log
   `ledger.late_fill_after_override` and return None. Its comment says when it runs (dry run B):
@@ -968,7 +1011,9 @@ async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ..
   `CLAUDE.md` (repair command line), module docstrings not yet touched.
 
 - [ ] **Step 1: Search for falsified claims** and fix every hit:
-  `rg -n "order_fills|1\.6b|only an operator repair|Incident rows are skipped|waits for the operator|1 cent|CENT \*|one cent per" src docs PLAN.md CLAUDE.md`
+  `rg -n "order_fills|1\.6b|only an operator repair|Incident rows are skipped|waits for the operator|1 cent|CENT \*|one cent per" src docs PLAN.md CLAUDE.md SPEC.md`
+  (Fable M1: `SPEC.md`'s protocol block shows `order_fills(self, order_id: str)`; it gets the
+  new signature)
   plus `rg -n "never|only|cannot" src/autotrader/core/ledger.py src/autotrader/risk/engine.py` on
   the touched paragraphs.
 - [ ] **Step 2: Write:**
@@ -986,6 +1031,14 @@ async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ..
     `CashDiscrepancy` pause, late real fills not booked); "A buy order whose fills are missing"
     (stop, contain, escalate, spec 6.2 verbatim in substance); the 2-cent cash tolerance in
     "Cash discrepancy"; "Current limits" heading moves to WP 1.6b.
+    *(Fable M2)* Also the plan's other operator-facing lines and fields, each with what it means
+    and what to do: `ledger.override_without_price` (a flagged row stays unsettled: check the
+    order at Alpaca; the row books once a status read carries `filled_avg_price`; if Alpaca
+    never reports one, escalate), `risk.override_fills_unread`, `ledger.override_price_fallback`,
+    `ledger.late_fill_after_override`, `risk.order_incident_cleared` / `OrderIncidentCleared`,
+    and `ExternalHoldingSold.allowance_consumed` under "Accounting for an external sale".
+  - `docs/alpaca-notes.md` already carries the 2026-12-05 `until` probe (committed with this
+    plan); add `until`'s unsettled inclusivity to the open questions.
 - [ ] **Step 3: Run** `uv run ruff format --check`, `uv run ruff check`, `uv run mypy`,
   `uv run pytest -q` — PASS.
 - [ ] **Step 4: Commit** `docs: align PLAN, runbook and Alpaca notes with WP 1.6b`.
