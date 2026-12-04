@@ -27,7 +27,10 @@ Revised a fifth time after the owner's third Codex round (2026-12-04, three find
 go on all, option (a)): a `CFEE` cannot be attributed to an order (the buy record carries no
 `order_id`), so `repair fills-missing` is narrowed to sell rows and a buy row with missing
 fills gets a manual runbook procedure; the two allowance pools are tracked apart; a flagged
-row's status-only path survives an activities timeout. Marked "Codex R3". Choices made here that D23 does not fix
+row's status-only path survives an activities timeout. Marked "Codex R3".
+Revised after the owner's fourth Codex round (2026-12-04, one finding, owner go): the buy
+case has no hand-written journal changes; it is stop, contain, escalate, and it resolves
+only when the fills become visible to the running core. Marked "Codex R4". Choices made here that D23 does not fix
 are marked **(builder call)**.
 
 ## 1. Scope and intent
@@ -360,12 +363,25 @@ carries symbol, price, qty and timestamps but no `order_id`, and its `date` is n
 trade date; two buys of a symbol are indistinguishable). A wrong coin fee settles the journal
 above the broker, which keeps admission closed. So:
 
-- **A buy row** stays a `fills_missing` incident. The runbook gives the manual procedure:
-  investigate the order and its activities at Alpaca, book its fills by hand with the core
-  stopped (SQL), with the coin fee from a `CFEE` the operator has tied to this order, then
-  restart. Until then its coins are unmanaged and its symbol blocked. The event needs Alpaca
-  to omit the fills from both the `order_id` read and the time read; 1.6d's paper tests show
-  whether it occurs. A buy repair command can return before live if it does (PLAN 1.6 row).
+- **A buy row** stays a `fills_missing` incident, and **nothing is written to the journal by
+  hand** (Codex R4 P1: hand-inserted fill rows would leave `orders.filled_qty`, the position,
+  the cycle and the settlement and incident state inconsistent, and the evidence they need
+  may not exist). The runbook defines:
+  - **Resolution:** only the fills becoming visible. The running core re-reads the row every
+    30 s (6.1); once Alpaca's activities return the fills, the ledger books them through its
+    normal path and the incident clears itself. There is no other way out in 1.6b.
+  - **Stop condition:** without the fills from Alpaca's API, the operator writes nothing to
+    the journal (no SQL, no repair command).
+  - **Containment:** the symbol is already blocked for entries and `risk.order_incident_open`
+    keeps alerting. The coins are unmanaged (no stop, take-profit or time exit; flatten skips
+    the symbol). Do **not** sell them by hand: once the fills are booked, the journal would
+    hold a position the broker no longer has, which 1.6b does not resolve. If the risk forces
+    a sale anyway, that is an escalated manual reconciliation, not a documented procedure.
+  - **Escalation:** ask Alpaca support to make the order's fills visible (or confirm them),
+    and record the case against the pre-live item below.
+  The event needs Alpaca to omit the fills from both the `order_id` read and the time read;
+  1.6d's paper tests show whether it occurs. If it does, a buy recovery path is decided
+  before live (PLAN 1.6 row).
 - **A sell row** gets the command below.
 
 `autotrader repair fills-missing <row> --evidence "..."`, in the shape of the existing repairs
@@ -415,9 +431,9 @@ write; spec 2026-11-10 5):
   transaction, a **settled** row that holds an `override:` fill drops such an update
   (`ledger.late_fill_after_override` warning, outcome `noop`) instead of raising
   `fill_after_settle`; every other settled row keeps the anomaly.
-- The runbook gets both procedures (sell: check the order and its activities at Alpaca, then
-  run the command; the possible single cash-check pause; late real fills are not booked. Buy:
-  the manual procedure above).
+- The runbook gets both (sell: check the order and its activities at Alpaca, then run the
+  command; the possible single cash-check pause; late real fills are not booked. Buy: the
+  stop, contain, escalate entry above).
 
 This is separate from 1.6d's I1 precondition (a linked row whose `get_order` keeps failing
 deterministically), which 1.6d still decides.
@@ -486,6 +502,9 @@ built for both outcomes.
   and is never a type (b) candidate; it books when its fills appear and the settling unit
   clears the incident; `repair link`/`not-submitted` refuse it, `repair oversell` accepts it
   after an `oversell` anomaly and the row settles; entries on other symbols are not blocked.
+- A `fills_missing` buy row: it stays an unsettled incident with nothing booked across passes
+  and restarts while the fills stay missing; when they appear the core books them and the
+  incident clears (Codex R4).
 - `repair fills-missing`: each refused precondition (a buy row refused with the runbook
   pointer, a non-`fills_missing` row, a non-final or zero-fill status); the flag and audit
   event; the synthetic sell fill built in `_book` (qty from the booked total, also when a
