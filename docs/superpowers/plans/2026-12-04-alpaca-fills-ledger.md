@@ -25,6 +25,14 @@ numbers below refer to it. Decisions: PLAN.md D23 and its dated notes. Probe res
 
 **Status:** written 2026-12-04. Owner review, then the dry run (agent in an isolated worktree,
 every task verbatim), then a Fable review, then the plan PR on `wp-1.6b-plan`.
+**Revised 2026-12-05 after the dry run** (all 14 tasks done in a worktree, 1715 passed, mypy and
+ruff clean, `risk/` 100 %; owner "go" on the three design recommendations, marked "dry run"):
+- A: `fills_missing` can be raised one pass (2 s) after the bound, when no earlier pass booked
+  the final status (plan call 13; Review Focus 3 corrected).
+- B: `ledger.late_fill_after_override` covers only a row that settles between `apply_all`'s row
+  read and `apply`; it is kept and tested through `Ledger.apply` (Tasks 10, 11).
+- C: `ledger.fee_rounding` is logged after the unit commits, never for a rolled-back unit (Task 4).
+- The snippet and expectation fixes are folded into Tasks 1, 3, 4, 5, 7-12.
 
 ## Global Constraints
 
@@ -86,6 +94,12 @@ every task verbatim), then a Fable review, then the plan PR on `wp-1.6b-plan`.
     appends the request id to a plain `BrokerError` only.
 12. `repair` CLI: one total deadline `CONNECT_TIMEOUT_S = 10.0` around `connect()` (M8) for
     `link` and `fills-missing`.
+13. *(dry run A)* The incident guard keeps the spec's "status final" clause, and `apply_all`
+    applies resolutions before the pass's updates. So when the first read that sees the order
+    final is already past the 80 s bound (a restart after downtime, a slow final), the incident
+    is written one pass (2 s) later. In normal running an earlier pass has booked the final
+    status long before the bound, so there is no delay. Dropping the clause would depart from
+    spec 6.1's guard.
 
 ## Review Focus
 
@@ -97,7 +111,8 @@ every task verbatim), then a Fable review, then the plan PR on `wp-1.6b-plan`.
    identity check passes. Task 5, `test_fill_order_id_is_the_requested_spelling`.
 3. **A restart while a `fills_missing` row is open or due:** the bound counts from
    `submitted_at`, the 30 s cadence memory is empty, so the row is read on the first pass and
-   the incident is raised on the first resolver pass past the bound. Task 8,
+   the incident is raised on the first resolver pass past the bound whose journal row already
+   shows the final status (at most one pass later, plan call 13). Task 8,
    `test_a_restart_neither_delays_nor_resets_fills_missing`.
 4. **A multi-fill exit that empties the dust with its first fill** and then uses the own and the
    carried allowance: no `oversell`, no negative own allowance. Task 4,
@@ -181,7 +196,10 @@ FEE_TIERS.values())`), and in `tests/unit/broker/test_sim.py` add
   `FEE_TIERS`, change the protocol and both implementations (Alpaca still raises
   `OrderMethodsUnavailable`), and in `_read_order` call
   `partial(self._broker.order_fills, broker_id, since=row.submitted_at, filled_qty=status.filled_qty)`.
-  Update the two test overrides in `test_engine.py` to SimBroker's signature.
+  Update the two test overrides in `test_engine.py` to SimBroker's signature. Existing tests
+  this changes (dry run): `test_fee_schedule_follows_account_crypto_tier` (test_alpaca.py)
+  expects `coin_fee_quantum=D("1e-9")`; `test_order_fills_is_not_implemented_until_wp_1_6b`
+  passes the new keywords (Task 5 replaces it).
 
 - [ ] **Step 4: Run** `uv run pytest -q` and `uv run mypy` — PASS.
 
@@ -288,9 +306,15 @@ async def test_an_exact_fee_is_still_compared(ledger, sessions): ...
     # same as above with estimated=False -> "anomaly", kind fill_mismatch
 ```
 
-In `test_ledger.py` add `test_the_cash_tolerance_is_two_cents_per_fill`, modelled on
+In `test_ledger.py` replace `test_the_tolerance_is_a_cent_per_fill` (it pins the old 1-cent
+rule) with `test_the_cash_tolerance_is_two_cents_per_fill`, modelled on
 `test_cash_explained_by_booked_fills_is_ok`: after one booked sell fill, broker cash off by
 `0.019` -> `"ok"`, off by `0.021` -> `"discrepancy"`; with three booked fills `0.059` -> `"ok"`.
+
+Existing tests the identity check breaks (dry run): `_sell_row` in `test_ledger.py` inserts a
+sell row without a broker id, so the six tests that book fills on it become `invalid_fill`. Give
+`_sell_row` a broker id (`repo.update_order(..., broker_order_id="sell-1")`) and build its fills
+with that `order_id`; the tests' assertions stay as they are.
 
 - [ ] **Step 2: Run** `uv run pytest tests/unit/core/test_ledger_alpaca.py -q` — FAIL.
 - [ ] **Step 3: Implement** in `_book`, before the `booked` lookup:
@@ -338,7 +362,13 @@ async def test_an_exit_selling_one_quantum_more_books_it_as_fee_rounding(ledger,
     # buy 0.0002 @100 in one fill: fee 5E-7, position qty 0.0001995
     # exit sells 0.000199501 (journal qty + 1e-9, the broker's holding), status filled
     # -> "applied"; position closed, qty 0, fee_rounding_qty == Q, no anomaly,
-    #    realized_pnl == sum of cash effects; log `ledger.fee_rounding` own=1E-9 carried=0
+    #    realized_pnl == sum of cash effects; log `ledger.fee_rounding` own="0.000000001"
+    #    carried="0" (values as `str(_norm(x))`), logged once, after the commit
+
+
+async def test_fee_rounding_is_not_logged_for_a_rolled_back_unit(ledger, sessions):
+    # dry run C: one update whose first sell fill uses 1e-9 of allowance and whose second fill
+    # is an oversell -> "anomaly", no `ledger.fee_rounding` record, fee_rounding_qty still 0
 
 
 async def test_beyond_the_allowance_without_dust_is_oversell(ledger, sessions):
@@ -406,8 +436,15 @@ if rest > 0 and not order.excess_external:
                    f"{dust.qty if dust else _D0}, rounding allowance {own + carried}")
 # write: dust.qty -= from_dust, dust.rounding_allowance -= carried (dust.updated_at = now),
 # position.dust_consumed += from_dust, position.fee_rounding_qty += own, position.qty = 0,
-# fill_row.external_qty = rest (0 unless excess_external); log ledger.fee_rounding if own or carried
+# fill_row.external_qty = rest (0 unless excess_external); if own or carried, append
+# (position.id, own, carried, bound) to unit.fee_rounding (logged after the commit)
 ```
+
+  *(dry run C)* `_Unit` gains `fee_rounding: list[tuple[int, Decimal, Decimal, Decimal]]`;
+  `_sell` gets the unit passed in. `Ledger.apply` logs one `ledger.fee_rounding` (info;
+  `position_id`, `own`, `carried`, `bound` as `str(_norm(...))`) per entry only when
+  `publish_tx` returned an event and `unit.error is None`, so a rolled-back or anomalous unit
+  logs nothing.
 
   The anomaly detail must stay the same for the same input (the repeat check compares it).
   `_maybe_close(..., quantum)`: when it writes a remainder to `symbol_dust`, it also adds
@@ -478,7 +515,9 @@ async def test_fill_order_id_is_the_requested_spelling():  # Review Focus 2
     ("id", "123::x"), ("id", "1" * 17 + "::" + "a" * 60), ("symbol", "BTC-USD"),
 ])
 async def test_a_malformed_activity_is_a_broker_error(field, value): ...
-    # BrokerError naming the request id; the raw value is not in the message
+    # BrokerError naming the request id; for the string cases (activity_type, order_id, side,
+    # id, symbol) the raw value is not in the message. Not asserted for the numeric cases: the
+    # mock's request id `rid-1` contains "-1" and "0" (dry run).
 
 
 async def test_a_non_list_body_or_non_object_entry_is_a_broker_error(): ...
@@ -596,12 +635,17 @@ class Fills(SimBroker):
 async def test_a_final_shortfall_warns_and_raises_no_incident_before_the_bound(): ...
     # sync_at(10): row unsettled, incident None, log risk.fills_pending (once per 60 s mono)
 async def test_fills_missing_is_raised_80_s_after_submitted_at(): ...
-    # sync_at(79): no incident; sync_at(80): incident "fills_missing", OrderIncident event,
-    # risk.order_incident_open logged
+    # sync_at(2) books the final status; sync_at(79): no incident; sync_at(80): incident
+    # "fills_missing", OrderIncident event, risk.order_incident_open logged
+async def test_a_first_final_read_past_the_bound_raises_one_pass_later(): ...
+    # plan call 13: no pass before sync_at(90); sync_at(90): status booked, no incident;
+    # sync_at(92): incident
 async def test_check_reads_but_never_raises_fills_missing(): ...
     # r.engine.check(...) at +120 s: rejected (BTC unsettled), row incident still None
 async def test_a_caught_up_row_is_no_candidate(): ...  # fills visible again before 80 s: settles
-async def test_a_non_final_shortfall_is_no_candidate(): ...  # partially_filled with lag
+async def test_a_non_final_shortfall_is_no_candidate(): ...
+    # partially_filled with lag. Not via r.entry(): entries are IOC, so a partial fill ends
+    # canceled (final). Submit a GTC limit buy on the sim and journal it linked (dry run).
 async def test_a_failing_read_is_failed_not_a_shortfall(): ...  # failing -> SyncResult.failed
 async def test_entries_on_other_symbols_go_on(): ...  # ETH entry approved while BTC is an incident
 ```
@@ -647,7 +691,9 @@ violated (incl. a re-linked row with another broker id, and status `new`) writes
 ```python
 async def test_an_open_fills_missing_row_is_read_at_most_every_30_s(): ...
     # spy on get_order calls for its id: one read at the incident pass, none at +2..+28 s,
-    # one at +30 s; the row is in risk.order_incident_open on every pass
+    # one at +30 s; the row is in read.incidents (SyncResult reaches the ledger with no update
+    # for it on the skipped passes) and in the first risk.order_incident_open line (the
+    # reminder itself repeats only every 60 s)
 async def test_it_holds_its_symbol_on_every_pass_also_on_a_noop(): ...
     # a later BTC sell row (journaled, fills visible) stays unbooked while the incident is open
 async def test_its_fills_appearing_book_settle_and_clear_the_incident(): ...
@@ -662,18 +708,22 @@ async def test_a_restart_neither_delays_nor_resets_fills_missing():  # Review Fo
     # (a) restart at +60 s, sync_at(80) on the new rig -> incident raised
     # (b) restart with the incident open -> the row is read on the first pass of the new rig
 async def test_a_fills_missing_sell_oversell_is_repaired_by_repair_oversell(): ...
-    # late fills exceed position + dust + allowance -> oversell anomaly, incident stays;
+    # late fills exceed position + dust + allowance (coins bought outside the journal on the
+    # sim: 0.05 BTC, above the minimum notional) -> oversell anomaly, incident stays;
     # prepare_oversell/commit; next pass books excess_external, settles, clears the incident
 ```
 
 In `test_repair.py`: `test_link_and_not_submitted_refuse_a_fills_missing_row` (both
-`RepairRefused`).
+`RepairRefused`). This one pins existing behaviour and already passes before Step 3 (`link`
+accepts only `LINKABLE_INCIDENTS`, `not-submitted` only rows without a broker id).
 
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.**
   - `_read`: an incident row is added to `read.incidents` as today; a `fills_missing` row is also
     read with `_read_order` when no attempt is recorded or `mono - last >= 30.0` (record the
-    attempt before reading). Its failures (`OrderNotFound`, `UnknownOrderStatus`, any `Exception`)
+    attempt before reading). *(dry run)* `_resolve` records `mono` for the row when it emits
+    the `fills_missing` incident: that pass already read it, so the next read is 30 s later.
+    After a restart nothing is recorded, so the first pass reads it (Review Focus 3). Its failures (`OrderNotFound`, `UnknownOrderStatus`, any `Exception`)
     go to `read.failed` only, never to `read.candidates`, never `_status_unknown`. Its successful
     update goes to `read.updates`, not to `shortfalls`. Prune the dict to open `fills_missing` rows.
   - `apply_all`: after a row with `row.incident is not None` was applied (any outcome), add its
@@ -705,9 +755,10 @@ In `test_repair.py`: `test_link_and_not_submitted_refuse_a_fills_missing_row` (b
     "filled_qty", "avg_fill_price"}` (JSON strings).
   - `async def read_order_status(broker: Broker, order_id: str, *, timeout_s: float) -> OrderStatus`
     in `risk/engine.py` (`asyncio.wait_for(broker.get_order(order_id), timeout_s)`).
+  - `BUY_FILLS_MISSING = "a buy row with missing fills is not repairable: follow
+    docs/runbook.md, 'A buy order whose fills are missing'"` in `core/repair.py` (it raises it).
   - CLI `autotrader repair fills-missing ORDER_ROW --evidence ... [--yes] [--config]`;
-    `CONNECT_TIMEOUT_S = 10.0`; `BUY_FILLS_MISSING = "a buy row with missing fills is not
-    repairable: follow docs/runbook.md, 'A buy order whose fills are missing'"`.
+    `CONNECT_TIMEOUT_S = 10.0` in `cli_repair.py`.
 
 - [ ] **Step 1: Write the failing tests** (`test_repair.py`, journal rows set up directly):
 
@@ -726,7 +777,8 @@ In `test_cli_repair.py`: `test_fills_missing_reads_the_status_and_closes_the_bro
 `test_a_connect_that_hangs_is_refused_after_the_deadline` (a fake `connect_broker` awaiting an
 unset event; `CONNECT_TIMEOUT_S` patched to 0.01; exit 1, "refused: broker lookup failed:
 TimeoutError"), `test_a_failing_aclose_is_logged_not_raised` (the command's own outcome is kept;
-`repair.broker_close_failed` warning).
+`repair.broker_close_failed` warning). Existing: `test_help_lists_the_three_commands` lists
+`fills-missing` too (rename it `test_help_lists_the_repair_commands`).
 
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.** `prepare_fills_missing` uses `_row` (unsettled), then: side `sell`
@@ -772,11 +824,14 @@ async def test_a_non_positive_price_falls_back_to_the_average(): ...  # warning 
 async def test_no_synthetic_fill_when_the_real_fills_arrived(): ...  # filled == applied
 async def test_real_fills_arriving_partly_after_the_repair_book_and_the_rest_is_synthetic(): ...
 async def test_a_synthetic_fill_beyond_the_position_is_oversell(): ...
-async def test_a_flagged_update_without_avg_price_books_nothing(): ...  # override_without_price
+async def test_a_flagged_update_without_avg_price_books_no_fill(): ...
+    # -> "applied" (the status still moves to canceled), no fill row, unsettled,
+    # ledger.override_without_price logged
 async def test_a_late_update_after_the_override_settled_is_a_noop(): ...
-    # settle by override; then apply an update with a real fill -> "noop",
-    # ledger.late_fill_after_override; an ordinary settled row with a new fill stays
-    # fill_after_settle (existing test still passes)
+    # settle by override; then `ledger.apply(...)` (directly, not apply_all: apply_all reads
+    # only unsettled rows and never hands a settled row's update to apply; dry run B) with a
+    # real fill -> "noop", ledger.late_fill_after_override; an ordinary settled row with a new
+    # fill stays fill_after_settle (existing test still passes)
 ```
 
 - [ ] **Step 2: Run** — FAIL.
@@ -785,11 +840,14 @@ async def test_a_late_update_after_the_override_settled_is_a_noop(): ...
   `u.avg_fill_price is None` log and skip; else build the synthetic `Fill` (qty `u.filled_qty -
   applied`; price `((u.filled_qty * avg) - booked and new notional) / qty` quantized to
   `Decimal("1e-12")`, or `avg` with `ledger.override_price_fallback` when not positive; `ts =
-  order.submitted_at`; fee from `estimate_fee("sell", qty, price, u.fees)`; `u.fees` None ->
-  `_Anomaly("invalid_fill", "override without a fee schedule")`), append it to `new` and set
-  `applied = u.filled_qty`. For a settled row: when `new` is non-empty and a booked
-  `broker_fill_id` starts with `"override:"`, log `ledger.late_fill_after_override` and return
-  None. Docstring: the override path (spec 6.2).
+  order.submitted_at`; fee from `estimate_fee("sell", qty, price, u.fees)`; `u.fees` None or
+  `order.broker_order_id` None -> `_Anomaly("invalid_fill", ...)`, never `assert` (S101)),
+  append it to `new` and set `applied = u.filled_qty`. For a settled row: when `new` is
+  non-empty and a booked `broker_fill_id` starts with `"override:"`, log
+  `ledger.late_fill_after_override` and return None. Its comment says when it runs (dry run B):
+  only for a row that settled after `apply_all` read the unsettled rows and before this unit,
+  or a direct `apply`; `apply_all` itself skips rows that are already settled. Docstring: the
+  override path (spec 6.2).
 - [ ] **Step 4: Run** `uv run pytest -q` — PASS.
 - [ ] **Step 5: Commit** `feat(ledger): synthetic sell fill for an operator-flagged fills_missing row`.
 
@@ -818,8 +876,11 @@ async def test_a_flagged_row_settles_when_order_fills_hangs_to_the_deadline(): .
 async def test_a_flagged_row_whose_get_order_fails_stays_failed(): ...
 async def test_a_settled_row_is_not_read_again(): ...  # no get_order for it on later passes
 async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ...
-    # interleaving: build check()'s SyncResult with real fills first, settle by the sync loop,
-    # then apply the check's result -> noop, no pause
+    # interleaving (dry run B): read check()'s view first (`await r.engine._sync(deadline)`,
+    # real fills now visible), settle the row through a sync_orders pass by override, then
+    # (a) `apply_all(check's result)` -> the row is skipped (no longer unsettled), nothing
+    # booked, no pause; (b) `ledger.apply(check's update for the row)` -> "noop",
+    # ledger.late_fill_after_override, no pause
 ```
 
 - [ ] **Step 2: Run** — FAIL.
@@ -854,12 +915,17 @@ async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ..
     `alpaca.ack_mismatch` field shows `<withheld: 70 chars>`).
   - `test_a_403_with_a_non_dict_body_is_rejected_without_message` (`OrderRejected`,
     "<no message>").
-  - extend `test_a_transport_error_text_is_not_echoed_by_connect`: `__cause__ is None` and both
-    clients closed.
-- [ ] **Step 2: Run** — FAIL (the first five).
+  - extend `test_a_transport_error_text_is_not_echoed_by_connect` (in `test_alpaca.py`):
+    `__cause__ is None` and both clients closed.
+- [ ] **Step 2: Run** — FAIL: the boolean tier, another-order, subclass-by-type and
+  no-message-field tests. The string tier, off-pattern ack and 403 non-dict tests already pass
+  (coverage pins); the `__cause__` extension passes too.
 - [ ] **Step 3: Implement.** `_parsing`: `except BrokerError as e: if type(e) is not BrokerError:
   raise` (unchanged) else append the request id. `order_state`'s two contradictions, the ack
-  mismatch and the new "another order" error raise `_Answered`. In `connect`, inside
+  mismatch and the new "another order" error raise `_Answered`. Existing tests that assert
+  `type(e.value) is BrokerError` for those errors (3 tests, 23 parametrized cases in
+  `test_alpaca.py`, dry run) expect `_Answered`; tests that only use `pytest.raises(BrokerError)`
+  stay. In `connect`, inside
   `_parsing("account", rid)`: `if type(tier) is not int: raise ValueError(...)`. In `_send`, add
   `message=` only when the body is a dict that has `"message"`. Docstrings of `_parsing` and the
   module updated.
@@ -907,7 +973,8 @@ async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ..
   the touched paragraphs.
 - [ ] **Step 2: Write:**
   - PLAN: 1.6 row (1.6b done, what it delivered), state line, D23 dated note with this plan's
-    calls 1-12, D20 (10) dated note (a `fills_missing` row books and clears itself), the 1.6d list
+    calls 1-13 (read all of D23 and the 1.6 row for claims the calls change, not only the new
+    note), D20 (10) dated note (a `fills_missing` row books and clears itself), the 1.6d list
     (partial-IOC and multi-fill paper tests, a deterministically failing `order_fills` under I1,
     one `fills_missing` row in the request-rate measurement, the missing-buy-fills decision before
     live).
