@@ -1,13 +1,17 @@
 """AlpacaBroker.order_fills by order id (WP 1.6b spec 6; recorded paper activities)."""
 
 import copy
-from datetime import UTC, datetime
+import inspect
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
 
+from autotrader.broker.alpaca import FILLS_LOOKAHEAD, FILLS_LOOKBACK
 from autotrader.broker.base import BrokerError
+from autotrader.risk.engine import RiskEngine
+from autotrader.risk.resolve import CREATED_AT_SKEW
 from tests.unit.broker.alpaca_mock import Router, fills_probe
 from tests.unit.broker.test_alpaca import broker
 
@@ -26,10 +30,11 @@ def activity(n: int, **over: Any) -> dict[str, Any]:
     return raw
 
 
-async def read(r: Router, order_id: str = BUY_ID) -> Any:
+async def read(r: Router, order_id: str = BUY_ID, filled_qty: Decimal = Decimal(0)) -> Any:
+    """`filled_qty` 0 never triggers the time read (no shortfall)."""
     b = await broker(r)
     try:
-        return await b.order_fills(order_id, since=SINCE, filled_qty=Decimal(1))
+        return await b.order_fills(order_id, since=SINCE, filled_qty=filled_qty)
     finally:
         await b._http.aclose()
 
@@ -191,3 +196,135 @@ async def test_fills_are_sorted_by_time_then_id() -> None:
         activity(2)["id"],
         later["id"],
     ]
+
+
+# --- the time read (spec 6.1) ---
+
+OTHER_ID = "00000000-0000-4000-8000-0000000000ff"
+BUY_QTY = Decimal("0.000118113")
+
+
+async def test_a_short_order_id_read_falls_back_to_the_time_read() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 200, [activity(2, order_id=OTHER_ID), activity(1)])
+    (fill,) = await read(r, filled_qty=BUY_QTY)
+    assert fill.fill_id == activity(1)["id"]
+    assert fill.order_id == BUY_ID
+    assert len(r.requests) == 2
+    assert query(r, 1) == {
+        "direction": "asc",
+        "page_size": "100",
+        "after": "2026-10-10T23:55:00.000000Z",
+        "until": "2026-10-11T00:05:10.000000Z",
+    }
+
+
+async def test_the_time_read_merges_with_the_order_id_read() -> None:
+    a, b = activity(1), activity(2)
+    r = Router()
+    r.add("GET", PATH, 200, [a])
+    r.add("GET", PATH, 200, [a, b])
+    fills = await read(r, filled_qty=2 * BUY_QTY)
+    assert [f.fill_id for f in fills] == [a["id"], b["id"]]
+
+
+async def test_a_time_read_copy_with_other_values_is_a_broker_error() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [activity(1)])
+    r.add("GET", PATH, 200, [activity(1, qty="0.5")])
+    with pytest.raises(BrokerError, match=r"differs between reads"):
+        await read(r, filled_qty=Decimal(1))
+
+
+async def test_the_time_read_ignores_malformed_foreign_activities() -> None:
+    foreign: list[dict[str, Any]] = [
+        {"order_id": OTHER_ID, "side": "sell_short"},
+        activity(5, order_id=OTHER_ID, symbol="AAPL", side="sell_short"),
+        {k: v for k, v in activity(6, order_id=OTHER_ID).items() if k != "qty"},
+        activity(7),
+    ]
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 200, foreign)
+    (fill,) = await read(r, filled_qty=BUY_QTY)
+    assert fill.fill_id == activity(7)["id"]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [None, "x", [1], {"side": "buy"}, {"order_id": 5}, {"order_id": None}],
+)
+async def test_a_non_object_entry_or_non_string_order_id_fails_the_time_read(entry: Any) -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 200, [entry])
+    with pytest.raises(BrokerError, match=r"rid-2"):
+        await read(r, filled_qty=BUY_QTY)
+
+
+async def test_a_malformed_matching_activity_fails_the_time_read() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 200, [activity(1, qty="0")])
+    with pytest.raises(BrokerError, match=r"rid-2"):
+        await read(r, filled_qty=BUY_QTY)
+
+
+@pytest.mark.parametrize("foreign", [True, False])
+async def test_an_off_pattern_last_id_on_a_full_page_fails_the_time_read(foreign: bool) -> None:
+    page = [activity(n, order_id=OTHER_ID) for n in range(100)]
+    page[-1] = activity(99, order_id=OTHER_ID if foreign else BUY_ID, id="123::x")
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 200, page)
+    with pytest.raises(BrokerError, match=r"rid-2"):
+        await read(r, filled_qty=BUY_QTY)
+
+
+async def test_the_time_read_stops_at_three_pages_and_returns_the_matches() -> None:
+    pages = [[activity(p * 100 + n, order_id=OTHER_ID) for n in range(100)] for p in range(3)]
+    pages[1][10] = activity(1)
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    for page in pages:
+        r.add("GET", PATH, 200, page)
+    fills = await read(r, filled_qty=BUY_QTY)
+    assert [f.fill_id for f in fills] == [activity(1)["id"]]
+    assert len(r.requests) == 4
+    assert "page_token" not in query(r, 1)
+    assert query(r, 2)["page_token"] == pages[0][-1]["id"]
+    assert query(r, 3)["page_token"] == pages[1][-1]["id"]
+
+
+async def test_the_time_read_ends_on_a_short_page() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 200, [activity(n, order_id=OTHER_ID) for n in range(100)])
+    r.add("GET", PATH, 200, [activity(1)])
+    assert len(await read(r, filled_qty=BUY_QTY)) == 1
+    assert len(r.requests) == 3
+
+
+async def test_a_time_read_failure_is_a_broker_error() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    r.add("GET", PATH, 500, {"message": "boom"})
+    with pytest.raises(BrokerError, match=r"order_fills returned 500 .*rid-2"):
+        await read(r, filled_qty=BUY_QTY)
+
+
+async def test_no_time_read_when_the_order_id_read_is_complete() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, BY_ORDER[BUY_ID])
+    assert len(await read(r, filled_qty=BUY_QTY)) == 1
+    assert len(r.requests) == 1
+
+
+def test_the_lookback_is_the_resolvers_created_at_skew() -> None:
+    assert FILLS_LOOKBACK == CREATED_AT_SKEW
+
+
+def test_the_lookahead_is_the_engines_io_budget() -> None:
+    default = inspect.signature(RiskEngine.__init__).parameters["io_timeout_s"].default
+    assert timedelta(seconds=default) == FILLS_LOOKAHEAD

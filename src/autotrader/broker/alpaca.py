@@ -39,7 +39,9 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   Reads of one order work from 1.6a on (`repair link`).
 - `order_fills` (WP 1.6b) reads the order's `FILL` activities by order id: paged, at most
   1,000 fills, every field validated; the fee is our estimate (`estimate_fee`), the activity
-  carries none.
+  carries none. A read that sums to less than the order's `filled_qty` is followed by a
+  bounded time read (`FILLS_LOOKBACK`, `FILLS_LOOKAHEAD`, at most `FILLS_TIME_MAX_PAGES`
+  pages) and the two merge.
 - `asset_rules` is cached per symbol for `ASSET_RULES_TTL_S` on an injected monotonic clock
   (request budget, spec 3.1); a failed fetch caches nothing.
 - Fees are volume-tiered; `fee_schedule()` follows the account's `crypto_tier`.
@@ -51,7 +53,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -113,6 +115,12 @@ ASSET_RULES_TTL_S = 300.0
 FILLS_PATH = "/account/activities/FILL"
 FILLS_PAGE_SIZE = 100
 FILLS_MAX_PAGES = 10
+# The time read (spec 6.1) for fills the `order_id` read lacks. The lookback equals
+# `risk.resolve.CREATED_AT_SKEW` and the lookahead the engine's `io_timeout_s` default; the
+# broker must not import `risk/`, so tests pin both.
+FILLS_LOOKBACK = timedelta(minutes=5)
+FILLS_LOOKAHEAD = timedelta(seconds=10)
+FILLS_TIME_MAX_PAGES = 3
 # An activity id is `<17 digits>::<uuid>`; it becomes `fills.broker_fill_id` (64 chars) and a
 # `page_token` query value, so it is checked like an order id.
 _ACTIVITY_ID = re.compile(
@@ -436,12 +444,55 @@ class AlpacaBroker:
     async def order_fills(
         self, order_id: str, *, since: datetime, filled_qty: Decimal
     ) -> list[Fill]:
-        """The order's fills from `FILL` activities read by order id, sorted by `(ts, fill_id)`.
+        """The order's fills from `FILL` activities, sorted by `(ts, fill_id)`.
 
-        `since` and `filled_qty` are for the time-window fallback (spec 6.1)."""
-        del since, filled_qty
+        Read by order id first. If that sums to less than `filled_qty` (Alpaca documents the
+        filter for completely filled orders), the account's activities are read by time:
+        `after = since - FILLS_LOOKBACK`, `until = since + FILLS_LOOKBACK + FILLS_LOOKAHEAD`
+        (`until` carries the upper bound, probed 2026-12-05), ascending, at most
+        `FILLS_TIME_MAX_PAGES` pages. At the cap it returns what matched instead of raising,
+        so a long window leaves a shortfall for the engine's incident rather than a read that
+        fails every pass. Foreign activities are skipped before any validation; the matches
+        merge with the first read by activity id (spec 6.1)."""
         _check_order_id(order_id)
-        return _merge(await self._fills_by_order(order_id))
+        fills = await self._fills_by_order(order_id)
+        if sum((f.qty for f in fills), Decimal(0)) < filled_qty:
+            fills += await self._fills_by_time(order_id, since)
+        return _merge(fills)
+
+    async def _fills_by_time(self, order_id: str, since: datetime) -> list[Fill]:
+        fills: list[Fill] = []
+        token: str | None = None
+        for _ in range(FILLS_TIME_MAX_PAGES):
+            params = {
+                "direction": "asc",
+                "page_size": str(FILLS_PAGE_SIZE),
+                "after": _rfc3339(since - FILLS_LOOKBACK),
+                "until": _rfc3339(since + FILLS_LOOKBACK + FILLS_LOOKAHEAD),
+            }
+            if token is not None:
+                params["page_token"] = token
+            result = await self._http.get(FILLS_PATH, FILLS_PATH, order_id=order_id, params=params)
+            rid = result.request_id
+            page = _body_or_empty(result, "order_fills")
+            for raw in page:
+                with _parsing("order_fills", rid):
+                    if not isinstance(raw, dict):
+                        raise TypeError("activity is not an object")
+                    other = raw.get("order_id")
+                    if not isinstance(other, str):
+                        raise TypeError("activity order_id is not a string")
+                    if other.lower() != order_id.lower():
+                        continue
+                fills.append(self._activity_fill(raw, order_id, rid))
+            if len(page) < FILLS_PAGE_SIZE:
+                break
+            with _parsing("order_fills", rid):
+                last = page[-1]["id"]
+                if not isinstance(last, str) or _ACTIVITY_ID.fullmatch(last) is None:
+                    raise ValueError("unexpected activity id")
+            token = last
+        return fills
 
     async def _fills_by_order(self, order_id: str) -> list[Fill]:
         fills: list[Fill] = []
@@ -613,6 +664,11 @@ def _body_or_empty(result: HttpResult, what: str) -> list[Any]:
             f"unexpected alpaca {what} response: not a list (request {result.request_id})"
         )
     return result.body
+
+
+def _rfc3339(at: datetime) -> str:
+    """UTC with microseconds and a `Z`, the form Alpaca's `after`/`until` take."""
+    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _merge(fills: Iterable[Fill]) -> list[Fill]:
