@@ -11,14 +11,16 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+import autotrader.journal.models as m
 import tests.unit.risk.test_engine as te
 import tests.unit.risk.test_resolver as tr
 from autotrader.broker.alpaca import FEE_TIERS, AlpacaBroker
 from autotrader.broker.alpaca_http import PAPER_URL, AlpacaHttp
 from autotrader.broker.base import (
+    Account,
     BrokerError,
     BrokerOrder,
     OrderAck,
@@ -26,14 +28,15 @@ from autotrader.broker.base import (
     RequestNotSent,
 )
 from autotrader.core.bus import EventBus
-from autotrader.core.kill import ControlGate
+from autotrader.core.kill import PAUSED_KEY, ControlGate
 from autotrader.core.ledger import Ledger
 from autotrader.core.logging import configure_logging
+from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
-from autotrader.journal.models import Order
+from autotrader.journal.models import Order, Position
 from autotrader.risk.resolve import entry_client_id
 from autotrader.risk.types import ExitRequest
-from tests.unit.broker.alpaca_mock import KEY, SECRET, Router, probe
+from tests.unit.broker.alpaca_mock import KEY, SECRET, Router, fills_probe, probe
 
 BTC, NOW = "BTC/USD", te.NOW
 SEC = tr.SEC
@@ -266,6 +269,159 @@ async def test_a_key_bearing_id_from_the_client_id_lookup_is_never_linked_or_log
         assert "risk.order_lookup_failed" in rendered
         assert KEY not in rendered and SECRET not in rendered
         assert [r.url.path for r in router.requests] == ["/v2/orders:by_client_order_id"] * 2
+        assert router.unrouted == []
+    finally:
+        await broker.aclose()
+
+
+# --- WP 1.6b: fills through the engine and the ledger ---------------------------------------
+
+ACTIVITIES = "/v2/account/activities/FILL"
+CASH0 = D("1000")
+
+
+def _fixture_order(suffix: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A recorded probe order (`...000<suffix>`) and its first FILL activity."""
+    data = fills_probe()
+    order = next(o for o in data["orders"] if o["id"].endswith(suffix))
+    return order, data["fills_by_order_id"][order["id"]][0]
+
+
+async def _paused(sessions: async_sessionmaker[AsyncSession]) -> bool:
+    async with sessions() as s:
+        return await repo.get_control(s, PAUSED_KEY) is True
+
+
+async def _positions(sessions: async_sessionmaker[AsyncSession]) -> list[Position]:
+    async with sessions() as s:
+        return list(await s.scalars(select(Position)))
+
+
+class _Rig:
+    def __init__(
+        self, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, broker: Spy
+    ) -> None:
+        self.sessions = sessions
+        self.clock = te.Clock(NOW)
+        self.ledger = Ledger(EventBus(sessions), sessions, clock=self.clock)
+        self.engine = te.make_engine_(broker, sessions, gate, clock=self.clock, ledger=self.ledger)
+
+    async def row(self, order: dict[str, Any], *, side: str, qty: str, n: int) -> int:
+        cid = entry_client_id(await tr.jid_of(self.sessions), n)
+        row = await tr.insert_row(
+            self.sessions,
+            cid=cid,
+            status="new",
+            qty=D(qty),
+            broker_order_id=order["id"],
+        )
+        if side == "sell":
+            async with self.sessions() as s:
+                await s.execute(update(Order).where(Order.id == row).values(side="sell"))
+                await s.commit()
+        return row
+
+    async def sync(self) -> None:
+        await self.ledger.apply_all(await self.engine.sync_orders())
+
+
+async def test_a_recorded_buy_books_with_its_estimated_coin_fee(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    order, activity = _fixture_order("0001")
+    router = Router()
+    router.add("GET", "/v2/assets/BTC/USD", 200, probe("0-asset")["json"], repeat=True)
+    router.add("GET", f"/v2/orders/{order['id']}", 200, order, repeat=True)
+    router.add("GET", ACTIVITIES, 200, [activity], repeat=True)
+    broker = spy(router)
+    try:
+        rig = _Rig(sessions, gate, broker)
+        row = await rig.row(order, side="buy", qty=order["filled_qty"], n=1)
+        await rig.sync()
+        (fill,) = await tr.fills(sessions, row)
+        assert (fill.qty, fill.fee, fill.fee_asset) == (D("0.000118113"), D("2.96E-7"), "base")
+        assert fill.fee_estimated is True
+        stored = await tr.order(sessions, row)
+        assert (stored.status, stored.incident) == ("filled", None)
+        assert stored.settled_at is not None
+        (pos,) = await _positions(sessions)
+        assert pos.qty == D("0.000118113") - D("0.000000296")
+        assert not await _paused(sessions)
+        assert router.unrouted == []
+    finally:
+        await broker.aclose()
+
+
+async def test_an_exit_of_the_brokers_holding_books_the_rounding_quantum(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    buy, buy_activity = _fixture_order("0001")
+    sell, sell_activity = _fixture_order("0002")
+    # The exit asks for the position qty plus the coin-fee quantum: the broker's holding is
+    # the buy's qty less its fee, and the sell is rounded up by 1e-9.
+    qty = "0.000117818"
+    sell = {**sell, "qty": qty, "filled_qty": qty}
+    sell_activity = {**sell_activity, "qty": qty, "cum_qty": qty}
+    router = Router()
+    router.add("GET", "/v2/assets/BTC/USD", 200, probe("0-asset")["json"], repeat=True)
+    for o in (buy, sell):
+        router.add("GET", f"/v2/orders/{o['id']}", 200, o, repeat=True)
+    router.add("GET", ACTIVITIES, 200, [buy_activity])
+    router.add("GET", ACTIVITIES, 200, [sell_activity])
+    broker = spy(router)
+    try:
+        rig = _Rig(sessions, gate, broker)
+        guard = await rig.ledger.cash_guard()
+        account = Account(equity=CASH0, cash=CASH0)
+        assert await rig.ledger.check_cash(account, guard) == "baseline"
+        await rig.row(buy, side="buy", qty=buy["filled_qty"], n=1)
+        await rig.sync()
+        (pos,) = await _positions(sessions)
+        assert pos.qty == D("0.000117817")
+        sell_row = await rig.row(sell, side="sell", qty=qty, n=2)
+        await rig.sync()
+        stored = await tr.order(sessions, sell_row)
+        assert (stored.status, stored.incident) == ("filled", None)
+        assert stored.settled_at is not None
+        (pos,) = await _positions(sessions)
+        assert pos.qty == D(0)
+        assert pos.fee_rounding_qty == D("1E-9")
+        assert not await _paused(sessions)
+        # Alpaca-like cash: the sell's USD fee one cent lower than the estimate.
+        async with sessions() as s:
+            booked = list(await s.scalars(select(m.Fill).order_by(m.Fill.id)))
+        expected = CASH0 + sum(
+            (-f.qty * f.price if f.side == "buy" else f.qty * f.price - f.fee for f in booked),
+            D(0),
+        )
+        assert len(booked) == 2
+        cash = Account(equity=CASH0, cash=expected + D("0.01"))
+        assert await rig.ledger.check_cash(cash, await rig.ledger.cash_guard()) == "ok"
+        assert router.unrouted == []
+    finally:
+        await broker.aclose()
+
+
+async def test_a_short_activities_read_falls_back_and_books(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    order, activity = _fixture_order("0001")
+    router = Router()
+    router.add("GET", "/v2/assets/BTC/USD", 200, probe("0-asset")["json"], repeat=True)
+    router.add("GET", f"/v2/orders/{order['id']}", 200, order, repeat=True)
+    router.add("GET", ACTIVITIES, 200, [])  # the order_id read: empty
+    router.add("GET", ACTIVITIES, 200, [activity])  # the time read
+    broker = spy(router)
+    try:
+        rig = _Rig(sessions, gate, broker)
+        row = await rig.row(order, side="buy", qty=order["filled_qty"], n=1)
+        await rig.sync()
+        (fill,) = await tr.fills(sessions, row)
+        assert (fill.qty, fill.fee_estimated) == (D("0.000118113"), True)
+        assert (await tr.order(sessions, row)).settled_at is not None
+        queries = [r.url.params for r in router.requests if r.url.path == ACTIVITIES]
+        assert "order_id" in queries[0] and "after" not in queries[0]
+        assert "after" in queries[1] and "until" in queries[1] and "order_id" not in queries[1]
         assert router.unrouted == []
     finally:
         await broker.aclose()
