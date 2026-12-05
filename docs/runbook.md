@@ -583,8 +583,10 @@ Flatten and kill-flatten sell broker holdings that have no journal position (for
 bought by hand). The ledger books the sell's fills, cash effect and settlement on an order with
 `orders.external = true`, but writes no position and no P&L: the journal has no cost basis for
 those coins. It publishes `ExternalHoldingSold` (`order_row_id`, `symbol`, `qty`,
-`dust_consumed`, `external_qty`, `proceeds_usd` gross, `fees_usd`), logs `positions.external_sold`,
-and lists the sale in `flatten_result.external_sales`.
+`dust_consumed`, `external_qty`, `proceeds_usd` gross, `fees_usd`, `allowance_consumed`: the
+part the symbol's carried coin-fee rounding allowance covered, so `qty = dust_consumed +
+allowance_consumed + external_qty`), logs `positions.external_sold`, and lists the sale in
+`flatten_result.external_sales` (with `allowance_consumed`, "0" for sales booked before WP 1.6b).
 
 Account for it by hand: take the qty and proceeds from `flatten_result.external_sales` or from
 the event, and the cost basis from your own records of the purchase.
