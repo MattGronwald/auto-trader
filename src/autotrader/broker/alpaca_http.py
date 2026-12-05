@@ -22,7 +22,8 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   cancelled during the TLS handshake (httpcore closes it only on `Exception`). httpx has no
   public hook for a backend, so `make_transport` sets the pool's private `_network_backend`.
 - One `alpaca.http` log line per call that returns or raises: method, path template, order
-  id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's `message` for a non-2xx.
+  id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's `message` for a non-2xx
+  whose body carries one.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
   the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN 1.6 row).
 - Response-derived text is filtered before it reaches a log field or an exception message:
@@ -294,12 +295,9 @@ class AlpacaHttp:
         if 200 <= result.status < 300:
             log.info("alpaca.http", **fields)
         else:
-            message = (
-                self.sanitize_message(result.body.get("message"))
-                if isinstance(result.body, dict)
-                else None
-            )
-            log.warning("alpaca.http", **fields, message=message)
+            if isinstance(result.body, dict) and "message" in result.body:
+                fields["message"] = self.sanitize_message(result.body["message"])
+            log.warning("alpaca.http", **fields)
         return result
 
     def _result(self, response: httpx.Response) -> HttpResult:

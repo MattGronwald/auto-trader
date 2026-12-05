@@ -26,10 +26,11 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   outside the spec 3.4 table raises `UnknownOrderStatus`, checked before `filled_qty` is
   decoded (from the submit ack it first logs
   `alpaca.ack_status_unknown` with the broker order id); a mapped status contradicted by
-  `filled_qty` (`filled` with none, any negative) raises `BrokerError` (Codex P2-2), so the
-  read fails and the row stays unsettled. The submit ack must echo the
+  `filled_qty` (`filled` with none, any negative) raises `_Answered`, a `BrokerError` (Codex
+  P2-2), so the read fails and the row stays unsettled. The submit ack must echo the
   order (client id, symbol, side, type, TIF, qty, limit price);
-  a difference logs `alpaca.ack_mismatch` with the broker order id and raises `BrokerError`.
+  a difference logs `alpaca.ack_mismatch` with the broker order id and raises `_Answered`.
+  `crypto_tier` must be a JSON integer (`true` and `"1"` are refused).
   Order ids (ack, `get_order_by_client_id`, and every id `get_order` / `cancel_order` put
   into a path) must be Alpaca's UUID form (`_ORDER_ID`, Codex P2-3).
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
@@ -194,6 +195,11 @@ _MAPPED_STATUSES = frozenset(
 )
 
 
+class _Answered(BrokerError):
+    """A `BrokerError` whose message already names the request id; `_parsing` passes it
+    through by type, so the id is never appended twice."""
+
+
 def order_state(raw: str, filled_qty: Decimal, request_id: str | None = None) -> OrderState:
     """Alpaca order status -> ours (spec 3.4). Anything unlisted raises `UnknownOrderStatus`:
     we never place orders that should reach it, so fail closed rather than guess.
@@ -209,11 +215,11 @@ def order_state(raw: str, filled_qty: Decimal, request_id: str | None = None) ->
     if raw not in _MAPPED_STATUSES:
         raise UnknownOrderStatus(raw, request_id)
     if filled_qty < 0:
-        raise BrokerError(
+        raise _Answered(
             f"alpaca order reports a negative filled_qty (request {request_id})"
         ) from None
     if raw in ("filled", "partially_filled") and filled_qty == 0:
-        raise BrokerError(
+        raise _Answered(
             f"alpaca order status {raw!r} with no filled_qty (request {request_id})"
         ) from None
     if raw in ("pending_new", "accepted", "new", "pending_cancel"):
@@ -275,6 +281,8 @@ class AlpacaBroker:
             with _parsing("account", rid):
                 status = account.get("crypto_status")
                 tier = account.get("crypto_tier")
+                if type(tier) is not int:
+                    raise ValueError("crypto_tier is not an integer")
             if str(status).upper() != "ACTIVE":
                 raise BrokerError(
                     "crypto trading not active on this account: "
@@ -401,7 +409,7 @@ class AlpacaBroker:
             # UUID hex is case-insensitive: `_ORDER_ID` accepts an upper-case id (set by SQL)
             # and Alpaca answers in lower case (Fable review 2 nit).
             if _str(raw["id"]).lower() != order_id.lower():
-                raise ValueError("the response is another order")
+                raise _Answered(f"alpaca get_order: the response is another order (request {rid})")
             state, filled = self._state(raw, rid)
             avg = raw.get("filled_avg_price")
             return OrderStatus(
@@ -625,7 +633,7 @@ class AlpacaBroker:
                     fields=fields,
                     request_id=rid,
                 )
-                raise BrokerError(f"alpaca ack does not match the order (request {rid})")
+                raise _Answered(f"alpaca ack does not match the order (request {rid})")
             try:
                 status, _ = self._state(raw, rid)
             except UnknownOrderStatus as e:  # the order is live; the operator needs its id
@@ -763,14 +771,15 @@ def _aware(raw: object) -> datetime:
 def _parsing(what: str, request_id: str | None) -> Iterator[None]:
     """A response with missing, mistyped or non-numeric fields is a broker failure, not a
     crash. The message carries the cause's type name and the request id, never the cause's
-    text (it can quote response data). A nested `BrokerError` (`_slash_symbol`, an unsafe
-    ack id) gets the request id appended; one that already names it (`UnknownOrderStatus`,
-    `order_state`'s fill contradiction, the ack mismatch) passes unchanged. Every raise is
-    `from None`."""
+    text (it can quote response data). A nested plain `BrokerError` (`_slash_symbol`, an unsafe
+    ack id) gets the request id appended; any subclass passes unchanged, by type
+    (`_Answered`, which names the request id already: `order_state`'s fill contradictions,
+    the ack mismatch, the another-order error; `UnknownOrderStatus`, `OrderNotFound`). Every
+    raise is `from None`."""
     try:
         yield
     except BrokerError as e:
-        if "(request " in str(e):
+        if type(e) is not BrokerError:
             raise
         raise BrokerError(f"{e} (request {request_id})") from None
     except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError) as e:

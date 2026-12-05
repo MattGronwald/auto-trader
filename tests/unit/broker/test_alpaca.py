@@ -21,6 +21,8 @@ from autotrader.broker.alpaca import (
     ASSET_RULES_TTL_S,
     FEE_TIERS,
     AlpacaBroker,
+    _Answered,
+    _parsing,
     order_state,
 )
 from autotrader.broker.alpaca_http import LIVE_URL, PAPER_URL, AlpacaHttp
@@ -118,7 +120,7 @@ async def test_each_ack_field_mismatch_raises_and_logs_the_broker_id(field: str)
     r.add("POST", "/v2/orders", 200, {**entry["json"], field: CHANGED[field]})
     with capture_logs() as logs, pytest.raises(BrokerError) as e:
         await (await broker(r)).submit_order(order_from(entry["body"]))
-    assert type(e.value) is BrokerError
+    assert type(e.value) is _Answered
     (line,) = [x for x in logs if x["event"] == "alpaca.ack_mismatch"]
     assert line["order_id"] == entry["json"]["id"] and line["fields"][0].startswith(field)
 
@@ -167,6 +169,54 @@ async def test_get_order_with_another_id_is_a_broker_error() -> None:  # builder
     r.add("GET", f"/v2/orders/{other}", 200, resting)
     with pytest.raises(BrokerError, match="request rid-1"):
         await (await broker(r)).get_order(other)
+
+
+async def test_get_order_for_another_id_says_so() -> None:
+    resting = probe("D2-resting", run="round2")["json"]
+    other = "00000000-0000-4000-8000-0000000000ff"
+    r = Router()
+    r.add("GET", f"/v2/orders/{other}", 200, resting)
+    with pytest.raises(BrokerError) as e:
+        await (await broker(r)).get_order(other)
+    text = str(e.value)
+    assert "another order" in text and text.count("(request rid-1)") == 1
+    assert resting["id"] not in text and e.value.__cause__ is None
+
+
+def test_parsing_keeps_a_broker_error_subclass_by_type() -> None:
+    with pytest.raises(OrderNotFound) as e, _parsing("x", "rid-1"):
+        raise OrderNotFound("some order")
+    assert type(e.value) is OrderNotFound and str(e.value) == "some order"
+    with pytest.raises(BrokerError) as plain, _parsing("x", "rid-1"):
+        raise BrokerError("plain")
+    assert type(plain.value) is BrokerError and str(plain.value) == "plain (request rid-1)"
+
+
+async def test_a_boolean_crypto_tier_is_refused() -> None:
+    with pytest.raises(BrokerError, match="unexpected alpaca account response"):
+        await connect(account_router({**ACCOUNT, "crypto_tier": True}))
+
+
+async def test_a_string_crypto_tier_is_refused() -> None:
+    with pytest.raises(BrokerError):
+        await connect(account_router({**ACCOUNT, "crypto_tier": "1"}))
+
+
+async def test_an_off_pattern_ack_field_is_withheld_in_the_mismatch_log() -> None:
+    entry = probe("E-entry")
+    r = Router()
+    r.add("POST", "/v2/orders", 200, {**entry["json"], "side": "x" * 70})
+    with capture_logs() as logs, pytest.raises(BrokerError):
+        await (await broker(r)).submit_order(order_from(entry["body"]))
+    (line,) = [x for x in logs if x["event"] == "alpaca.ack_mismatch"]
+    assert line["fields"][0].endswith("<withheld: 70 chars>")
+
+
+async def test_a_403_with_a_non_dict_body_is_rejected_without_message() -> None:
+    r = Router()
+    r.add("POST", "/v2/orders", 403, ["not", "a", "dict"])
+    with pytest.raises(OrderRejected, match="<no message>"):
+        await (await broker(r)).submit_order(order_from(ENTRY["body"]))
 
 
 async def test_get_order_compares_the_uuid_ignoring_hex_case() -> None:  # Fable review 2 nit
@@ -503,7 +553,7 @@ def test_a_fill_status_without_a_positive_fill_is_a_broker_error(raw: str, fille
     # `UnknownOrderStatus`. A negative fill fails for every mapped status.
     with pytest.raises(BrokerError) as e:
         order_state(raw, Decimal(filled), "rid-9")
-    assert type(e.value) is BrokerError and "(request rid-9)" in str(e.value)
+    assert type(e.value) is _Answered and "(request rid-9)" in str(e.value)
     assert filled not in str(e.value)
 
 
@@ -519,7 +569,7 @@ async def test_order_reads_and_acks_with_filled_and_no_fill_are_broker_errors(ca
     r.add(method, path, 200, body)
     with pytest.raises(BrokerError) as e:
         await _invoke(await broker(r), call)
-    assert type(e.value) is BrokerError  # not UnknownOrderStatus: the read failed
+    assert type(e.value) is _Answered  # not UnknownOrderStatus: the read failed
     assert str(e.value).count("(request rid-1)") == 1  # `_parsing` does not append it again
     assert e.value.__cause__ is None and e.value.__suppress_context__
     assert r.unrouted == []
@@ -1083,7 +1133,9 @@ async def test_position_read_failures_are_broker_errors(
     assert e.value.__cause__ is None and r.unrouted == []
 
 
-async def test_a_transport_error_text_is_not_echoed_by_connect() -> None:
+async def test_a_transport_error_text_is_not_echoed_by_connect(
+    recorded: list[AlpacaHttp],
+) -> None:
     # The transport error text can carry request details; only the type name is surfaced.
     marker = f"https://user:pass@paper-api/... {SECRET}"
 
@@ -1094,6 +1146,7 @@ async def test_a_transport_error_text_is_not_echoed_by_connect() -> None:
         await AlpacaBroker.connect(settings(), transport=httpx.MockTransport(handler))
     assert "pass" not in str(e.value) and SECRET not in str(e.value)
     assert "ReadError" in str(e.value)
+    assert e.value.__cause__ is None and [h.closed for h in recorded] == [True]
 
 
 @pytest.mark.parametrize(
