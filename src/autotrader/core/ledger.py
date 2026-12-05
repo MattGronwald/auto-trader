@@ -753,6 +753,10 @@ class Ledger:
         if order.fills_override and final and u.filled_qty > applied:
             synthetic = _synthetic(order, u, applied, [*booked.values()], new)
             if synthetic is not None:
+                # held to the same rules as a real fill: an `avg_fill_price` <= 0 would book
+                # a non-positive price through the fallback
+                if (broken := _check_fill(order, synthetic)) is not None:
+                    raise _Anomaly("invalid_fill", broken)
                 new.append(synthetic)
                 applied = u.filled_qty
         # An exit sells an exact qty (its free holding, via submit_order), but rows from

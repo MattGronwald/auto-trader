@@ -837,6 +837,39 @@ async def test_the_override_never_builds_a_fill_on_a_buy_row(
     assert (await get_order(sessions, r)).settled_at is None
 
 
+@pytest.mark.parametrize("avg", ["0", "-1"])
+async def test_a_non_positive_average_is_invalid_fill(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession], avg: str
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+
+    assert await ledger.apply(upd(r, "canceled", "0.0005", avg=avg)) == "anomaly"
+
+    (anomaly,) = await anomalies(sessions)
+    assert (anomaly["kind"], "price" in anomaly["detail"]) == ("invalid_fill", True)
+    assert [f.side for f in await fill_rows(sessions)] == ["buy"]
+    order = await get_order(sessions, r)
+    assert (order.incident, order.settled_at) == ("fills_missing", None)
+
+
+async def test_an_override_without_a_broker_id_is_invalid_fill(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    async with sessions() as s:
+        await s.execute(update(m.Order).where(m.Order.id == r).values(broker_order_id=None))
+        await s.commit()
+
+    assert await ledger.apply(upd(r, "canceled", "0.0005", avg="100")) == "anomaly"
+
+    (anomaly,) = await anomalies(sessions)
+    assert (anomaly["kind"], "broker id None" in anomaly["detail"]) == ("invalid_fill", True)
+    assert [f.side for f in await fill_rows(sessions)] == ["buy"]
+    assert (await get_order(sessions, r)).incident == "fills_missing"
+
+
 async def test_an_override_without_a_fee_schedule_is_invalid_fill(
     ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
