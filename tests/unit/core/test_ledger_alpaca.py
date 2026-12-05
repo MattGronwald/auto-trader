@@ -1,6 +1,7 @@
 """Ledger against Alpaca-shaped fills (WP 1.6b; spec 2026-12-04-alpaca-fills-ledger-
 design.md): fill validation, loose comparison of estimated fees, the coin-fee rounding
-allowance (spec 4, 4.1). Shared harness for the later 1.6b ledger tests."""
+allowance (spec 4, 4.1), the fills_missing guard (6.1) and the synthetic sell fill of a
+`fills_override` row (6.2). Shared harness for the later 1.6b ledger tests."""
 
 from collections.abc import AsyncIterator, MutableMapping
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ from autotrader.core.admission import journal_holdings
 from autotrader.core.bus import EventBus
 from autotrader.core.kill import PAUSED_KEY
 from autotrader.core.ledger import Ledger
+from autotrader.core.repair import commit, prepare_oversell
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
@@ -123,9 +125,13 @@ def fill(
 
 
 def upd(
-    row_id: int, status: str, filled: str, *fills: Fill, fees: FeeSchedule | None = ALPACA
+    row_id: int,
+    status: str,
+    filled: str,
+    *fills: Fill,
+    fees: FeeSchedule | None = ALPACA,
+    avg: str | None = None,
 ) -> OrderUpdate:
-    """Task 10 adds the `avg` parameter with the field it needs."""
     return OrderUpdate(
         order_row_id=row_id,
         status=status,
@@ -133,6 +139,7 @@ def upd(
         fills=fills,
         min_qty=D("0.0001"),
         fees=fees,
+        avg_fill_price=None if avg is None else D(avg),
     )
 
 
@@ -614,3 +621,265 @@ async def test_the_fills_missing_guard(
     assert [(e.payload["order_row_id"], e.payload["reason"]) for e in events] == [
         (ok, "fills_missing")
     ]
+
+
+# --- the synthetic sell fill of a `fills_override` row (spec 6.2) ------------------------
+
+SUBMITTED = T0 + timedelta(seconds=30)  # the sell row's submitted_at: the synthetic fill's ts
+TWELVE = D("1e-12")
+
+
+async def flagged(
+    sessions: async_sessionmaker[AsyncSession],
+    qty: str = "0.0005",
+    *,
+    side: str = "sell",
+    broker_id: str = "s1",
+    incident: str | None = "fills_missing",
+) -> int:
+    """A row `repair fills-missing` flagged: `fills_override` set, the incident still open."""
+    r = await row(sessions, side, qty, broker_id=broker_id, submitted_at=SUBMITTED)
+    async with sessions() as s:
+        await s.execute(
+            update(m.Order)
+            .where(m.Order.id == r)
+            .values(
+                fills_override=True,
+                incident=incident,
+                incident_at=None if incident is None else SUBMITTED,
+            )
+        )
+        await s.commit()
+    return r
+
+
+async def get_order(sessions: async_sessionmaker[AsyncSession], row_id: int) -> m.Order:
+    async with sessions() as s:
+        order = await s.get(m.Order, row_id)
+        assert order is not None
+        return order
+
+
+async def events_of(sessions: async_sessionmaker[AsyncSession], type_: str) -> list[Any]:
+    async with sessions() as s:
+        return list(await s.scalars(select(m.Event.payload).where(m.Event.type == type_)))
+
+
+def sell_fill(fid: str, qty: str, price: str, *, seconds: int = 31) -> Fill:
+    return fill(fid, "s1", "sell", qty, price, ts=T0 + timedelta(seconds=seconds))
+
+
+async def test_a_flagged_row_books_one_synthetic_fill_for_the_shortfall(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+
+    with capture_logs() as logs:
+        assert await ledger.apply(upd(r, "canceled", "0.0005", avg="100")) == "applied"
+
+    (synthetic,) = [f for f in await fill_rows(sessions) if f.side == "sell"]
+    fee, asset = estimate_fee("sell", D("0.0005"), D(100), ALPACA)
+    assert (synthetic.broker_fill_id, synthetic.qty, synthetic.price, synthetic.ts) == (
+        "override:s1",
+        D("0.0005"),
+        D(100),
+        SUBMITTED,
+    )
+    assert (synthetic.fee, synthetic.fee_asset, synthetic.fee_estimated) == (fee, asset, True)
+    order = await get_order(sessions, r)
+    assert order.settled_at is not None
+    assert (order.filled_qty, order.incident, order.incident_at) == (D("0.0005"), None, None)
+    (cleared,) = await events_of(sessions, "OrderIncidentCleared")
+    assert (cleared["order_row_id"], cleared["reason"]) == (r, "fills_missing")
+    assert "risk.order_incident_cleared" in [x["event"] for x in logs]
+    assert await anomalies(sessions) == []
+
+
+async def test_the_synthetic_price_completes_the_rows_notional(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    real = sell_fill("f1", "0.0002", "101")
+    assert await ledger.apply(upd(r, "partially_filled", "0.0002", real)) == "applied"
+
+    assert await ledger.apply(upd(r, "canceled", "0.0005", real, avg="100.4")) == "applied"
+
+    synthetic = {f.broker_fill_id: f for f in await fill_rows(sessions)}["override:s1"]
+    expected = ((D("0.0005") * D("100.4")) - D("0.0002") * D(101)) / D("0.0003")
+    assert (synthetic.qty, synthetic.price) == (D("0.0003"), expected.quantize(TWELVE))
+    assert (await get_order(sessions, r)).settled_at is not None
+
+
+async def test_qty_counts_from_the_booked_total_when_a_booked_fill_is_missing_from_the_read(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    first = sell_fill("f1", "0.0002", "101")
+    assert await ledger.apply(upd(r, "partially_filled", "0.0002", first)) == "applied"
+    second = sell_fill("f2", "0.0001", "100", seconds=32)
+
+    # f1 is booked but missing from this read: it still counts
+    assert await ledger.apply(upd(r, "canceled", "0.0005", second, avg="100.4")) == "applied"
+
+    booked = {f.broker_fill_id: f for f in await fill_rows(sessions) if f.side == "sell"}
+    assert set(booked) == {"f1", "f2", "override:s1"}
+    expected = (D("0.0005") * D("100.4") - D("0.0002") * D(101) - D("0.0001") * D(100)) / D(
+        "0.0002"
+    )
+    assert (booked["override:s1"].qty, booked["override:s1"].price) == (
+        D("0.0002"),
+        expected.quantize(TWELVE),
+    )
+    order = await get_order(sessions, r)
+    assert (order.filled_qty, order.settled_at is not None) == (D("0.0005"), True)
+
+
+async def test_a_non_positive_price_falls_back_to_the_average(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    real = sell_fill("f1", "0.0004", "200")  # 0.08 of notional > 0.0005 * 100
+    assert await ledger.apply(upd(r, "partially_filled", "0.0004", real)) == "applied"
+
+    with capture_logs() as logs:
+        assert await ledger.apply(upd(r, "canceled", "0.0005", real, avg="100")) == "applied"
+
+    synthetic = {f.broker_fill_id: f for f in await fill_rows(sessions)}["override:s1"]
+    assert (synthetic.qty, synthetic.price) == (D("0.0001"), D(100))
+    (warning,) = [x for x in logs if x["event"] == "ledger.override_price_fallback"]
+    assert warning["log_level"] == "warning"
+    assert warning["order_row"] == r
+
+
+async def test_no_synthetic_fill_when_the_real_fills_arrived(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    one, two = sell_fill("f1", "0.0002", "101"), sell_fill("f2", "0.0003", "100", seconds=32)
+
+    assert await ledger.apply(upd(r, "filled", "0.0005", one, two, avg="100.4")) == "applied"
+
+    assert {f.broker_fill_id for f in await fill_rows(sessions) if f.side == "sell"} == {
+        "f1",
+        "f2",
+    }
+    order = await get_order(sessions, r)
+    assert (order.settled_at is not None, order.incident) == (True, None)
+
+
+async def test_real_fills_arriving_partly_after_the_repair_book_and_the_rest_is_synthetic(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    real = sell_fill("f1", "0.0002", "101")
+
+    assert await ledger.apply(upd(r, "canceled", "0.0005", real, avg="100.4")) == "applied"
+
+    booked = {f.broker_fill_id: f for f in await fill_rows(sessions) if f.side == "sell"}
+    assert set(booked) == {"f1", "override:s1"}
+    expected = ((D("0.0005") * D("100.4")) - D("0.0002") * D(101)) / D("0.0003")
+    assert (booked["override:s1"].qty, booked["override:s1"].price) == (
+        D("0.0003"),
+        expected.quantize(TWELVE),
+    )
+    order = await get_order(sessions, r)
+    assert (order.settled_at is not None, order.incident) == (True, None)
+
+
+async def test_a_synthetic_fill_beyond_the_position_is_oversell_and_repair_oversell_settles_it(
+    ledger: Ledger, bus: EventBus, sessions: async_sessionmaker[AsyncSession]
+) -> None:  # Fable M4 (spec 9)
+    position = await open_btc(ledger, sessions, "0.0002")  # qty JOURNAL, allowance Q (n = 1)
+    r = await flagged(sessions, "0.0003")
+    final = upd(r, "canceled", "0.0003", avg="100")
+
+    assert await ledger.apply(final) == "anomaly"
+
+    (anomaly,) = await anomalies(sessions)
+    assert anomaly["kind"] == "oversell"
+    assert [f.side for f in await fill_rows(sessions)] == ["buy"]
+    order = await get_order(sessions, r)
+    assert (order.incident, order.settled_at) == ("fills_missing", None)
+
+    plan = await prepare_oversell(sessions, r)
+    await commit(bus, plan, evidence="checked the order at Alpaca", operator="op", now=T0)
+
+    assert await ledger.apply(final) == "applied"
+
+    (synthetic,) = [f for f in await fill_rows(sessions) if f.side == "sell"]
+    assert (synthetic.broker_fill_id, synthetic.qty) == ("override:s1", D("0.0003"))
+    assert synthetic.external_qty == D("0.0003") - JOURNAL - Q
+    order = await get_order(sessions, r)
+    assert (order.settled_at is not None, order.incident) == (True, None)
+    assert (await get_position(sessions, position.id)).closed_at is not None
+    (sold,) = await events_of(sessions, "ExternalHoldingSold")
+    assert (sold["order_row_id"], D(sold["external_qty"])) == (r, D("0.0003") - JOURNAL - Q)
+    assert len(await events_of(sessions, "OrderIncidentCleared")) == 1
+
+
+async def test_the_override_never_builds_a_fill_on_a_buy_row(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:  # Fable N4
+    r = await flagged(sessions, side="buy", broker_id="b1", incident=None)
+
+    assert await ledger.apply(upd(r, "canceled", "0.0005", avg="100")) == "anomaly"
+
+    (anomaly,) = await anomalies(sessions)
+    assert anomaly["kind"] == "invalid_fill"
+    assert "buy" in anomaly["detail"]
+    assert await fill_rows(sessions) == []
+    assert (await get_order(sessions, r)).settled_at is None
+
+
+async def test_an_override_without_a_fee_schedule_is_invalid_fill(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+
+    assert await ledger.apply(upd(r, "canceled", "0.0005", fees=None, avg="100")) == "anomaly"
+
+    (anomaly,) = await anomalies(sessions)
+    assert (anomaly["kind"], "fee schedule" in anomaly["detail"]) == ("invalid_fill", True)
+    assert [f.side for f in await fill_rows(sessions)] == ["buy"]
+
+
+async def test_a_flagged_update_without_avg_price_books_no_fill(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+
+    with capture_logs() as logs:
+        assert await ledger.apply(upd(r, "canceled", "0.0005")) == "applied"
+
+    assert [f.side for f in await fill_rows(sessions)] == ["buy"]
+    order = await get_order(sessions, r)
+    assert (order.status, order.settled_at, order.incident) == ("canceled", None, "fills_missing")
+    (warning,) = [x for x in logs if x["event"] == "ledger.override_without_price"]
+    assert warning["order_row"] == r
+    assert await anomalies(sessions) == []
+
+
+async def test_a_late_update_after_the_override_settled_is_a_noop(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:  # dry run B: `apply` directly, `apply_all` reads only unsettled rows
+    await open_btc(ledger, sessions, "0.001")
+    r = await flagged(sessions)
+    assert await ledger.apply(upd(r, "canceled", "0.0005", avg="100")) == "applied"
+    before = await fill_rows(sessions)
+
+    with capture_logs() as logs:
+        late = upd(r, "filled", "0.0005", sell_fill("f1", "0.0005", "100"), avg="100")
+        assert await ledger.apply(late) == "noop"
+
+    assert [f.id for f in await fill_rows(sessions)] == [f.id for f in before]
+    (warning,) = [x for x in logs if x["event"] == "ledger.late_fill_after_override"]
+    assert (warning["log_level"], warning["order_row"]) == ("warning", r)
+    assert await anomalies(sessions) == []

@@ -65,6 +65,15 @@ the row also clears `incident` and `incident_at` (`OrderIncidentCleared`), so it
 clears itself. Until then it holds its symbol on every pass, also on one where its own update
 booked or settled it (`apply_all`, plan call 7).
 
+A `fills_missing` sell row an operator flagged (`repair fills-missing` sets
+`orders.fills_override`, WP 1.6b spec 6.2) whose final update reports more filled qty than is
+booked gets one synthetic fill for the shortfall, `override:<broker order id>`, priced from
+the update's `avg_fill_price` so the row's fills reach its notional, at the row's
+`submitted_at`, with the estimated taker fee. It books through `_sell` like any sell fill
+(`oversell` included). A settled row holding it drops a later update with new fills
+(`ledger.late_fill_after_override`, `noop`); every other settled row keeps
+`fill_after_settle`.
+
 Money columns are text on SQLite, so Decimal values are compared in Python, never in SQL.
 """
 
@@ -81,7 +90,7 @@ from sqlalchemy import CursorResult, func, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from autotrader.broker.base import Account, Fill
+from autotrader.broker.base import Account, Fill, estimate_fee
 from autotrader.core.bus import DomainEvent, EventBus
 from autotrader.core.cycle import CycleState, CycleTransitioned, check_edge
 from autotrader.core.kill import PAUSED_KEY
@@ -98,6 +107,8 @@ _RANK = {"new": 1, "partially_filled": 2}  # pending / unknown: 0, final: 3
 # `core/repair.py` accepts for `link` / `not-submitted`.
 _TYPE_A_STATUSES = ("pending", "unknown")
 _D0 = Decimal(0)
+_PRICE_QUANTUM = Decimal("1e-12")  # the journal's price precision (`_reprice`)
+_OVERRIDE = "override:"  # the synthetic fill id's prefix (WP 1.6b spec 6.2)
 CASH_CHECK_KEY = "cash_check"
 CASH_TOLERANCE_PER_FILL = Decimal("0.02")  # Alpaca rounds up per fill (spec 5)
 CashResult = Literal["baseline", "ok", "discrepancy", "skipped"]
@@ -333,6 +344,54 @@ def _dedupe(fills: Sequence[Fill]) -> list[Fill]:
         if first != fill:
             raise _Anomaly("fill_mismatch", f"fill {fill.fill_id} differs within one update")
     return list(seen.values())
+
+
+def _synthetic(
+    order: Order, u: OrderUpdate, applied: Decimal, booked: Sequence[FillRow], new: Sequence[Fill]
+) -> Fill | None:
+    """The one fill that books a flagged row's shortfall `u.filled_qty - applied` (WP 1.6b
+    spec 6.2): id `override:<broker order id>`, priced so all of the row's fills (booked and
+    new) reach `u.filled_qty * avg_fill_price`, quantized to 1e-12 (the journal's precision,
+    as `_reprice`), or the average itself when that is not positive; `ts` the row's
+    `submitted_at`; the estimated taker fee. None (logged) when the update has no average
+    price: nothing to price it with."""
+    if u.avg_fill_price is None:
+        log.warning("ledger.override_without_price", order_row=order.id)
+        return None
+    if order.side != "sell" or order.broker_order_id is None or order.symbol is None:
+        raise _Anomaly(
+            "invalid_fill",
+            f"override on order row {order.id}: needs a sell with a broker id and a symbol "
+            f"(side {order.side}, broker id {order.broker_order_id}, symbol {order.symbol})",
+        )
+    if u.fees is None:
+        raise _Anomaly("invalid_fill", f"override on order row {order.id}: no fee schedule")
+    qty = u.filled_qty - applied
+    notional = sum((r.qty * r.price for r in booked), _D0) + sum(
+        (f.qty * f.price for f in new), _D0
+    )
+    price = ((u.filled_qty * u.avg_fill_price - notional) / qty).quantize(_PRICE_QUANTUM)
+    if price <= 0:
+        log.warning(
+            "ledger.override_price_fallback",
+            order_row=order.id,
+            price=str(price),
+            avg_fill_price=str(u.avg_fill_price),
+        )
+        price = u.avg_fill_price
+    fee, fee_asset = estimate_fee("sell", qty, price, u.fees)
+    return Fill(
+        fill_id=f"{_OVERRIDE}{order.broker_order_id}",
+        order_id=order.broker_order_id,
+        symbol=order.symbol,
+        side="sell",
+        qty=qty,
+        price=price,
+        fee=fee,
+        fee_asset=fee_asset,
+        ts=order.submitted_at,
+        fee_estimated=True,
+    )
 
 
 async def verify_unit(session: AsyncSession, event: DomainEvent) -> bool:
@@ -635,6 +694,14 @@ class Ledger:
     async def _book(
         self, session: AsyncSession, u: OrderUpdate, unit: _Unit
     ) -> tuple[DomainEvent, ...] | None:
+        """Book one update in the caller's transaction; returns its events, or None.
+
+        The override path (WP 1.6b spec 6.2): a sell row `repair fills-missing` flagged
+        (`fills_override`, read here in this transaction) whose final update reports more
+        filled qty than is booked gets one synthetic fill for the shortfall after the real
+        fills it was given (`_synthetic`), and books and settles like any sell. A settled row
+        holding such a fill drops a later update that brings new fills
+        (`ledger.late_fill_after_override`) instead of raising `fill_after_settle`."""
         now = self._clock()
         quantum = u.fees.coin_fee_quantum if u.fees is not None else None
         order = await session.get(Order, u.order_row_id)
@@ -666,11 +733,28 @@ class Ledger:
             else:
                 new.append(fill)
         if order.settled_at is not None:
+            if new and any(fid.startswith(_OVERRIDE) for fid in booked):
+                # Runs only for a row that settled after `apply_all` read the unsettled rows
+                # and before this unit, or for a direct `apply` (dry run B): `apply_all`
+                # itself skips rows that are already settled. Since plan call 14, only the
+                # sync loop reads a flagged row, so no engine path delivers such a stale
+                # update: the branch is defensive (Codex round 3). The synthetic fill stands.
+                log.warning(
+                    "ledger.late_fill_after_override",
+                    order_row=order.id,
+                    fill_ids=[f.fill_id for f in new],
+                )
+                return None
             if new:
                 raise _Anomaly("fill_after_settle", f"new fill {new[0].fill_id} on a settled order")
             return None  # a stale update for an order that is already settled
         applied = order.filled_qty + sum((f.qty for f in new), _D0)
         final = u.status in FINAL
+        if order.fills_override and final and u.filled_qty > applied:
+            synthetic = _synthetic(order, u, applied, [*booked.values()], new)
+            if synthetic is not None:
+                new.append(synthetic)
+                applied = u.filled_qty
         # An exit sells an exact qty (its free holding, via submit_order), but rows from
         # journals that closed with close_position can exceed their recorded qty: the sell
         # side stays exempt. Only an entry's own qty bounds it.
@@ -947,7 +1031,7 @@ class Ledger:
         rows = list(await session.scalars(select(FillRow).where(FillRow.order_id == order.id)))
         qty = sum((r.qty for r in rows), _D0)
         vwap = sum((r.qty * r.price for r in rows), _D0) / qty
-        position.entry_price = _norm(vwap.quantize(Decimal("1e-12")))
+        position.entry_price = _norm(vwap.quantize(_PRICE_QUANTUM))
 
     async def _complete_cycle(
         self, session: AsyncSession, order: Order, applied: Decimal, now: datetime

@@ -112,6 +112,9 @@ class OrderUpdate(_Frozen):
     # The broker's fee schedule; its `coin_fee_quantum` bounds the ledger's fee-rounding
     # allowance (WP 1.6b spec 4). None only for local finals, like `min_qty`.
     fees: FeeSchedule | None = None
+    # The status read's average fill price; the ledger prices the synthetic fill of a row
+    # flagged `fills_override` from it (WP 1.6b spec 6.2). None when the broker gave none.
+    avg_fill_price: Dec | None = None
 
 
 class OrderResolution(_Frozen):

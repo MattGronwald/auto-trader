@@ -149,8 +149,9 @@ class Order(Base):
     incident_at: Mapped[datetime | None]
     resolve_since: Mapped[datetime | None]
     excess_external: Mapped[bool] = mapped_column(default=False, server_default=false())
-    # WP 1.6b (spec 2026-12-04-alpaca-fills-ledger-design.md): the order's fills were set by
-    # an operator override rather than read from the broker.
+    # WP 1.6b (spec 2026-12-04-alpaca-fills-ledger-design.md 6.2): an operator
+    # (`repair fills-missing`) authorised booking the sell's missing fills from its order
+    # status; the ledger books one synthetic fill for the shortfall.
     fills_override: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
