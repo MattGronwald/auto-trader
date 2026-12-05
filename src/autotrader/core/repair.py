@@ -234,6 +234,8 @@ async def precheck_fills_missing(
             f"order row {row_id} needs a broker id and a fills_missing incident "
             f"(broker id {order.broker_order_id}, incident {order.incident})"
         )
+    if order.fills_override:
+        raise RepairRefused(f"order row {row_id} is already flagged fills_override")
     return order, order.broker_order_id
 
 

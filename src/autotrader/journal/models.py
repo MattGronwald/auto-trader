@@ -216,7 +216,7 @@ class Position(Base):
     trail_stop: Mapped[Decimal | None]
     exit_trigger: Mapped[str | None] = mapped_column(String(16))
     exit_triggered_at: Mapped[datetime | None]
-    # WP 1.6b: base-asset quantity lost to fee rounding on this trade's fills.
+    # WP 1.6b: the sell excess this position's own coin-fee rounding allowance absorbed.
     fee_rounding_qty: Mapped[Decimal] = mapped_column(default=Decimal(0), server_default="0")
 
 

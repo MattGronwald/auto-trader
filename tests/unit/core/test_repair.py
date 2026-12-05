@@ -762,6 +762,7 @@ async def test_fills_missing_flags_a_sell_row_and_records_the_status(r: Rig) -> 
         "no_incident",
         "other_incident",
         "settled",
+        "already_flagged",
         "not_final",
         "zero_fill",
         "no_avg_price",
@@ -780,6 +781,10 @@ async def test_fills_missing_refusals(r: Rig, case: str) -> None:
     )
     if case == "settled":
         await settle(r.sessions, row)
+    if case == "already_flagged":
+        async with r.sessions() as s:
+            await s.execute(update(m.Order).where(m.Order.id == row).values(fills_override=True))
+            await s.commit()
     read = {
         "not_final": status_of(status="partially_filled"),
         "zero_fill": status_of(filled="0"),
@@ -795,6 +800,7 @@ async def test_fills_missing_refusals(r: Rig, case: str) -> None:
         "no_incident": "fills_missing",
         "other_incident": "fills_missing",
         "settled": "already settled",
+        "already_flagged": "already flagged",
         "not_final": "not final",
         "zero_fill": "filled quantity",
         "no_avg_price": "average fill price",

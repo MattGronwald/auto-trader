@@ -464,10 +464,10 @@ class AlpacaBroker:
         fails every pass. Foreign activities are skipped before any validation; the matches
         merge with the first read by activity id (spec 6.1)."""
         _check_order_id(order_id)
-        fills = await self._fills_by_order(order_id)
+        fills = _merge(await self._fills_by_order(order_id))  # a duplicate must not count twice
         if sum((f.qty for f in fills), Decimal(0)) < filled_qty:
-            fills += await self._fills_by_time(order_id, since)
-        return _merge(fills)
+            fills = _merge(fills + await self._fills_by_time(order_id, since))
+        return fills
 
     async def _fills_by_time(self, order_id: str, since: datetime) -> list[Fill]:
         fills: list[Fill] = []

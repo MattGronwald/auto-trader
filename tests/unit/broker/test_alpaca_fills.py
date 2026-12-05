@@ -229,6 +229,16 @@ async def test_the_time_read_merges_with_the_order_id_read() -> None:
     assert [f.fill_id for f in fills] == [a["id"], b["id"]]
 
 
+async def test_a_duplicate_activity_in_the_order_id_read_does_not_skip_the_time_read() -> None:
+    a, b = activity(1), activity(2)
+    r = Router()
+    r.add("GET", PATH, 200, [a, a])  # summed twice, merged once: still short of 2 * BUY_QTY
+    r.add("GET", PATH, 200, [a, b])
+    fills = await read(r, filled_qty=2 * BUY_QTY)
+    assert [f.fill_id for f in fills] == [a["id"], b["id"]]
+    assert len(r.requests) == 2
+
+
 async def test_a_time_read_copy_with_other_values_is_a_broker_error() -> None:
     r = Router()
     r.add("GET", PATH, 200, [activity(1)])

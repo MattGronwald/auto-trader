@@ -602,8 +602,9 @@ FROM orders WHERE incident = 'fills_missing' AND settled_at IS NULL;
 
 `repair link` and `repair not-submitted` refuse a `fills_missing` row (the order is linked and
 exists). If the fills never appear, the row stays unsettled for good: a partly filled sell is
-never retried by the Position Manager, a buy's coins get no stop, take-profit or time exit, and
-flatten never completes. Then follow the section for its side below.
+never retried by the Position Manager, a buy's coins get no stop, take-profit or time exit when
+none of its fills were booked, and flatten never completes. Then follow the section for its side
+below.
 
 ### A sell order whose fills are missing
 
@@ -672,8 +673,12 @@ the journal above the broker and admission closed for good.
 - **Stop condition:** without the fills from Alpaca's API, write nothing to the journal: no
   SQL, no repair command.
 - **Containment:** the symbol is already blocked for entries and `risk.order_incident_open` keeps
-  alerting. The coins are unmanaged: no stop, take-profit or time exit, and flatten does not
-  complete. Do **not** sell them by hand: once the fills are booked the journal would hold a
+  alerting. If none of the buy's fills were booked, the coins are unmanaged: no stop,
+  take-profit or time exit, and flatten does not complete. If some were booked, a journal
+  position exists and the Position Manager can exit it, selling the broker's whole
+  `qty_available`, unbooked coins included; that sell row is then held behind the incident row
+  on every pass and stays unsettled (the symbol blocked, flatten incomplete, admission closed
+  after a restart) until the buy's fills appear. Do **not** sell them by hand: once the fills are booked the journal would hold a
   position the broker no longer has, which nothing in WP 1.6b resolves. If the risk forces a
   sale anyway, that is an escalated manual reconciliation, not a procedure here.
 - **Escalation:** ask Alpaca support to make the order's fills visible (or to confirm them),
