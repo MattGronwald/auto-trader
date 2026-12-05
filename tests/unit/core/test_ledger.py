@@ -548,7 +548,10 @@ async def test_a_known_fill_with_another_execution_time_is_an_anomaly(
 
     moved = first.fills[0].model_copy(update={"ts": first.fills[0].ts + timedelta(days=1)})
     assert await ledger.apply(first.model_copy(update={"fills": (moved,)})) == "anomaly"
+    assert await paused(sessions)
     assert anomaly_kind(await event_rows(sessions)) == "fill_mismatch"
+    (order,) = await orders(sessions)
+    assert order.filled_qty == D("0.5")
 
 
 async def test_a_final_status_below_the_applied_qty_is_overfilled(
