@@ -39,6 +39,11 @@ fills only (call 5, Task 7); exactly 1,000 fills read one more page before decid
 open `fills_missing` row is re-read only by the sync loop and after every other row (call 14,
 Task 8; departs from spec 6.1 for `check()`); the probe note's sell-fee figures corrected
 (`docs/alpaca-notes.md`).
+**Revised 2026-12-05 after the second Codex round on PR #46** (three findings, owner "go" on
+all, marked "Codex round 2"): the shortfall total takes both terms from one journal snapshot
+(`repo.booked_fills`, call 5, Task 7); incident rows are re-read after `_resolve`, so the
+resolver's lookups keep their budget (call 14, Task 8); the page cap reads "10 data pages plus
+one overflow check" and spec 6 gets a dated note (Global Constraints, Task 14).
 **Revised 2026-12-05 after a Fable review of this plan** (verdict "ready with fixes", no
 critical finding; owner "go" on all, marked "Fable"): `read_order_status` gets its own `risk/`
 tests in Task 9 (I1); the `after` + `until` + paging combination was probed read-only on paper
@@ -64,8 +69,10 @@ owner's rule is the exact trailer below in every dispatch.
   - fee: buy `ceil(qty * taker_bps / 10_000, 1e-9)` in `base`; sell
     `ceil(qty * price * taker_bps / 10_000, 0.01)` in `quote`; always taker; up per fill (3.2).
   - `coin_fee_quantum`: Alpaca `1e-9` every tier, SimBroker `None` (3.2).
-  - `order_fills`: `direction=asc`, `page_size=100`, `page_token` = last id, at most **10 pages**,
-    more raises `BrokerError` (6). Activity id `^\d{17}::<uuid>$`, at most 64 chars.
+  - `order_fills`: `direction=asc`, `page_size=100`, `page_token` = last id, at most **10 data
+    pages plus one overflow check** (a full 10th page reads one more page: empty returns the
+    1,000 fills, any entry raises `BrokerError`) (6, dated note in Task 14).
+    Activity id `^\d{17}::<uuid>$`, at most 64 chars.
   - time read: `after = since - 5 min`, upper bound `since + 5 min + 10 s`, at most **3 pages**,
     at the cap return the matches (6.1).
   - `fills_missing` at `submitted_at + order_resolution_timeout_s` (80 s); re-read at most every
@@ -95,9 +102,12 @@ owner's rule is the exact trailer below in every dispatch.
    `FILLS_LOOKBACK == risk.resolve.CREATED_AT_SKEW`.
 5. **Shortfall total** *(revised 2026-12-05, Codex review of PR #46 P2-1; was
    `max(sum read, row.filled_qty)`, which undercounts when the journal holds fill A and the read
-   returns only new fill B)*: `row.filled_qty` plus the qty of the distinct fills read whose ids
-   are not booked yet (`repo.booked_fill_ids`, read only for a final status above
-   `row.filled_qty`); a final status above that total is a shortfall.
+   returns only new fill B; *revised again, Codex round 2 P2: both terms come from one journal
+   snapshot*)*: the summed qty of the row's booked fills plus the qty of the distinct fills read
+   whose ids are not in that snapshot (`repo.booked_fills` -> `{broker_fill_id: qty}`, read only
+   for a final status above `row.filled_qty`, after the broker read). `row.filled_qty` (read
+   before the broker call) is not a term: the ledger may book a fill in between, and the stale
+   total plus a now-booked id would undercount. A final status above that total is a shortfall.
 6. **`risk.fills_pending`** is rate-limited per row to once per 60 s (the incident reminder's
    period).
 7. **Hold-back:** in `apply_all`, any row with an open incident holds its symbol for the rest of
@@ -124,8 +134,10 @@ owner's rule is the exact trailer below in every dispatch.
 14. *(Codex review of PR #46 P2-3, owner 2026-12-05: options (a)+(b); departs from spec 6.1
     "Its reads fail: the row lands in `failed`" for `check()`)* An open `fills_missing` row is
     re-read **only by the sync loop** (`sync_orders`), never by `check()`, and the sync loop reads
-    due incident rows **after** every other row. So a hanging incident read can use only what
-    is left of the sync loop's budget, and never an entry's. Consequence: a failing incident
+    due incident rows **after** every other row **and after `_resolve`** *(Codex round 2 P2: the
+    resolver's lookups share the budget, so reading incidents before them could starve a
+    linkable pending order)*. So a hanging incident read can use only what is left of the sync
+    loop's budget once every other row is read and resolved, and never an entry's. Consequence: a failing incident
     re-read lands in the sync loop's `failed`, but no longer makes `check()` reject entries on
     other symbols; its own symbol stays blocked (`read.incidents`) and
     `risk.order_incident_open` keeps alerting. A hanging `order_fills` of an ordinary linked row
@@ -697,6 +709,13 @@ async def test_a_read_that_omits_a_booked_fill_but_brings_the_rest_is_no_candida
     # B booked, row settled
 async def test_a_read_that_omits_a_booked_fill_and_a_new_one_is_a_candidate(): ...
     # same, but the read returns nothing new while A + B is final -> shortfall, incident at 80 s
+async def test_a_fill_booked_during_the_broker_read_is_no_shortfall(): ...
+    # Codex round 2 P2: the row has A booked; the order is final with A + B and the read returns
+    # A and B. A stub broker's order_fills books B through the ledger (Ledger.apply with an
+    # update carrying B) before it returns, so the engine's row snapshot (filled = A) is stale
+    # while the journal holds A and B. Past the bound: no shortfall, no risk.fills_pending, no
+    # fills_missing resolution (with row.filled_qty + unbooked read qty it would be A < A + B)
+async def test_booked_fills_maps_each_fill_id_to_its_qty(): ...  # repo, two fills, other row's excluded
 async def test_a_non_final_shortfall_is_no_candidate(): ...
     # partially_filled with lag. Not via r.entry(): entries are IOC, so a partial fill ends
     # canceled (final). Submit a GTC limit buy on the sim and journal it linked (dry run).
@@ -709,12 +728,12 @@ row has no incident, is unsettled, has that broker id and a final status; each o
 violated (incl. a re-linked row with another broker id, and status `new`) writes nothing.
 
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement.** Add `async def booked_fill_ids(session, order_row_id: int) ->
-  set[str]` to `journal/repo.py` (the `broker_fill_id`s of the row's fill rows). In `_read`,
-  after a successful `_read_order`: if `update.status in FINAL` and `update.filled_qty >
-  row.filled_qty`, read the row's booked ids (outside any `wait_for`, as every journal read) and
-  compute `seen = row.filled_qty + sum(qty of distinct fills read whose id is not booked)`
-  (plan call 5); if `seen < update.filled_qty`, append the row to `read.shortfalls` and log `risk.fills_pending` (warning; `order_row`,
+- [ ] **Step 3: Implement.** Add `async def booked_fills(session, order_row_id: int) ->
+  dict[str, Decimal]` to `journal/repo.py` (`broker_fill_id -> qty` of the row's fill rows, one
+  query). In `_read`, after a successful `_read_order`: if `update.status in FINAL` and
+  `update.filled_qty > row.filled_qty`, read the row's booked fills (outside any `wait_for`, as
+  every journal read) and compute `seen = sum(booked.values()) + sum(qty of distinct fills read
+  whose id is not in booked)` (plan call 5; one snapshot, never `row.filled_qty`); if `seen < update.filled_qty`, append the row to `read.shortfalls` and log `risk.fills_pending` (warning; `order_row`,
   `broker_order_id`, `filled_qty`, `seen_qty`) at most once per 60 s per row on `self._monotonic`.
   In `_resolve`, for each shortfall row with `now >= row.submitted_at +
   self._resolution_timeout`, append the incident resolution and add it to `incidents`. In
@@ -773,6 +792,13 @@ async def test_a_hanging_incident_reread_does_not_starve_a_healthy_order(): ...
     # BTC's (so row order alone would read BTC first). Engine io_timeout_s=0.05 and a still
     # te.Mono (as in Task 11). One sync_orders pass: the ETH update is in the result and books,
     # the BTC row is in `failed`. (check() is covered by the test above: it never reads it.)
+async def test_a_hanging_incident_reread_does_not_starve_the_resolver(): ...
+    # Codex round 2 P2: a due BTC fills_missing row whose order_fills hangs, and an ETH pending
+    # row without broker id (type (a)) whose order exists on the sim under its client id, past
+    # the link bound. Engine io_timeout_s=0.05; a te.Mono that advances by the time each awaited
+    # call spent (the hang moves it to the deadline), so a spent budget is visible. One
+    # sync_orders pass: a `link` resolution for the ETH row is in the result (the resolver ran
+    # before the incident read), the BTC row is in `failed`, its incident reason unchanged
 async def test_its_failing_read_is_failed_and_never_a_type_b_candidate(): ...
     # get_order raises OrderNotFound for its id: in SyncResult.failed, no start_clock, no
     # get_order_by_client_id call, incident reason unchanged
@@ -791,16 +817,20 @@ accepts only `LINKABLE_INCIDENTS`, `not-submitted` only rows without a broker id
 
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.**
-  - `_read(deadline, *, reread_incidents: bool)`: `sync_orders` passes True, `_sync`
-    (`check()`) False (plan call 14). An incident row is added to `read.incidents` as today. With
-    `reread_incidents`, a due `fills_missing` row (no attempt recorded or `mono - last >= 30.0`)
-    is collected and read with `_read_order` **after the loop over every other row** (plan call
-    14 (b)); record the attempt before reading. `check()` never reads it. *(dry run)* `_resolve` records `mono` for the row when it emits
+  - `_read(deadline)` reads no incident row: an incident row is added to `read.incidents` as
+    today, and a due `fills_missing` row (no attempt recorded or `mono - last >= 30.0`) is also
+    appended to a new `_Read.due_incidents: list[Order]`. *(Codex round 2 P2)* `sync_orders`
+    becomes `read = await self._read(deadline)`, `result = await self._resolve(read, deadline)`,
+    then `return await self._reread_incidents(read.due_incidents, result, deadline)`: the due
+    rows are read with `_read_order` **after every other row and after the resolver's lookups**
+    (plan call 14 (b)); record the attempt before each read; the method returns `result` with
+    their updates appended to `updates` and their failures to `failed`. `_sync` (`check()`)
+    ignores `due_incidents`, so `check()` never reads them (call 14 (a)). *(dry run)* `_resolve` records `mono` for the row when it emits
     the `fills_missing` incident: that pass already read it, so the next read is 30 s later.
     After a restart nothing is recorded, so the first pass reads it (Review Focus 3). Its failures (`OrderNotFound`, `UnknownOrderStatus`, any `Exception`)
-    go to the sync loop's `read.failed` only (plan call 14: `check()` never sees them), never to
+    go to the sync loop's `result.failed` only (plan call 14: `check()` never sees them), never to
     `read.candidates`, never `_status_unknown`. Its successful
-    update goes to `read.updates`, not to `shortfalls`. Prune the dict to open `fills_missing` rows.
+    update goes to `result.updates`, not to `shortfalls`. Prune the dict to open `fills_missing` rows.
   - `apply_all`: after a row with `row.incident is not None` was applied (any outcome), add its
     symbol to `held` (plan call 7).
   - `_book`: defer only `order.incident not in (None, "fills_missing")`. When the unit settles a
@@ -1062,7 +1092,9 @@ async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ..
 - [ ] **Step 2: Write:**
   - PLAN: 1.6 row (1.6b done, what it delivered), state line, D23 dated note with this plan's
     calls 1-14 (read all of D23 and the 1.6 row for claims the calls change, not only the new
-    note; call 14 departs from spec 6.1 and gets a dated note in the spec's 6.1 too), D20 (10)
+    note; call 14 departs from spec 6.1 and gets a dated note in the spec's 6.1 too; the
+    `order_fills` page cap is "10 data pages plus one overflow check" and gets a dated note in
+    spec 6, which says 10 pages), D20 (10)
     dated note (a `fills_missing` row books and clears itself), the 1.6d list (partial-IOC and
     multi-fill paper tests, a deterministically failing `order_fills` under I1, one
     `fills_missing` row in the request-rate measurement, a hanging `order_fills` of an ordinary
