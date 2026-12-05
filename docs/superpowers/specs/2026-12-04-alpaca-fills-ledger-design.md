@@ -33,6 +33,10 @@ case has no hand-written journal changes; it is stop, contain, escalate, and it 
 only when the fills become visible to the running core. Marked "Codex R4". Choices made here that D23 does not fix
 are marked **(builder call)**.
 
+**Implemented 2026-12-05** (WP 1.6b, plan `docs/superpowers/plans/2026-12-04-alpaca-fills-ledger.md`,
+calls 1-14). Where the implementation departs from or settles a point of this spec, a dated note
+in that section says so (4, 6, 6.1); the text above each note is kept as reviewed.
+
 ## 1. Scope and intent
 
 WP 1.6 makes Alpaca paper trading possible in four sub-WPs (PLAN 1.6 row, owner 2026-11-12).
@@ -86,6 +90,9 @@ What it does **not** do:
   (D21 (8)); 1.6 was to revisit it with the coin-fee rounding.
 - The cash check accepts a difference of 1 cent per booked fill.
 - `AlpacaBroker.order_fills` raises `OrderMethodsUnavailable`.
+
+*Note 2026-12-05:* this section records the state before WP 1.6b; the cash tolerance is now 2
+cents per booked fill and `order_fills` is implemented (sections 5, 6).
 
 ## 3. Alpaca fills and their fee (D23)
 
@@ -189,6 +196,13 @@ they get the same allowance. An `external` sell without a journal position has n
 Admission's holdings check (D21 (8)) is unchanged: it allows a broker holding larger than the
 journal, which is the only deviation 3.2 permits.
 
+*Note 2026-12-05 (implementation, plan call 1):* the quantum reaches the ledger as
+`OrderUpdate.fees: FeeSchedule | None` (the whole schedule, set by `_read_order` from
+`fee_schedule()`), not `OrderUpdate.fee_quantum`: the synthetic sell fill (6.2) needs
+`taker_bps` as well. The quantum is `fees.coin_fee_quantum`; `fees` None means no allowance. The
+shared fee function of 3.2 is `estimate_fee(side, qty, price, fees)` in `broker/base.py`, with
+the constant `COIN_FEE_QUANTUM = 1e-9` (plan call 2). Section 11 call 2 reads accordingly.
+
 ### 4.1 Unused allowance carried with dust (Fable 3)
 
 A position that closes with dust leaves its remainder in `symbol_dust`, but the broker may
@@ -280,6 +294,11 @@ ledger's own line of defence, independent of the broker, and tested with SimBrok
   puts the row in `failed` every pass, which rejects entries on every symbol, like a failing
   `get_order` today. Its typed error and bounded path join 1.6d's I1 precondition (Fable 4).
 
+*Note 2026-12-05 (implementation; Codex review of PR #46):* the page cap is **10 data pages
+plus one overflow check**, not "at most 10 pages": a full 10th page reads one more page; an empty
+one returns the 1,000 fills, any entry raises `BrokerError` (`alpaca order_fills: more than 1000
+fills for one order`). Exactly 1,000 fills is therefore a valid order, not a failure.
+
 ### 6.1 Fills that don't show up (D23, owner 2026-12-04: option 1a)
 
 Alpaca documents the `order_id` filter as returning the fills of a "completely filled
@@ -338,6 +357,27 @@ unsettled order. So a shortfall gets a fallback read and, if it persists, a boun
   clears `incident` and `incident_at` and publishes an `OrderIncidentCleared` event **(builder
   call for the name)**. The ledger module docstring ("only an operator repair clears it") and
   D20 (10) get a dated note: a `fills_missing` row books and clears itself.
+- *Note 2026-12-05 (implementation, departs from this section for `check()`; plan call 14,
+  owner 2026-12-05 after the Codex review of PR #46, options (a)+(b)):* an open `fills_missing`
+  row is re-read **only by the sync loop** (`sync_orders`), never by `check()`, and after every
+  other row and after `_resolve`, with what is left of the sync loop's budget. So "Its reads
+  fail: the row lands in `failed`" above holds for the sync loop's `failed` only: a failing or
+  hanging re-read no longer makes `check()` reject entries on other symbols or use an entry's
+  budget; its own symbol stays blocked (`read.incidents`) and `risk.order_incident_open` keeps
+  alerting. A hanging `order_fills` of an ordinary linked row can still use an entry's budget,
+  as a hanging `get_order` can (a 1.6d item). Since `check()` no longer reads a flagged row,
+  the in-flight update case of 6.2 can only arise in the narrow window between `apply_all`'s
+  row read and `apply`; the `ledger.late_fill_after_override` branch is kept as defensive.
+- *Note 2026-12-05 (implementation, plan call 3):* the time read sends its upper bound as
+  Alpaca's `until` parameter; the server ends the paging there instead of the adapter stopping
+  "at the first activity past it", so a foreign activity's `transaction_time` is never parsed.
+  The combination (`after` + `until` + `direction=asc` + `page_size` + `page_token`) was probed
+  read-only on paper on 2026-12-05 (`docs/alpaca-notes.md`); `until`'s inclusivity is not
+  settled and nothing depends on it.
+- *Note 2026-12-05 (implementation, plan call 13):* the third guard keeps "status final", and
+  `apply_all` applies the pass's resolutions before its updates, so when the first read that
+  sees the order final is already past the bound (a restart after downtime), the incident is
+  written one pass (2 s) later than the bound.
 - `repair link` and `repair not-submitted` refuse it. **`repair oversell` accepts it**
   (Fable R2 I3): a `fills_missing` sell whose late or synthetic fills then exceed position +
   dust + allowance is an `oversell` anomaly; the unit rolls back, so the incident stays, and
@@ -543,7 +583,8 @@ in `ledger.py` `_book`, the incident skip in `engine.py` `_read`; Fable R2 M7).
 
 1. Fee rounded **up per fill** (coin to 1e-9, USD to a cent), always taker.
 2. `FeeSchedule.coin_fee_quantum` (Alpaca 1e-9, SimBroker None) carries the bound;
-   `OrderUpdate.fee_quantum` hands it to the ledger.
+   `OrderUpdate.fee_quantum` hands it to the ledger. *(2026-12-05: implemented as
+   `OrderUpdate.fees`, see the note in section 4.)*
 3. Allowance per position = quantum x booked base-fee buy fills, applied after carried dust
    (revised after the builder check); absorbed qty in `positions.fee_rounding_qty`; the
    unused part carried with dust in `symbol_dust.rounding_allowance` (Fable).
@@ -551,7 +592,8 @@ in `ledger.py` `_book`, the incident skip in `engine.py` `_read`; Fable R2 M7).
    compared on re-read.
 5. New anomaly kind `invalid_fill`.
 6. `order_fills` caps at 10 pages, the time read at 3; the time read starts 5 min
-   (`CREATED_AT_SKEW`) before `submitted_at`.
+   (`CREATED_AT_SKEW`) before `submitted_at`. *(2026-12-05: 10 data pages plus one overflow
+   check, see the note in section 6.)*
 7. M8 is done here, not in 1.6d.
 8. `order_fills(order_id, *, since, filled_qty)`; the incident-cleared event's name is left
    to the builder.

@@ -3,8 +3,9 @@
 Each operation is two steps. `prepare_*` reads the order row, checks the command's
 preconditions and returns a `RepairPlan` (the columns it will change, their current values
 and the new ones); any failed precondition raises `RepairRefused` with the reason the CLI
-prints. `commit` writes the plan's row change and one `OperatorRepair` audit event (for `link`
-also the broker order that proved the match, `broker_view`) in one
+prints. `commit` writes the plan's row change and one `OperatorRepair` audit event (with the
+broker read that proved the repair, `broker_view`: for `link` the broker order that proved the
+match, for `fills_missing` the order status) in one
 `EventBus.publish_tx` unit, and only while every planned column still holds the value the
 plan read (conditional `UPDATE`; `not_submitted` also re-checks that the row still has no
 broker id); otherwise nothing is written and it raises `RepairRefused`.

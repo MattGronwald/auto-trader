@@ -208,7 +208,8 @@ def order_state(raw: str, filled_qty: Decimal, request_id: str | None = None) ->
     itself before decoding `filled_qty` and raises with it filtered through `AlpacaHttp.diag`.
 
     For a mapped status, a negative `filled_qty`, or `filled` / `partially_filled` without a
-    positive one, contradicts itself and raises a plain `BrokerError`: the read failed, the row
+    positive one, contradicts itself and raises `_Answered` (a `BrokerError` that already names
+    the request id, so `_parsing` passes it through unchanged): the read failed, the row
     stays unsettled (Codex P2-2, PR #43). The message names only a mapped status. An unlisted
     status is checked first, so it always takes the bounded `unknown_status` path whatever its
     `filled_qty`."""
