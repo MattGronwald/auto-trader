@@ -175,8 +175,7 @@ class BrokerError(Exception):
 
 
 class OrderMethodsUnavailable(BrokerError):
-    """The adapter refuses order writes (Alpaca until WP 1.6d) or cannot serve the call
-    yet (`order_fills` until WP 1.6b).
+    """The adapter refuses order writes (Alpaca until WP 1.6d).
 
     Nothing was sent, so callers record `not_submitted` (D18 decision 10)."""
 

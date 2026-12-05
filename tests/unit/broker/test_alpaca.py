@@ -1333,12 +1333,6 @@ async def test_cancellation_is_not_swallowed() -> None:
     await http.aclose()
 
 
-async def test_order_fills_is_not_implemented_until_wp_1_6b() -> None:
-    b = await broker(Router())
-    with pytest.raises(OrderMethodsUnavailable, match=r"until WP 1\.6b"):
-        await b.order_fills("any", since=datetime(2026, 12, 1, tzinfo=UTC), filled_qty=Decimal(1))
-
-
 def test_broker_order_is_the_wire_order() -> None:
     # order_from mirrors the probe body (guards the helper the tests above rely on)
     assert order_from(ENTRY["body"]) == BrokerOrder(
