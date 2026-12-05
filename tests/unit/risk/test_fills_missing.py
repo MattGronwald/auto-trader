@@ -1,6 +1,9 @@
 """Final orders whose fills stay missing (WP 1.6b spec 6.1, plan calls 5, 6, 13): the read step
 detects a shortfall (`risk.fills_pending`), the sync loop's resolver raises `fills_missing` at
 `submitted_at + order_resolution_timeout_s`, and the ledger writes it under its third guard.
+While it is open (Task 8, plan calls 7 and 14) only the sync loop re-reads it, at most every
+30 s and after every other row and the resolver; it holds its symbol, and its fills appearing
+book, settle and clear it.
 
 Reuses the order resolver rig (`tests/unit/risk/test_resolver.py`): SimBroker, a migrated
 SQLite journal, the engine `Clock`/`Mono`, and `ledger.apply_all(await engine.sync_orders())`
@@ -22,19 +25,22 @@ from structlog.testing import capture_logs
 import tests.unit.risk.test_engine as te
 import tests.unit.risk.test_resolver as tr
 from autotrader.broker.base import BrokerError, BrokerOrder, Fill
-from autotrader.broker.sim import FillPlan, FillStep, SimBroker
+from autotrader.broker.sim import FillPlan, FillStep
+from autotrader.core.bus import EventBus
 from autotrader.core.kill import ControlGate
+from autotrader.core.repair import commit, prepare_oversell
 from autotrader.journal import models as m
 from autotrader.journal import repo
-from autotrader.risk.types import OrderUpdate, SyncResult
+from autotrader.risk.types import ExitRequest, OrderUpdate, SyncResult
 
 BTC, ETH, NOW, SEC = tr.BTC, tr.ETH, tr.NOW, tr.SEC
 Rig = tr.Rig
 
 
-class Fills(SimBroker):
+class Fills(tr.LookupSpy):
     """Hides, fails or hangs `order_fills` per broker order id; `hidden_fills` drops single
-    executions by fill id from the read."""
+    executions by fill id from the read. Records every `get_order` (`reads`), client-id
+    lookup (`lookups`) and `order_fills` call (`fill_reads`)."""
 
     def __init__(self, **kw: Any) -> None:
         super().__init__(**kw)
@@ -42,14 +48,23 @@ class Fills(SimBroker):
         self.failing: set[str] = set()
         self.hanging: set[str] = set()
         self.hidden_fills: set[str] = set()
+        self.fill_reads: list[str] = []
         # Runs inside `order_fills` after the read, before it returns (Codex round 2 P2).
         self.during_read: Callable[[], Awaitable[None]] | None = None
+        # Runs when a hanging read is cancelled: a test moves its budget clock by the time
+        # the hang spent (Task 8).
+        self.after_hang: Callable[[], None] | None = None
 
     async def order_fills(
         self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
     ) -> list[Fill]:
+        self.fill_reads.append(order_id)
         if order_id in self.hanging:
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                if self.after_hang is not None:
+                    self.after_hang()
         if order_id in self.failing:
             raise BrokerError("fills read failed")
         if order_id in self.hidden:
@@ -88,12 +103,13 @@ def sim(r: Rig) -> Fills:
     return r.sim
 
 
-async def hidden_entry(r: Rig, symbol: str = BTC) -> tuple[int, str]:
-    """An entry that fills at the broker while its fills stay hidden from the read."""
+async def hidden_entry(r: Rig, symbol: str = BTC, bar: int = 31) -> tuple[int, str]:
+    """An entry that fills at the broker on bar `bar` while its fills stay hidden from the
+    read (the sim stamps a submit with its latest bar of any symbol)."""
     result = await r.entry(symbol)
     assert result.decision.approved and result.broker_order_id is not None
     sim(r).hidden.add(result.broker_order_id)
-    r.sim.process_bar(tr.bar(31, symbol))
+    r.sim.process_bar(tr.bar(bar, symbol))
     assert (await r.sim.get_order(result.broker_order_id)).status == "filled"
     assert result.order_row_id is not None
     return result.order_row_id, result.broker_order_id
@@ -347,3 +363,273 @@ async def test_entries_on_other_symbols_go_on(r: Rig) -> None:
     assert not btc.decision.reasons[0].startswith("state unavailable")
     eth = await r.entry(ETH)
     assert eth.decision.approved, eth.decision.reasons
+
+
+# --- living with an open incident (Task 8, spec 6.1, plan calls 7 and 14) ---------------
+
+
+async def at(r: Rig, seconds: float) -> SyncResult:
+    """One sync pass with the clock at `NOW + seconds` and the budget clock at `seconds`."""
+    r.mono.t = seconds
+    return await r.sync_at(seconds)
+
+
+async def open_incident(r: Rig, symbol: str = BTC) -> tuple[int, str]:
+    """A hidden entry whose `fills_missing` incident is written by the pass at 80 s, which
+    also records the row's read for the 30 s cadence."""
+    row, oid = await hidden_entry(r, symbol)
+    await at(r, 2)
+    await at(r, 80)
+    assert (await tr.order(r.sessions, row)).incident == "fills_missing"
+    return row, oid
+
+
+async def later_sell(r: Rig) -> int:
+    """A BTC exit journaled after the incident row; its fills are visible."""
+    sold = await r.engine.exit(ExitRequest(symbol=BTC, reason="stop"))
+    assert sold.order_row_id is not None and sold.status == "new"
+    r.sim.process_bar(tr.bar(32, BTC))
+    assert r.sim.fills()[-1].order_id == sold.broker_order_id
+    return sold.order_row_id
+
+
+def updated(result: SyncResult) -> list[int]:
+    return [u.order_row_id for u in result.updates]
+
+
+def lean(r: Rig, mono: te.Mono, io_timeout_s: float = 0.05) -> Callable[[], Awaitable[SyncResult]]:
+    """A fresh engine (nothing recorded, as after a restart) on the rig's broker, journal and
+    clock with a small budget; returns one sync pass through the rig's ledger."""
+    engine = te.make_engine_(
+        r.sim,
+        r.sessions,
+        r.gate,
+        view=tr.View(),
+        clock=r.clock,
+        monotonic=mono,
+        io_timeout_s=io_timeout_s,
+        ledger=r.ledger,
+    )
+
+    async def sync() -> SyncResult:
+        result = await engine.sync_orders()
+        await r.ledger.apply_all(result)
+        return result
+
+    return sync
+
+
+async def test_an_open_fills_missing_row_is_read_at_most_every_30_s(r: Rig) -> None:
+    row, oid = await hidden_entry(r)
+    await at(r, 2)
+    sim(r).reads.clear()
+    with capture_logs() as logs:
+        await at(r, 80)  # reads it, raises the incident and records the read
+        assert sim(r).reads.count(oid) == 1
+        assert (await tr.order(r.sessions, row)).incident == "fills_missing"
+        for s in range(82, 110, 2):
+            result = await at(r, s)
+            assert row not in updated(result) and row not in result.failed
+        assert sim(r).reads.count(oid) == 1
+        read = await r.engine._read(r.mono() + 10)
+        assert read.incidents == {row: "fills_missing"} and read.due_incidents == []
+        result = await at(r, 110)
+        assert sim(r).reads.count(oid) == 2
+        assert row in updated(result)
+    reminders = [e for e in logs if e["event"] == "risk.order_incident_open"]
+    assert reminders[0]["order_rows"] == [{"order_row": row, "reason": "fills_missing"}]
+    assert len(reminders) == 1  # 60 s apart: at 80 s only
+
+
+async def test_it_holds_its_symbol_on_every_pass_also_on_a_noop(r: Rig) -> None:
+    row, _ = await open_incident(r)
+    # A later BTC buy (journaled, fills visible): unlike a sell, nothing else defers it.
+    later, _ = await gtc_row(r)
+    r.sim.process_bar(tr.bar(32, BTC))
+    for s in range(82, 142, 2):  # skipped passes and the read passes at 110 s and 140 s
+        result = await at(r, s)
+        assert await tr.fills(r.sessions, later) == []
+        assert (await tr.order(r.sessions, later)).settled_at is None
+        if s in (110, 140):
+            assert row in updated(result)  # read and applied: nothing to book (noop)
+    assert (await tr.order(r.sessions, row)).incident == "fills_missing"
+
+
+async def test_its_fills_appearing_book_settle_and_clear_the_incident(r: Rig) -> None:
+    row, oid = await open_incident(r)
+    sell = await later_sell(r)
+    sim(r).hidden.discard(oid)
+    with capture_logs() as logs:
+        await at(r, 110)
+    cleared = await tr.order(r.sessions, row)
+    assert cleared.settled_at is not None
+    assert (cleared.incident, cleared.incident_at) == (None, None)
+    assert [f.broker_fill_id for f in await tr.fills(r.sessions, row)] == [f"{oid}:1"]
+    (event,) = await tr.events(r.sessions, "OrderIncidentCleared")
+    assert event.payload["order_row_id"] == row
+    assert (event.payload["reason"], event.payload["broker_order_id"]) == ("fills_missing", oid)
+    (line,) = [e for e in logs if e["event"] == "risk.order_incident_cleared"]
+    assert (line["log_level"], line["order_row"], line["reason"]) == ("info", row, "fills_missing")
+    assert await tr.fills(r.sessions, sell) == []  # held on the pass that cleared it (call 7)
+    await at(r, 112)
+    assert (await tr.order(r.sessions, sell)).settled_at is not None
+    assert len(await tr.fills(r.sessions, sell)) == 1
+
+
+async def test_a_buy_row_stays_open_with_nothing_booked_while_fills_stay_missing(
+    r: Rig,
+) -> None:
+    row, oid = await open_incident(r)
+    sim(r).reads.clear()
+    rig = r
+    for s in (120, 160, 200, 240, 280):  # five read passes over 200 s
+        if s == 200:
+            rig = rig.restart()
+        await at(rig, s)
+        kept = await tr.order(r.sessions, row)
+        assert (kept.incident, kept.settled_at, kept.filled_qty) == ("fills_missing", None, D(0))
+        assert await tr.fills(r.sessions, row) == []
+        async with r.sessions() as s_:
+            assert await repo.open_position_symbols(s_) == set()
+    assert sim(r).reads == [oid] * 5  # every pass was due (the restart's at once)
+
+
+async def test_check_never_reads_an_open_fills_missing_row(r: Rig) -> None:
+    row, oid = await open_incident(r)
+    r.mono.t, r.clock.now = 110, NOW + 110 * SEC  # the row is due
+    sim(r).reads.clear()
+    sim(r).fill_reads.clear()
+    eth = await r.entry(ETH)
+    assert eth.decision.approved, eth.decision.reasons
+    btc = await r.entry(BTC)
+    assert not btc.decision.approved
+    assert not btc.decision.reasons[0].startswith("state unavailable")
+    assert oid not in sim(r).reads and oid not in sim(r).fill_reads
+    assert r.engine._fills_missing_read_at == {row: 80.0}  # check() records nothing
+
+
+async def test_a_hanging_incident_reread_does_not_starve_a_healthy_order(r: Rig) -> None:
+    btc_row, btc_oid = await open_incident(r)
+    eth = await r.entry(ETH)
+    assert eth.order_row_id is not None and eth.order_row_id > btc_row
+    r.sim.process_bar(tr.bar(32, ETH))
+    sim(r).hanging.add(btc_oid)
+    r.clock.now = NOW + 82 * SEC
+    result = await lean(r, te.Mono())()
+    assert eth.order_row_id in updated(result)
+    assert result.failed == (btc_row,)
+    assert (await tr.order(r.sessions, eth.order_row_id)).settled_at is not None
+    assert btc_oid in sim(r).fill_reads  # the incident read did start, and hung
+
+
+async def test_a_hanging_incident_reread_does_not_starve_the_resolver(r: Rig) -> None:
+    btc_row, btc_oid = await open_incident(r)
+    cid = await tr.next_entry_cid(r.sessions)
+    ack = await r.sim.submit_order(
+        BrokerOrder(symbol=ETH, side="buy", qty=D("0.01"), type="market", client_order_id=cid)
+    )
+    submitted = tr.bar(31, ETH).ts  # the sim's created_at: its latest bar
+    eth_row = await tr.insert_row(r.sessions, cid=cid, symbol=ETH, submitted_at=submitted)
+    sim(r).hanging.add(btc_oid)
+    mono = te.Mono()
+    sim(r).after_hang = lambda: setattr(mono, "t", mono.t + 0.05)  # the hang spends it all
+    r.clock.now = submitted + 90 * SEC  # past the ETH row's bound: unlooked-up = incident
+    result = await lean(r, mono)()
+    assert tr.actions(result) == [(eth_row, "link", None)]
+    (link,) = result.resolutions
+    assert link.broker_order_id == ack.order_id
+    assert result.failed == (btc_row,)
+    assert (await tr.order(r.sessions, btc_row)).incident == "fills_missing"
+    assert btc_oid in sim(r).fill_reads  # the incident read ran after the lookup
+
+
+async def test_a_spent_budget_leaves_unattempted_incident_reads_due(r: Rig) -> None:
+    btc_row, btc_oid = await hidden_entry(r)
+    eth_row, eth_oid = await hidden_entry(r, ETH, bar=32)
+    await at(r, 2)
+    await at(r, 80)
+    for row in (btc_row, eth_row):
+        assert (await tr.order(r.sessions, row)).incident == "fills_missing"
+    sim(r).hidden.discard(eth_oid)
+    sim(r).hanging.add(btc_oid)
+    mono = te.Mono()
+    sim(r).after_hang = lambda: setattr(mono, "t", mono.t + 0.05)
+    sync = lean(r, mono)
+    sim(r).reads.clear()
+    r.clock.now = NOW + 82 * SEC
+    first = await sync()
+    assert first.failed == (btc_row, eth_row)
+    assert sim(r).reads == [btc_oid]  # no broker call for ETH: the budget was spent
+    mono.t += 2
+    r.clock.now = NOW + 84 * SEC
+    second = await sync()
+    assert sim(r).reads == [btc_oid, eth_oid]  # BTC is not due again, ETH still is
+    assert second.failed == ()
+    cleared = await tr.order(r.sessions, eth_row)
+    assert cleared.settled_at is not None and cleared.incident is None
+    assert len(await tr.fills(r.sessions, eth_row)) == 1
+
+
+async def test_its_failing_read_is_failed_and_never_a_type_b_candidate(r: Rig) -> None:
+    row, oid = await open_incident(r)
+    r.sim.forget(oid)
+    with capture_logs() as logs:
+        result = await at(r, 110)
+    assert result.failed == (row,)
+    assert tr.actions(result) == []  # no start_clock, no incident
+    assert sim(r).lookups == []
+    assert r.engine._status_unknown == set()
+    kept = await tr.order(r.sessions, row)
+    assert (kept.incident, kept.resolve_since) == ("fills_missing", None)
+    assert [e["order_row"] for e in logs if e["event"] == "risk.order_sync_failed"] == [row]
+
+
+async def test_a_restart_neither_delays_nor_resets_fills_missing(r: Rig) -> None:
+    """Review Focus 3."""
+    row, oid = await hidden_entry(r)
+    await at(r, 2)
+    await at(r, 60)
+    first = r.restart()  # (a) inside the window: the bound counts from submitted_at
+    assert fills_missing(await at(first, 80)) == [row]
+    assert (await tr.order(r.sessions, row)).incident == "fills_missing"
+    await at(first, 82)
+    second = first.restart()  # (b) with the incident open: no read recorded
+    sim(r).reads.clear()
+    result = await at(second, 84)
+    assert sim(r).reads == [oid]
+    assert row in updated(result)
+
+
+async def test_a_fills_missing_sell_oversell_is_repaired_by_repair_oversell(r: Rig) -> None:
+    entry, _ = await tr.acked_entry(r)
+    r.sim.process_bar(tr.bar(31, BTC))
+    await at(r, 2)
+    assert (await tr.order(r.sessions, entry)).settled_at is not None
+    await r.sim.submit_order(  # coins bought outside the journal, above the min notional
+        BrokerOrder(symbol=BTC, side="buy", qty=D("0.05"), type="market", client_order_id="x-1")
+    )
+    r.sim.process_bar(tr.bar(32, BTC))
+    sold = await r.engine.exit(ExitRequest(symbol=BTC, reason="stop"))  # submitted at +2 s
+    assert sold.order_row_id is not None and sold.broker_order_id is not None
+    sell, oid = sold.order_row_id, sold.broker_order_id
+    sim(r).hidden.add(oid)
+    r.sim.process_bar(tr.bar(33, BTC))
+    await at(r, 4)
+    await at(r, 82)
+    assert (await tr.order(r.sessions, sell)).incident == "fills_missing"
+    sim(r).hidden.discard(oid)
+    await at(r, 112)  # the late fill sells more than the position: rolled back
+    async with r.sessions() as s:
+        assert await repo.last_anomaly_kinds(s, [sell]) == {sell: "oversell"}
+    kept = await tr.order(r.sessions, sell)
+    assert (kept.incident, kept.settled_at) == ("fills_missing", None)
+    assert await tr.fills(r.sessions, sell) == []
+    plan = await prepare_oversell(r.sessions, sell)
+    await commit(EventBus(r.sessions), plan, evidence="checked", operator="op", now=r.clock.now)
+    await at(r, 142)
+    booked = await tr.order(r.sessions, sell)
+    assert booked.settled_at is not None and booked.excess_external
+    assert (booked.incident, booked.incident_at) == (None, None)
+    (external,) = await tr.events(r.sessions, "ExternalHoldingSold")
+    assert external.payload["external_qty"] == "0.05"
+    assert len(await tr.events(r.sessions, "OrderIncidentCleared")) == 1

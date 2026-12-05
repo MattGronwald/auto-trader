@@ -15,9 +15,10 @@ rejects or over-counts it (conservative), and a late IOC fill after a kill-flatt
 happen with or without a shared lock (fills are broker-side); the ledger books it (WP 1.5b)
 and the Position Manager manages it (WP 1.5c).
 
-`check()` first reads every unsettled order (the read step of the sync) and books it through
-the ledger (`core/ledger.py`, WP 1.5b); an unreadable order, or a symbol whose booking raised in
-the ledger, rejects every entry (`state unavailable: SyncIncomplete`). Exits never sync.
+`check()` first reads every unsettled order but the incident rows (the read step of the sync)
+and books it through the ledger (`core/ledger.py`, WP 1.5b); an unreadable order, or a symbol
+whose booking raised in the ledger, rejects every entry (`state unavailable: SyncIncomplete`).
+Exits never sync.
 After that sync, a symbol with any unsettled sell row (own or external) rejects its entries.
 
 Order resolver (WP 1.5d-2, spec 2026-11-10 3): only `sync_orders()` (the ledger's sync loop)
@@ -30,19 +31,28 @@ kept until a successful read). A row is looked up by its own journal-namespaced 
 links a type (a) row; a row without ownership proof or with a mismatching hit becomes an
 incident at once; otherwise the row becomes an incident once `order_resolution_timeout_s` has
 passed since `submitted_at` (a) or `resolve_since` (b). A lookup the budget did not reach is
-"not looked up", never a zero match. Incident rows are skipped by the read and by the resolver
-until an operator repairs them; `risk.order_incident_open` reminds every 60 s. The resolver
-never marks a row `not_submitted` (D20.2): a zero match is no proof that an order cannot exist.
+"not looked up", never a zero match. Incident rows are never read by the read step and never
+resolved; they hold their symbol until an operator repairs them, except an open
+`fills_missing` row (below), which the sync loop alone re-reads and which clears itself;
+`risk.order_incident_open` reminds every 60 s. The resolver never marks a row `not_submitted`
+(D20.2): a zero match is no proof that an order cannot exist.
 
 Missing fills (WP 1.6b spec 6.1): after a successful read of a row whose status is final and
 above the row's `filled_qty`, the read step totals what it sees from one journal snapshot: the
 qty of the row's booked fills plus that of the distinct fills read whose ids are not booked
 (never the row's `filled_qty`, read before the broker call: the ledger may book a fill in
 between). A final `filled_qty` above that total is a shortfall: `risk.fills_pending` (at most
-every 60 s per row) names it, and `check()` stops there. Only the sync loop's resolver pass
-turns a shortfall into the incident `fills_missing`, once `submitted_at +
-order_resolution_timeout_s` has passed (anchored on the journal, so a restart neither delays
-nor resets it). A read that fails is `failed`, never a shortfall; a non-final status never is.
+every 60 s per row) names it. Only the sync loop's resolver pass turns a shortfall into the
+incident `fills_missing`, once `submitted_at + order_resolution_timeout_s` has passed
+(anchored on the journal, so a restart neither delays nor resets it). A read that fails is
+`failed`, never a shortfall; a non-final status never is. `check()` sees such a row only as
+an unsettled row: before the bound it reads it like any other, and it never reads an open
+`fills_missing` row (plan call 14), which blocks only its own symbol. The sync loop re-reads an
+open one at most every `FILLS_MISSING_REREAD_S` (30 s, per process: after a restart the first
+pass reads it), after every other row and after the resolver, with what is left of its budget;
+a row the spent budget did not reach stays due. Its failures go to `failed` only (never a type
+(b) candidate, never `_status_unknown`), its update to the ledger, which books its fills and,
+when they settle the row, clears the incident.
 
 Unknown status (spec 3.4): a status read or lookup that meets an unmapped broker status
 (`UnknownOrderStatus`) means the order exists in a state we cannot book. A row whose direct read
@@ -156,6 +166,8 @@ _LOCAL_FINAL = ("not_submitted", "rejected")
 _INCIDENT_REMINDER_S = 60.0
 # How often `risk.fills_pending` repeats per row (the incident reminder's period).
 _FILLS_PENDING_S = 60.0
+# How often the sync loop re-reads an open `fills_missing` row (WP 1.6b spec 6.1).
+FILLS_MISSING_REREAD_S = 30.0
 
 
 @dataclass
@@ -171,6 +183,9 @@ class _Read:
     incidents: dict[int, str] = field(default_factory=dict)  # unsettled rows already marked
     # Final rows whose fills read short of the status (spec 6.1); `_resolve` decides them.
     shortfalls: list[Order] = field(default_factory=list)
+    # Open `fills_missing` rows due for a re-read: only `sync_orders` reads them, last
+    # (plan call 14); `check()` ignores them.
+    due_incidents: list[Order] = field(default_factory=list)
 
     def result(self) -> SyncResult:
         return SyncResult(
@@ -284,6 +299,10 @@ class RiskEngine:
         self._incident_logged_at: float | None = None  # monotonic time of the last reminder
         # Monotonic time of the last `risk.fills_pending` per row; pruned to unsettled rows.
         self._fills_pending_logged: dict[int, float] = {}
+        # Monotonic time of the last read attempt of each open `fills_missing` row (the 30 s
+        # cadence, spec 6.1); pruned to open `fills_missing` rows. Per process: after a
+        # restart the first pass reads the row.
+        self._fills_missing_read_at: dict[int, float] = {}
 
     async def _journal_id(self) -> str | None:
         """The journal's id (client ids embed it), read once and cached when found."""
@@ -528,17 +547,22 @@ class RiskEngine:
         resolver's decisions (spec 2026-11-10 3), under ONE `io_timeout_s` budget. Takes no
         lock (never delays an exit)."""
         deadline = self._monotonic() + self._io_timeout
-        return await self._resolve(await self._read(deadline), deadline)
+        read = await self._read(deadline)
+        result = await self._resolve(read, deadline)
+        return await self._reread_incidents(read.due_incidents, result, deadline)
 
     async def _sync(self, deadline: float) -> SyncResult:
-        """The read step alone (`check()`): it never spends an entry's budget on lookups."""
+        """The read step alone (`check()`): it never spends an entry's budget on lookups,
+        and never reads an open incident row (plan call 14)."""
         return (await self._read(deadline)).result()
 
     async def _read(self, deadline: float) -> _Read:
         """Per-order failures (incl. `OrderNotFound` and a spent budget) are collected,
-        never raised: the caller decides, and `check()` then fails closed. Incident rows are
-        not read (the operator has them); a successful read of a row with a type (b) clock
-        clears exactly the clock it observed."""
+        never raised: the caller decides, and `check()` then fails closed. No incident row is
+        read here: each lands in `read.incidents` (its symbol stays held), and an open
+        `fills_missing` row whose last read attempt is 30 s old (or unrecorded) is also due
+        (`read.due_incidents`), which only `sync_orders` reads, last. A successful read of a
+        row with a type (b) clock clears exactly the clock it observed."""
         now = self._clock()
         async with self._sessions() as session:
             rows = await repo.unsettled_orders(session)
@@ -546,11 +570,20 @@ class RiskEngine:
         self._fills_pending_logged = {
             k: v for k, v in self._fills_pending_logged.items() if k in unsettled
         }
+        open_missing = {row.id for row in rows if row.incident == "fills_missing"}
+        self._fills_missing_read_at = {
+            k: v for k, v in self._fills_missing_read_at.items() if k in open_missing
+        }
         read = _Read()
         min_qty: dict[str, Decimal] = {}
         for row in rows:
             if row.incident is not None:
                 read.incidents[row.id] = row.incident
+                last = self._fills_missing_read_at.get(row.id)
+                if row.id in open_missing and (
+                    last is None or self._monotonic() - last >= FILLS_MISSING_REREAD_S
+                ):
+                    read.due_incidents.append(row)
                 continue
             broker_id = row.broker_order_id
             if broker_id is None:
@@ -667,9 +700,12 @@ class RiskEngine:
         # incident is written one pass later (plan call 13); the reminder below can then name
         # the row one pass before the ledger writes it. A row whose own update never books
         # (an earlier row holds its symbol) never turns final in the journal and gets no
-        # incident: the earlier row's failure or incident is what the operator sees.
+        # incident: the earlier row's failure or incident is what the operator sees. This pass
+        # read the row, so its 30 s re-read cadence is recorded here: the next read is 30 s
+        # later.
         for row in read.shortfalls:
             if now >= row.submitted_at + self._resolution_timeout:
+                self._fills_missing_read_at[row.id] = self._monotonic()
                 resolutions.append(
                     OrderResolution(
                         order_row_id=row.id,
@@ -684,6 +720,34 @@ class RiskEngine:
         return SyncResult(
             updates=tuple(read.updates), failed=tuple(failed), resolutions=tuple(resolutions)
         )
+
+    async def _reread_incidents(
+        self, due: list[Order], result: SyncResult, deadline: float
+    ) -> SyncResult:
+        """Read the due open `fills_missing` rows with what is left of the sync loop's budget,
+        after every other row and the resolver's lookups (plan call 14), in row order. A row
+        the spent budget did not reach goes to `failed` unrecorded, so it stays due; a read
+        that started is recorded first, so one that hangs waits 30 s. A failure (any
+        exception, `OrderNotFound` and `UnknownOrderStatus` included) goes to `failed` only:
+        never a type (b) candidate, never `_status_unknown`. An update is never a shortfall:
+        the open incident already reports the row."""
+        updates = list(result.updates)
+        failed = list(result.failed)
+        min_qty: dict[str, Decimal] = {}
+        for row in due:
+            if self._monotonic() >= deadline:
+                log.error("risk.order_sync_failed", order_row=row.id, error="budget spent")
+                failed.append(row.id)
+                continue
+            self._fills_missing_read_at[row.id] = self._monotonic()
+            try:
+                update = await self._read_order(row, row.broker_order_id or "", min_qty, deadline)
+            except Exception:
+                log.exception("risk.order_sync_failed", order_row=row.id)
+                failed.append(row.id)
+            else:
+                updates.append(update)
+        return result.model_copy(update={"updates": tuple(updates), "failed": tuple(failed)})
 
     async def _decide(
         self,

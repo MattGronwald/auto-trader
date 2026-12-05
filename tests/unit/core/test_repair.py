@@ -555,7 +555,27 @@ async def test_not_submitted_refuses_an_incident_that_proves_the_order_exists(
     assert "runbook" in str(refused.value)
 
 
-# --- oversell (5.4) ---------------------------------------------------------------------
+async def test_link_and_not_submitted_refuse_a_fills_missing_row(r: Rig) -> None:
+    """WP 1.6b spec 6.1: a `fills_missing` row is linked and final; it books and clears
+    itself once its fills show up (only `repair oversell` accepts it)."""
+    cid = await own_cid(r.sessions, 1)
+    oid = await submit(r.sim, cid)
+    row = await tr.insert_row(r.sessions, cid=cid, status="filled", broker_order_id=oid)
+    async with r.sessions() as s:
+        await s.execute(
+            update(m.Order)
+            .where(m.Order.id == row)
+            .values(incident="fills_missing", incident_at=NOW)
+        )
+        await s.commit()
+    with pytest.raises(RepairRefused, match="fills_missing"):
+        await prepare_link(r.sessions, row, oid, lookup_of(r.sim))
+    with pytest.raises(RepairRefused, match="needs no broker id"):
+        await prepare_not_submitted(r.sessions, row)
+    assert await repairs(r.sessions) == []
+
+
+# --- oversell (5.4)---------------------------------------------------------------------
 
 
 async def paused(sessions: async_sessionmaker[AsyncSession]) -> bool:

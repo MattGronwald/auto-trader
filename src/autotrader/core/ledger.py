@@ -56,9 +56,14 @@ only while the row still has the decision's broker id and a final status; a cloc
 moves an existing clock, and a clear only erases the clock it observed. A write that matched
 no row writes nothing and publishes nothing.
 
-Booking never touches an incident row: `_book` checks `incident` inside its own transaction
-and defers, so an update read before the incident committed books nothing and the row keeps
-holding back its symbol's later rows until an operator repair clears it (D20.10).
+Booking never touches an incident row other than `fills_missing`: `_book` checks `incident`
+inside its own transaction and defers, so an update read before the incident committed books
+nothing and the row keeps holding back its symbol's later rows until an operator repair
+clears it (D20.10). A `fills_missing` row (WP 1.6b spec 6.1) is booked: its update (read by
+the sync loop at most every 30 s) books whatever fills it brings, and the unit that settles
+the row also clears `incident` and `incident_at` (`OrderIncidentCleared`), so it books and
+clears itself. Until then it holds its symbol on every pass, also on one where its own update
+booked or settled it (`apply_all`, plan call 7).
 
 Money columns are text on SQLite, so Decimal values are compared in Python, never in SQL.
 """
@@ -170,6 +175,15 @@ class OrderIncident(LedgerEvent):
     submitted_at: datetime
 
 
+class OrderIncidentCleared(LedgerEvent):
+    """A `fills_missing` row settled once its fills showed up (WP 1.6b spec 6.1): the unit
+    that settled it cleared its incident."""
+
+    order_row_id: int
+    reason: str
+    broker_order_id: str | None
+
+
 class ExternalHoldingSold(LedgerEvent):
     """A settled external sale (spec 4.4.1): no position, no P&L; accounted for by hand.
     `allowance_consumed`: the part the symbol's carried rounding allowance covered (WP 1.6b
@@ -235,6 +249,7 @@ class _Unit:
     cycle_id: int | None = None
     result: CashResult = "skipped"
     external: ExternalHoldingSold | None = None
+    cleared: OrderIncidentCleared | None = None  # logged once the unit committed
     # (position id, own, carried, bound) per sell fill that used a rounding allowance,
     # logged `ledger.fee_rounding` only once the unit committed (dry run C)
     fee_rounding: list[tuple[int, Decimal, Decimal, Decimal]] = field(default_factory=list)
@@ -403,7 +418,10 @@ class Ledger:
         """Book one sync pass (spec 4.1): per symbol in order-row id order. An unsettled row
         without an update (failed lookup, or pending/unknown with no broker id), and an
         update that was deferred or anomalous, hold back the later rows of its symbol, so a
-        catch-up never books an exit before its entry.
+        catch-up never books an exit before its entry. A row that was an open incident when
+        the pass read it (a `fills_missing` row is booked) holds its symbol whatever its
+        outcome, also when its update settled it (plan call 7): the later rows book on the
+        next pass.
 
         A row whose booking raises is logged and holds back its own symbol only; the other
         symbols still book. Returns the symbols that raised on this pass (the caller fails
@@ -434,7 +452,7 @@ class Ledger:
                 held.add(symbol)
                 failed.add(symbol)
                 continue
-            if outcome in ("deferred", "anomaly"):
+            if outcome in ("deferred", "anomaly") or row.incident is not None:
                 held.add(symbol)
         return frozenset(failed)
 
@@ -589,6 +607,13 @@ class Ledger:
                     carried=format(_norm(carried), "f"),
                     bound=format(_norm(bound), "f"),
                 )
+        if event is not None and unit.cleared is not None:
+            log.info(
+                "risk.order_incident_cleared",
+                order_row=unit.cleared.order_row_id,
+                reason=unit.cleared.reason,
+                broker_order_id=unit.cleared.broker_order_id,
+            )
         if unit.external is not None:
             sold = unit.external
             log.warning(
@@ -616,10 +641,11 @@ class Ledger:
         if order is None:
             raise LookupError(f"no order row {u.order_row_id}")
         unit.cycle_id = order.cycle_id
-        if order.incident is not None:
+        if order.incident not in (None, "fills_missing"):
             # Read inside the booking transaction: an update read before the incident
             # committed (check() and the sync loop overlap) must not book it. Only an
             # operator repair clears it (D20.10); deferring holds the symbol's later rows.
+            # A `fills_missing` row books, and the unit that settles it clears it (spec 6.1).
             raise _Deferred(f"order row {order.id} is an open incident ({order.incident})")
         fills = _dedupe(u.fills)
         for fill in fills:
@@ -704,6 +730,17 @@ class Ledger:
                 unit.external = await self._external_sale(session, order, now)
             if unit.external is not None:
                 extra.append(unit.external)
+            if order.incident is not None:  # fills_missing: its fills arrived (spec 6.1)
+                unit.cleared = OrderIncidentCleared(
+                    ts=now,
+                    cycle_id=order.cycle_id,
+                    order_row_id=order.id,
+                    reason=order.incident,
+                    broker_order_id=order.broker_order_id,
+                )
+                order.incident = None
+                order.incident_at = None
+                extra.append(unit.cleared)
         if not changed:
             return None
         order.updated_at = now
