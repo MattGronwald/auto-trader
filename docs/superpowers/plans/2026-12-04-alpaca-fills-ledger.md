@@ -44,6 +44,11 @@ all, marked "Codex round 2"): the shortfall total takes both terms from one jour
 (`repo.booked_fills`, call 5, Task 7); incident rows are re-read after `_resolve`, so the
 resolver's lookups keep their budget (call 14, Task 8); the page cap reads "10 data pages plus
 one overflow check" and spec 6 gets a dated note (Global Constraints, Task 14).
+**Revised 2026-12-05 after the third Codex round on PR #46** (two findings, owner "go" on both,
+marked "Codex round 3"): an incident row whose read the spent budget never started stays
+unstamped and due (Task 8); the late-fill race test captures its stale update at the ledger
+boundary, since `check()` no longer reads a flagged row, and the branch is called defensive
+(Tasks 10, 11).
 **Revised 2026-12-05 after a Fable review of this plan** (verdict "ready with fixes", no
 critical finding; owner "go" on all, marked "Fable"): `read_order_status` gets its own `risk/`
 tests in Task 9 (I1); the `after` + `until` + paging combination was probed read-only on paper
@@ -799,6 +804,12 @@ async def test_a_hanging_incident_reread_does_not_starve_the_resolver(): ...
     # call spent (the hang moves it to the deadline), so a spent budget is visible. One
     # sync_orders pass: a `link` resolution for the ETH row is in the result (the resolver ran
     # before the incident read), the BTC row is in `failed`, its incident reason unchanged
+async def test_a_spent_budget_leaves_unattempted_incident_reads_due(): ...
+    # Codex round 3 P2: a fresh engine (as after a restart, nothing stamped) with two open
+    # fills_missing rows: BTC's order_fills hangs; ETH (higher row id) has its fills visible.
+    # Engine io_timeout_s=0.05, a te.Mono that advances by the time each awaited call spent.
+    # Pass 1: both rows in `failed`, only BTC stamped, no broker call for ETH. Pass 2 (+2 s):
+    # no read for BTC (not due), ETH read: fills book, settled, incident cleared
 async def test_its_failing_read_is_failed_and_never_a_type_b_candidate(): ...
     # get_order raises OrderNotFound for its id: in SyncResult.failed, no start_clock, no
     # get_order_by_client_id call, incident reason unchanged
@@ -823,7 +834,11 @@ accepts only `LINKABLE_INCIDENTS`, `not-submitted` only rows without a broker id
     becomes `read = await self._read(deadline)`, `result = await self._resolve(read, deadline)`,
     then `return await self._reread_incidents(read.due_incidents, result, deadline)`: the due
     rows are read with `_read_order` **after every other row and after the resolver's lookups**
-    (plan call 14 (b)); record the attempt before each read; the method returns `result` with
+    (plan call 14 (b)); per row, in row order: *(Codex round 3 P2)* if `self._monotonic() >=
+    deadline`, the row goes to `failed` **unstamped** (no read was attempted, so it stays due
+    for the next pass, as a spent budget fails an ordinary row); otherwise record the attempt,
+    then read (a read that started and hangs stays stamped and waits 30 s). The method returns
+    `result` with
     their updates appended to `updates` and their failures to `failed`. `_sync` (`check()`)
     ignores `due_incidents`, so `check()` never reads them (call 14 (a)). *(dry run)* `_resolve` records `mono` for the row when it emits
     the `fills_missing` incident: that pass already read it, so the next read is 30 s later.
@@ -945,7 +960,8 @@ async def test_a_flagged_update_without_avg_price_books_no_fill(): ...
 async def test_a_late_update_after_the_override_settled_is_a_noop(): ...
     # settle by override; then `ledger.apply(...)` (directly, not apply_all: apply_all reads
     # only unsettled rows and never hands a settled row's update to apply; dry run B) with a
-    # real fill -> "noop", ledger.late_fill_after_override; an ordinary settled row with a new
+    # real fill -> "noop", ledger.late_fill_after_override (a defensive branch since call 14:
+    # no engine path produces an update for a flagged row outside the sync loop, Codex round 3); an ordinary settled row with a new
     # fill stays fill_after_settle (existing test still passes)
 ```
 
@@ -962,7 +978,9 @@ async def test_a_late_update_after_the_override_settled_is_a_noop(): ...
   non-empty and a booked `broker_fill_id` starts with `"override:"`, log
   `ledger.late_fill_after_override` and return None. Its comment says when it runs (dry run B):
   only for a row that settled after `apply_all` read the unsettled rows and before this unit,
-  or a direct `apply`; `apply_all` itself skips rows that are already settled. Docstring: the
+  or a direct `apply`; `apply_all` itself skips rows that are already settled. Since plan call 14
+  only the sync loop reads a flagged row, so no engine path delivers such a stale update: the
+  branch is defensive (Codex round 3). Docstring: the
   override path (spec 6.2).
 - [ ] **Step 4: Run** `uv run pytest -q` — PASS.
 - [ ] **Step 5: Commit** `feat(ledger): synthetic sell fill for an operator-flagged fills_missing row`.
@@ -991,11 +1009,14 @@ async def test_a_flagged_row_settles_when_order_fills_hangs_to_the_deadline(): .
     # the fills read; risk.override_fills_unread logged; row settled
 async def test_a_flagged_row_whose_get_order_fails_stays_failed(): ...
 async def test_a_settled_row_is_not_read_again(): ...  # no get_order for it on later passes
-async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ...
-    # interleaving (dry run B): read check()'s view first (`await r.engine._sync(deadline)`,
-    # real fills now visible), settle the row through a sync_orders pass by override, then
-    # (a) `apply_all(check's result)` -> the row is skipped (no longer unsettled), nothing
-    # booked, no pause; (b) `ledger.apply(check's update for the row)` -> "noop",
+async def test_a_stale_real_fill_update_after_the_override_settled_is_ignored(): ...
+    # dry run B, revised Codex round 3: check() never reads a flagged row (call 14), so the
+    # stale update is captured at the ledger boundary. With the row flagged, make its fills
+    # visible and `captured = await r.engine._read_order(row, row.broker_order_id, {},
+    # deadline)`; assert captured.fills holds the real fill id; hide the fills again. A
+    # sync_orders pass settles the row by override (the `override:<id>` fill is booked). Then
+    # (a) `apply_all(SyncResult(updates=(captured,)))` -> the row is skipped (no longer
+    # unsettled), nothing booked, no pause; (b) `ledger.apply(captured)` -> "noop",
     # ledger.late_fill_after_override, no pause
 ```
 
