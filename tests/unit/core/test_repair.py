@@ -18,15 +18,24 @@ from structlog.testing import capture_logs
 
 import tests.unit.risk.test_engine as te
 import tests.unit.risk.test_resolver as tr
-from autotrader.broker.base import BrokerOrder, BrokerOrderView, UnknownOrderStatus
+from autotrader.broker.base import (
+    BrokerError,
+    BrokerOrder,
+    BrokerOrderView,
+    OrderStatus,
+    UnknownOrderStatus,
+)
 from autotrader.broker.sim import SimBroker
 from autotrader.core.bus import CommitUncertain, EventBus
 from autotrader.core.kill import PAUSED_KEY, ControlGate
 from autotrader.core.repair import (
+    BUY_FILLS_MISSING,
     Lookup,
     RepairPlan,
     RepairRefused,
+    StatusRead,
     commit,
+    prepare_fills_missing,
     prepare_link,
     prepare_not_submitted,
     prepare_oversell,
@@ -575,7 +584,7 @@ async def test_link_and_not_submitted_refuse_a_fills_missing_row(r: Rig) -> None
     assert await repairs(r.sessions) == []
 
 
-# --- oversell (5.4)---------------------------------------------------------------------
+# --- oversell (5.4) ---------------------------------------------------------------------
 
 
 async def paused(sessions: async_sessionmaker[AsyncSession]) -> bool:
@@ -688,3 +697,126 @@ async def test_no_repair_touches_positions_fills_or_the_pause(r: Rig) -> None:
     before = await snapshot()
     await do(r, await prepare_oversell(r.sessions, row))
     assert await snapshot() == before
+
+
+# --- fills-missing (spec 6.2) ---------------------------------------------------------
+
+
+def status_of(
+    status: str = "canceled", filled: str = "0.0005", avg: str | None = "100"
+) -> StatusRead:
+    async def read(order_id: str) -> OrderStatus:
+        return OrderStatus(
+            order_id=order_id,
+            status=status,
+            filled_qty=D(filled),
+            avg_fill_price=None if avg is None else D(avg),
+        )
+
+    return read
+
+
+async def missing_row(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    side: str = "sell",
+    incident: str | None = "fills_missing",
+) -> int:
+    row = await tr.insert_row(sessions, cid=None, status="canceled", broker_order_id="B-1")
+    async with sessions() as s:
+        await s.execute(
+            update(m.Order)
+            .where(m.Order.id == row)
+            .values(side=side, incident=incident, incident_at=None if incident is None else NOW)
+        )
+        await s.commit()
+    return row
+
+
+async def test_fills_missing_flags_a_sell_row_and_records_the_status(r: Rig) -> None:
+    row = await missing_row(r.sessions)
+    plan = await prepare_fills_missing(r.sessions, row, status_of())
+    assert plan.after == {"fills_override": True}
+    await do(r, plan)
+    assert (await tr.order(r.sessions, row)).fills_override is True
+    (event,) = await repairs(r.sessions)
+    assert event["action"] == "fills_missing"
+    assert event["before"] == {"fills_override": False}
+    assert event["after"] == {"fills_override": True}
+    assert event["broker_view"] == {
+        "order_id": "B-1",
+        "status": "canceled",
+        "filled_qty": "0.0005",
+        "avg_fill_price": "100",
+    }
+    assert await tr.events(r.sessions, "FillBooked") == []
+    async with r.sessions() as s:
+        assert await repo.open_position_symbols(s) == set()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "buy",
+        "no_incident",
+        "other_incident",
+        "settled",
+        "not_final",
+        "zero_fill",
+        "no_avg_price",
+        "read_fails",
+    ],
+)
+async def test_fills_missing_refusals(r: Rig, case: str) -> None:
+    row = await missing_row(
+        r.sessions,
+        side="buy" if case == "buy" else "sell",
+        incident=None
+        if case == "no_incident"
+        else "not_found"
+        if case == "other_incident"
+        else "fills_missing",
+    )
+    if case == "settled":
+        await settle(r.sessions, row)
+    read = {
+        "not_final": status_of(status="partially_filled"),
+        "zero_fill": status_of(filled="0"),
+        "no_avg_price": status_of(avg=None),
+    }.get(case, status_of())
+    if case == "read_fails":
+
+        async def read(order_id: str) -> OrderStatus:
+            raise BrokerError("boom")
+
+    expected = {
+        "buy": BUY_FILLS_MISSING,
+        "no_incident": "fills_missing",
+        "other_incident": "fills_missing",
+        "settled": "already settled",
+        "not_final": "not final",
+        "zero_fill": "filled quantity",
+        "no_avg_price": "average fill price",
+        "read_fails": "broker read failed: BrokerError: boom",
+    }[case]
+    with pytest.raises(RepairRefused) as refused:
+        await prepare_fills_missing(r.sessions, row, read)
+    if case in ("buy", "read_fails"):
+        assert str(refused.value) == expected
+    else:
+        assert expected in str(refused.value)
+    assert await repairs(r.sessions) == []
+
+
+async def test_fills_missing_commit_refuses_a_row_changed_since_prepare(r: Rig) -> None:
+    row = await missing_row(r.sessions)
+    plan = await prepare_fills_missing(r.sessions, row, status_of())
+    async with r.sessions() as s:  # the sync loop cleared the incident in between
+        await s.execute(
+            update(m.Order).where(m.Order.id == row).values(incident=None, incident_at=None)
+        )
+        await s.commit()
+    with pytest.raises(RepairRefused, match="row changed since"):
+        await do(r, plan)
+    assert (await tr.order(r.sessions, row)).fills_override is False
+    assert await repairs(r.sessions) == []

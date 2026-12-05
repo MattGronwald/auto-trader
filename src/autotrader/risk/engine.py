@@ -127,6 +127,7 @@ from autotrader.broker.base import (
     OrderMethodsUnavailable,
     OrderNotFound,
     OrderRejected,
+    OrderStatus,
     RequestNotSent,
     UnknownOrderStatus,
 )
@@ -234,6 +235,12 @@ async def read_order_by_client_id(
     module holds a `Broker` (SPEC 0.1) and `core/repair.py` gets a lookup callable. Raises
     `TimeoutError` past `timeout_s`; broker errors propagate."""
     return await asyncio.wait_for(broker.get_order_by_client_id(client_order_id), timeout_s)
+
+
+async def read_order_status(broker: Broker, order_id: str, *, timeout_s: float) -> OrderStatus:
+    """The `repair fills-missing` broker read (spec 6.2), here for the same reason as
+    `read_order_by_client_id`. Raises `TimeoutError` past `timeout_s`; broker errors propagate."""
+    return await asyncio.wait_for(broker.get_order(order_id), timeout_s)
 
 
 class RiskEngine:

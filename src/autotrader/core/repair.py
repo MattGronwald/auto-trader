@@ -21,10 +21,17 @@ broker id); otherwise nothing is written and it raises `RepairRefused`.
   exists at the broker (a type (a) row gets one when its client-id lookup meets an unmapped
   status, or finds an order under our client id that differs from the row).
 - `oversell` (5.4): flags a sell row whose latest `LedgerAnomaly` is `oversell` as
-  `excess_external`; the ledger books the excess as an external holding on the next pass.
+  `excess_external`; the ledger books the excess as an external holding on the next pass
+  that reads the row (for a `fills_missing` row the sync loop re-reads only every 30 s, so at
+  most 30 s later).
+- `fills_missing` (spec 6.2): sell rows only. Flags a final row with a `fills_missing`
+  incident `fills_override` after reading the broker's order status (final, filled qty > 0,
+  average price known); the ledger books the synthetic fill later, the repair writes no fill.
+  A buy is refused with a runbook pointer (`BUY_FILLS_MISSING`).
 
 Pure journal code (SPEC 0.1): the broker read for `link` arrives as a `Lookup` callable
-(`risk.engine.read_order_by_client_id` bound to the CLI's broker). A repair never touches
+(`risk.engine.read_order_by_client_id` bound to the CLI's broker), the one for `fills_missing`
+as a `StatusRead` (`risk.engine.read_order_status`). A repair never touches
 positions, fills, balances or the manual pause.
 """
 
@@ -36,16 +43,21 @@ from typing import Any, Literal, cast
 from sqlalchemy import ColumnElement, CursorResult, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from autotrader.broker.base import BrokerOrderView
+from autotrader.broker.base import BrokerOrderView, OrderStatus
 from autotrader.core.bus import DomainEvent, EventBus
 from autotrader.core.ledger import LedgerEvent, verify_unit
 from autotrader.journal import repo
 from autotrader.journal.models import Order
 from autotrader.risk.resolve import mismatches, owns
 
-Action = Literal["link", "not_submitted", "oversell"]
+Action = Literal["link", "not_submitted", "oversell", "fills_missing"]
 Value = str | bool | None
 Lookup = Callable[[str], Awaitable[BrokerOrderView | None]]
+StatusRead = Callable[[str], Awaitable[OrderStatus]]
+BUY_FILLS_MISSING = (
+    "a buy row with missing fills is not repairable: follow docs/runbook.md, "
+    "'A buy order whose fills are missing'"
+)
 
 # Type (b) incidents (a row with a broker id) that `repair link` may re-link (spec 5.2, D20.11).
 LINKABLE_INCIDENTS = frozenset(
@@ -66,7 +78,8 @@ class RepairPlan:
     order_row_id: int
     before: dict[str, Value]  # column -> value read by prepare (datetimes as ISO strings)
     after: dict[str, Value]  # column -> new value; also the event's `after`
-    # `link` only: the broker order (JSON form) the lookup returned and the checks matched.
+    # `link`: the broker order (JSON form) the lookup returned and the checks matched;
+    # `fills_missing`: the order's status read (order_id, status, filled_qty, avg_fill_price).
     broker_view: dict[str, Any] | None = None
 
 
@@ -79,7 +92,7 @@ class OperatorRepair(LedgerEvent):
     after: dict[str, Any]
     evidence: str
     operator: str
-    broker_view: dict[str, Any] | None = None  # `link`: the broker order that proved the match
+    broker_view: dict[str, Any] | None = None  # the broker read that proved the repair
 
 
 def _value(order: Order, column: str) -> Value:
@@ -206,6 +219,40 @@ async def prepare_oversell(sessions: async_sessionmaker[AsyncSession], row_id: i
     return _plan(order, "oversell", {"excess_external": True})
 
 
+async def prepare_fills_missing(
+    sessions: async_sessionmaker[AsyncSession], row_id: int, read_status: StatusRead
+) -> RepairPlan:
+    order = await _row(sessions, row_id)
+    if order.side != "sell":
+        raise RepairRefused(BUY_FILLS_MISSING)
+    if order.incident != "fills_missing" or order.broker_order_id is None:
+        raise RepairRefused(
+            f"order row {row_id} needs a broker id and a fills_missing incident "
+            f"(broker id {order.broker_order_id}, incident {order.incident})"
+        )
+    try:
+        status = await read_status(order.broker_order_id)
+    except Exception as e:  # a failed broker read refuses; CancelledError propagates
+        raise RepairRefused(f"broker read failed: {type(e).__name__}: {e}") from e
+    if status.status not in _FINAL:
+        raise RepairRefused(f"broker order is not final: {status.status}")
+    if status.filled_qty <= 0:
+        raise RepairRefused("broker order has no filled quantity: nothing to book")
+    if status.avg_fill_price is None:
+        raise RepairRefused("broker order has no average fill price: cannot book a fill")
+    return _plan(
+        order,
+        "fills_missing",
+        {"fills_override": True},
+        broker_view={
+            "order_id": status.order_id,
+            "status": status.status,
+            "filled_qty": str(status.filled_qty),
+            "avg_fill_price": str(status.avg_fill_price),
+        },
+    )
+
+
 def _guard(column: str, value: Value) -> ColumnElement[bool]:
     attr = getattr(Order, column)
     if value is None:
@@ -225,7 +272,11 @@ async def commit(
     refused: list[str] = []
     # `not_submitted` also needs the row still without a broker id: one acked or linked since
     # `prepare_not_submitted` read it was submitted. Not a planned column (no `after` value).
-    extra = [Order.broker_order_id.is_(None)] if plan.action == "not_submitted" else []
+    extra: list[ColumnElement[bool]] = []
+    if plan.action == "not_submitted":
+        extra.append(Order.broker_order_id.is_(None))
+    if plan.action == "fills_missing":  # the sync loop may have cleared the incident meanwhile
+        extra.append(Order.incident == "fills_missing")
 
     async def build(session: AsyncSession) -> DomainEvent | None:
         # A refusal is recorded, not raised: an exception here would be logged as a failed

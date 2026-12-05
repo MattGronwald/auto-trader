@@ -1,14 +1,18 @@
-"""`autotrader repair link | not-submitted | oversell` (WP 1.5d-2, spec 2026-11-10 5.1).
+"""`autotrader repair link | not-submitted | oversell | fills-missing` (WP 1.5d-2, spec
+2026-11-10 5.1; `fills-missing`: WP 1.6b, spec 2026-12-04 6.2).
 
 A thin wrapper over `core/repair.py`: the commands only parse; `_run_repair` refuses a
 journal that does not exist, takes the journal lock (so no core runs), refuses a journal whose
 schema is not at head (it never migrates: run `autotrader db upgrade` first), prepares the
-repair, shows the row, the change and (for `link`) the broker order, asks for confirmation,
-commits and prints the exit hint. For `link` the CLI connects the broker
-and hands it straight to `risk.engine.read_order_by_client_id` (SPEC 0.1); `core/repair.py`
-only receives the lookup callable. `link` closes the broker in a `finally` after the lookup
-(D22 (8)). The lock is held for the whole run: process exit releases it (tests call
-`release()`).
+repair, shows the row, the change and (for `link`, `fills-missing`) the broker read, asks for
+confirmation, commits and prints the exit hint. `fills-missing` (sell rows only) flags the row
+`fills_override` after reading the broker's order status; the ledger books the synthetic fill
+later, the command books nothing. For these two the CLI connects the broker (within
+`CONNECT_TIMEOUT_S`) and hands it straight to `risk.engine.read_order_by_client_id` /
+`read_order_status` (SPEC 0.1); `core/repair.py` only receives the read callable. The broker is
+closed in a `finally` after the read (D22 (8)); a failing `aclose` is logged
+(`repair.broker_close_failed`), never raised. The lock is held for the whole run: process
+exit releases it (tests call `release()`).
 """
 
 import asyncio
@@ -19,18 +23,19 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated
 
+import structlog
 import typer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from autotrader.broker.alpaca import AlpacaBroker
-from autotrader.broker.base import Broker, BrokerOrderView
+from autotrader.broker.base import Broker, BrokerOrderView, OrderStatus
 from autotrader.core import lock as journal_lock
 from autotrader.core import repair
 from autotrader.core.bus import EventBus
 from autotrader.core.config import AppConfig, ConfigError, Settings, load_config
 from autotrader.core.repair import Action, RepairPlan, RepairRefused
 from autotrader.journal import db
-from autotrader.risk.engine import read_order_by_client_id
+from autotrader.risk.engine import read_order_by_client_id, read_order_status
 
 repair_app = typer.Typer(help="Operator repairs of the order journal.", no_args_is_help=True)
 
@@ -41,6 +46,7 @@ EvidenceOption = Annotated[
 YesOption = Annotated[bool, typer.Option("--yes", help="Apply without asking.")]
 
 LOOKUP_TIMEOUT_S = 10.0
+CONNECT_TIMEOUT_S = 10.0
 _LOCK_PREFIX = "journal locked by "
 NOT_SUBMITTED_CONDITION = (
     "Use this only with authoritative broker evidence that the order was never and will never "
@@ -50,6 +56,8 @@ NOT_SUBMITTED_CONDITION = (
 DONE = "done; resume entries per docs/runbook.md once the next run core shows the row settled"
 
 ConnectBroker = Callable[[Settings], Awaitable[Broker]]
+
+log = structlog.get_logger(__name__)
 
 
 def _show(plan: RepairPlan) -> None:
@@ -61,9 +69,30 @@ def _show(plan: RepairPlan) -> None:
     for column, value in plan.after.items():
         typer.echo(f"  {column} = {value}")
     if plan.broker_view is not None:
-        typer.echo("broker order found by client id:")
+        typer.echo(
+            "broker order found by client id:" if plan.action == "link" else "broker order status:"
+        )
         for field, value in plan.broker_view.items():
             typer.echo(f"  {field} = {value}")
+
+
+async def _with_broker(
+    settings: Settings,
+    connect_broker: ConnectBroker,
+    use: Callable[[Broker], Awaitable[RepairPlan]],
+) -> RepairPlan:
+    """Connect (bounded by `CONNECT_TIMEOUT_S`), run `use`, always close the broker."""
+    try:
+        broker = await asyncio.wait_for(connect_broker(settings), CONNECT_TIMEOUT_S)
+    except Exception as e:  # nothing was read or written
+        raise RepairRefused(f"broker lookup failed: {type(e).__name__}: {e}") from e
+    try:
+        return await use(broker)
+    finally:
+        try:
+            await broker.aclose()
+        except Exception as e:  # the command's own outcome stands
+            log.warning("repair.broker_close_failed", error=f"{type(e).__name__}: {e}")
 
 
 async def _prepare(
@@ -77,17 +106,24 @@ async def _prepare(
     if action == "link":
         if broker_order_id is None:
             raise RepairRefused("link needs a broker order id")
-        try:
-            broker = await connect_broker(settings)
-        except Exception as e:  # nothing was read or written
-            raise RepairRefused(f"broker lookup failed: {type(e).__name__}: {e}") from e
-        lookup: Callable[[str], Awaitable[BrokerOrderView | None]] = partial(
-            read_order_by_client_id, broker, timeout_s=LOOKUP_TIMEOUT_S
-        )
-        try:
-            return await repair.prepare_link(sessions, row_id, broker_order_id, lookup)
-        finally:
-            await broker.aclose()
+        link_id = broker_order_id
+
+        async def link_with(broker: Broker) -> RepairPlan:
+            lookup: Callable[[str], Awaitable[BrokerOrderView | None]] = partial(
+                read_order_by_client_id, broker, timeout_s=LOOKUP_TIMEOUT_S
+            )
+            return await repair.prepare_link(sessions, row_id, link_id, lookup)
+
+        return await _with_broker(settings, connect_broker, link_with)
+    if action == "fills_missing":
+
+        async def fills_with(broker: Broker) -> RepairPlan:
+            read: Callable[[str], Awaitable[OrderStatus]] = partial(
+                read_order_status, broker, timeout_s=LOOKUP_TIMEOUT_S
+            )
+            return await repair.prepare_fills_missing(sessions, row_id, read)
+
+        return await _with_broker(settings, connect_broker, fills_with)
     if action == "not_submitted":
         return await repair.prepare_not_submitted(sessions, row_id)
     return await repair.prepare_oversell(sessions, row_id)
@@ -220,3 +256,14 @@ def oversell(
 ) -> None:
     """Mark a sell row flagged oversell as excess_external."""
     _invoke(config, "oversell", order_row, None, evidence, yes)
+
+
+@repair_app.command("fills-missing")
+def fills_missing(
+    order_row: int,
+    evidence: EvidenceOption,
+    yes: YesOption = False,
+    config: ConfigOption = Path("config.yaml"),
+) -> None:
+    """Flag a sell row whose fills are missing; the ledger books them (sell rows only)."""
+    _invoke(config, "fills_missing", order_row, None, evidence, yes)

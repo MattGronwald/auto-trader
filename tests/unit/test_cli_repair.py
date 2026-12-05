@@ -13,9 +13,11 @@ from typing import Any, cast
 
 import pytest
 from sqlalchemy import update
+from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 import tests.unit.risk.test_resolver as tr
+from autotrader import cli_repair
 from autotrader.broker.base import (
     Broker,
     BrokerError,
@@ -379,11 +381,11 @@ def test_oversell_without_anomaly_is_refused(rig: Rig, capsys: pytest.CaptureFix
     assert "not a sell" in capsys.readouterr().err
 
 
-def test_help_lists_the_three_commands() -> None:
+def test_help_lists_the_repair_commands() -> None:
     result = runner.invoke(app, ["repair", "--help"])
 
     assert result.exit_code == 0
-    for command in ("link", "not-submitted", "oversell"):
+    for command in ("link", "not-submitted", "oversell", "fills-missing"):
         assert command in result.output
 
 
@@ -421,3 +423,101 @@ def test_not_submitted_of_an_incident_that_proves_the_order_exists_is_refused(
     assert rig.run("not_submitted", row, yes=True) == 1
     assert f"{reason} incident" in capsys.readouterr().err
     assert rig.rows() == [] and rig.order(row).status != "not_submitted"
+
+
+def fills_missing_row(rig: Rig, oid: str) -> int:
+    row = rig.insert(cid=None, status="canceled", broker_order_id=oid)
+
+    async def mark(s: Any) -> None:
+        async with s() as session:
+            await session.execute(
+                update(m.Order)
+                .where(m.Order.id == row)
+                .values(side="sell", incident="fills_missing", incident_at=tr.NOW)
+            )
+            await session.commit()
+
+    rig.db(mark)
+    return row
+
+
+def canceled_with_fill(oid: str, cls: type[SimBroker] = SimBroker) -> SimBroker:
+    sim = tr.make_sim(cls)
+
+    async def status(order_id: str) -> Any:
+        from autotrader.broker.base import OrderStatus
+
+        return OrderStatus(
+            order_id=order_id, status="canceled", filled_qty=D("0.0005"), avg_fill_price=D("100")
+        )
+
+    sim.get_order = status  # type: ignore[method-assign]
+    return sim
+
+
+def test_fills_missing_reads_the_status_and_closes_the_broker(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    row = fills_missing_row(rig, "B-1")
+    sim = canceled_with_fill("B-1", ClosingSim)
+
+    code = rig.run("fills_missing", row, broker=connect_to(sim), yes=True)
+
+    out = capsys.readouterr().out
+    assert code == 0 and "broker order status:" in out and "filled_qty = 0.0005" in out
+    assert isinstance(sim, ClosingSim) and sim.closed
+    assert rig.order(row).fills_override is True
+    (event,) = rig.rows()
+    assert event.payload["action"] == "fills_missing"
+
+
+def test_fills_missing_buy_is_refused_with_the_runbook_pointer(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    row = fills_missing_row(rig, "B-1")
+
+    async def buy(s: Any) -> None:
+        async with s() as session:
+            await session.execute(update(m.Order).where(m.Order.id == row).values(side="buy"))
+            await session.commit()
+
+    rig.db(buy)
+
+    code = rig.run("fills_missing", row, broker=connect_to(canceled_with_fill("B-1")), yes=True)
+
+    assert code == 1 and "docs/runbook.md" in capsys.readouterr().err and rig.rows() == []
+
+
+def test_a_connect_that_hangs_is_refused_after_the_deadline(
+    rig: Rig, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = fills_missing_row(rig, "B-1")
+    monkeypatch.setattr(cli_repair, "CONNECT_TIMEOUT_S", 0.01)
+
+    async def hang(settings: Settings) -> Broker:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    code = rig.run("fills_missing", row, broker=hang, yes=True)
+
+    err = capsys.readouterr().err
+    assert code == 1 and "refused: broker lookup failed: TimeoutError" in err
+    assert rig.rows() == []
+
+
+def test_a_failing_aclose_is_logged_not_raised(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class BadClose(SimBroker):
+        async def aclose(self) -> None:
+            raise RuntimeError("socket gone")
+
+    row = fills_missing_row(rig, "B-1")
+    sim = canceled_with_fill("B-1", BadClose)
+
+    with capture_logs() as logs:
+        code = rig.run("fills_missing", row, broker=connect_to(sim), yes=True)
+
+    assert code == 0 and rig.order(row).fills_override is True  # the outcome is kept
+    (warning,) = [e for e in logs if e["event"] == "repair.broker_close_failed"]
+    assert warning["log_level"] == "warning"
