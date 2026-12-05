@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -23,7 +23,7 @@ from autotrader.core.ledger import Ledger
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
-from autotrader.risk.types import OrderUpdate
+from autotrader.risk.types import OrderResolution, OrderUpdate
 
 Q = D("1e-9")
 ALPACA = FEE_TIERS[1]
@@ -561,3 +561,56 @@ async def test_an_excess_external_row_takes_the_allowance_before_the_external_pa
     (exit_fill,) = [f for f in await fill_rows(sessions) if f.side == "sell"]
     assert exit_fill.external_qty == D("0.001")
     assert (await get_position(sessions, position.id)).fee_rounding_qty == Q
+
+
+# --- the fills_missing incident guard (spec 6.1) --------------------------------------
+
+
+async def test_the_fills_missing_guard(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    """Written only on a row with no incident, unsettled, with the decision's broker id and a
+    final status; each violated clause writes nothing (no clock, no type (a) clause)."""
+    ok = await row(sessions, "buy", "0.01", broker_id="b-ok", status="filled")
+    marked = await row(sessions, "buy", "0.01", broker_id="b-marked", status="filled")
+    settled = await row(sessions, "buy", "0.01", broker_id="b-settled", status="canceled")
+    relinked = await row(sessions, "buy", "0.01", broker_id="b-new", status="filled")
+    live = await row(sessions, "buy", "0.01", broker_id="b-live", status="new")
+    async with sessions() as s:
+        await s.execute(
+            update(m.Order).where(m.Order.id == marked).values(incident="not_found", incident_at=T0)
+        )
+        await s.execute(update(m.Order).where(m.Order.id == settled).values(settled_at=T0))
+        await s.commit()
+
+    def decide(row_id: int, broker_id: str) -> OrderResolution:
+        return OrderResolution(
+            order_row_id=row_id,
+            action="incident",
+            reason="fills_missing",
+            broker_order_id=broker_id,
+            at=T0 + timedelta(seconds=80),
+        )
+
+    await ledger.apply_resolutions(
+        [
+            decide(ok, "b-ok"),
+            decide(marked, "b-marked"),
+            decide(settled, "b-settled"),
+            decide(relinked, "b-old"),  # re-linked since the decision: another broker id
+            decide(live, "b-live"),  # status `new`: not final
+        ]
+    )
+
+    async with sessions() as s:
+        rows = {o.id: o for o in await s.scalars(select(m.Order))}
+        events = list(await s.scalars(select(m.Event).where(m.Event.type == "OrderIncident")))
+    assert (rows[ok].incident, rows[ok].incident_at) == (
+        "fills_missing",
+        T0 + timedelta(seconds=80),
+    )
+    assert rows[marked].incident == "not_found"
+    assert [rows[i].incident for i in (settled, relinked, live)] == [None, None, None]
+    assert [(e.payload["order_row_id"], e.payload["reason"]) for e in events] == [
+        (ok, "fills_missing")
+    ]

@@ -484,6 +484,15 @@ async def unsettled_orders(session: AsyncSession) -> list[Order]:
     return list(rows)
 
 
+async def booked_fills(session: AsyncSession, order_row_id: int) -> dict[str, Decimal]:
+    """`broker_fill_id -> qty` of the order row's booked fills, in one query (WP 1.6b
+    spec 6.1: the engine's shortfall total)."""
+    rows = await session.execute(
+        select(Fill.broker_fill_id, Fill.qty).where(Fill.order_id == order_row_id)
+    )
+    return {fill_id: qty for fill_id, qty in rows}
+
+
 async def orders_by_id(session: AsyncSession, ids: Collection[int]) -> list[Order]:
     """The named order rows, settled or not, in id order (re-read, never cached)."""
     rows = await session.scalars(

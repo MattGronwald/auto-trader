@@ -34,6 +34,16 @@ passed since `submitted_at` (a) or `resolve_since` (b). A lookup the budget did 
 until an operator repairs them; `risk.order_incident_open` reminds every 60 s. The resolver
 never marks a row `not_submitted` (D20.2): a zero match is no proof that an order cannot exist.
 
+Missing fills (WP 1.6b spec 6.1): after a successful read of a row whose status is final and
+above the row's `filled_qty`, the read step totals what it sees from one journal snapshot: the
+qty of the row's booked fills plus that of the distinct fills read whose ids are not booked
+(never the row's `filled_qty`, read before the broker call: the ledger may book a fill in
+between). A final `filled_qty` above that total is a shortfall: `risk.fills_pending` (at most
+every 60 s per row) names it, and `check()` stops there. Only the sync loop's resolver pass
+turns a shortfall into the incident `fills_missing`, once `submitted_at +
+order_resolution_timeout_s` has passed (anchored on the journal, so a restart neither delays
+nor resets it). A read that fails is `failed`, never a shortfall; a non-final status never is.
+
 Unknown status (spec 3.4): a status read or lookup that meets an unmapped broker status
 (`UnknownOrderStatus`) means the order exists in a state we cannot book. A row whose direct read
 or client-id lookup raised it is remembered in memory (`_status_unknown`) until a direct read of
@@ -144,6 +154,8 @@ T = TypeVar("T")
 _LOCAL_FINAL = ("not_submitted", "rejected")
 # How often `risk.order_incident_open` repeats while any incident row is unsettled.
 _INCIDENT_REMINDER_S = 60.0
+# How often `risk.fills_pending` repeats per row (the incident reminder's period).
+_FILLS_PENDING_S = 60.0
 
 
 @dataclass
@@ -157,6 +169,8 @@ class _Read:
     resolutions: list[OrderResolution] = field(default_factory=list)
     candidates: list[tuple[Order, Literal["a", "b"]]] = field(default_factory=list)
     incidents: dict[int, str] = field(default_factory=dict)  # unsettled rows already marked
+    # Final rows whose fills read short of the status (spec 6.1); `_resolve` decides them.
+    shortfalls: list[Order] = field(default_factory=list)
 
     def result(self) -> SyncResult:
         return SyncResult(
@@ -268,6 +282,8 @@ class RiskEngine:
         # leaves resolution. Per process, like _last_outcome.
         self._status_unknown: set[int] = set()
         self._incident_logged_at: float | None = None  # monotonic time of the last reminder
+        # Monotonic time of the last `risk.fills_pending` per row; pruned to unsettled rows.
+        self._fills_pending_logged: dict[int, float] = {}
 
     async def _journal_id(self) -> str | None:
         """The journal's id (client ids embed it), read once and cached when found."""
@@ -526,6 +542,10 @@ class RiskEngine:
         now = self._clock()
         async with self._sessions() as session:
             rows = await repo.unsettled_orders(session)
+        unsettled = {row.id for row in rows}
+        self._fills_pending_logged = {
+            k: v for k, v in self._fills_pending_logged.items() if k in unsettled
+        }
         read = _Read()
         min_qty: dict[str, Decimal] = {}
         for row in rows:
@@ -542,7 +562,7 @@ class RiskEngine:
                     read.candidates.append((row, "a"))
                 continue
             try:
-                read.updates.append(await self._read_order(row, broker_id, min_qty, deadline))
+                update = await self._read_order(row, broker_id, min_qty, deadline)
             except OrderNotFound:  # the broker no longer knows the id: type (b)
                 log.exception("risk.order_sync_failed", order_row=row.id)
                 read.failed.append(row.id)
@@ -556,7 +576,10 @@ class RiskEngine:
                 log.exception("risk.order_sync_failed", order_row=row.id)
                 read.failed.append(row.id)
             else:
+                read.updates.append(update)
                 self._status_unknown.discard(row.id)  # readable again: the evidence is gone
+                if update.status in FINAL and update.filled_qty > row.filled_qty:
+                    await self._check_shortfall(row, update, read)
                 if row.resolve_since is not None:
                     read.resolutions.append(
                         OrderResolution(
@@ -567,6 +590,28 @@ class RiskEngine:
                         )
                     )
         return read
+
+    async def _check_shortfall(self, row: Order, update: OrderUpdate, read: _Read) -> None:
+        """A final status above what the read sees (module docstring, plan call 5). The booked
+        fills are read after the broker read, outside any `wait_for`, as every journal read."""
+        async with self._sessions() as session:
+            booked = await repo.booked_fills(session, row.id)
+        unbooked = {f.fill_id: f.qty for f in update.fills if f.fill_id not in booked}
+        seen = sum(booked.values(), Decimal(0)) + sum(unbooked.values(), Decimal(0))
+        if seen >= update.filled_qty:
+            return
+        read.shortfalls.append(row)
+        last = self._fills_pending_logged.get(row.id)
+        if last is not None and self._monotonic() - last < _FILLS_PENDING_S:
+            return
+        self._fills_pending_logged[row.id] = self._monotonic()
+        log.warning(
+            "risk.fills_pending",
+            order_row=row.id,
+            broker_order_id=row.broker_order_id,
+            filled_qty=str(update.filled_qty),
+            seen_qty=str(seen),
+        )
 
     async def _resolve(self, read: _Read, deadline: float) -> SyncResult:
         """Decide each candidate (module docstring). Writes nothing: the decisions travel in
@@ -616,6 +661,25 @@ class RiskEngine:
             # skipped cash check still blocks every symbol, PLAN D20 note 2026-11-11)
             if kind == "b":
                 failed.remove(row.id)
+        # Shortfalls past their bound (spec 6.1). The ledger's guard wants the journal status
+        # final and books the pass's updates after its resolutions, so when the first read
+        # that sees the order final is already past the bound (a restart, a slow final), the
+        # incident is written one pass later (plan call 13); the reminder below can then name
+        # the row one pass before the ledger writes it. A row whose own update never books
+        # (an earlier row holds its symbol) never turns final in the journal and gets no
+        # incident: the earlier row's failure or incident is what the operator sees.
+        for row in read.shortfalls:
+            if now >= row.submitted_at + self._resolution_timeout:
+                resolutions.append(
+                    OrderResolution(
+                        order_row_id=row.id,
+                        action="incident",
+                        at=now,
+                        reason="fills_missing",
+                        broker_order_id=row.broker_order_id,
+                    )
+                )
+                incidents[row.id] = "fills_missing"
         self._remind(incidents)
         return SyncResult(
             updates=tuple(read.updates), failed=tuple(failed), resolutions=tuple(resolutions)
@@ -712,9 +776,14 @@ class RiskEngine:
     async def _read_order(
         self, row: Order, broker_id: str, min_qty: dict[str, Decimal], deadline: float
     ) -> OrderUpdate:
-        """Status, then (only if more filled than booked) executions: two reads, so the
-        executions may be ahead of the status (the ledger handles that)."""
+        """Status, the asset rules (once per symbol and pass), then (only if more filled
+        than booked) executions: two reads, so the executions may be ahead of the status
+        (the ledger handles that)."""
         status = await self._within(deadline, partial(self._broker.get_order, broker_id))
+        symbol = row.symbol or ""
+        if symbol not in min_qty:
+            rules = await self._within(deadline, partial(self._broker.asset_rules, symbol))
+            min_qty[symbol] = rules.min_qty
         fills: list[Fill] = []
         if status.filled_qty > row.filled_qty:
             fills = await self._within(
@@ -726,10 +795,6 @@ class RiskEngine:
                     filled_qty=status.filled_qty,
                 ),
             )
-        symbol = row.symbol or ""
-        if symbol not in min_qty:
-            rules = await self._within(deadline, partial(self._broker.asset_rules, symbol))
-            min_qty[symbol] = rules.min_qty
         return OrderUpdate(
             order_row_id=row.id,
             status=status.status,

@@ -50,10 +50,11 @@ Each is a conditional `UPDATE` whose guard lives in its `WHERE` clause (never a 
 before the write: another session may commit between the two): a link only on a
 `pending`/`unknown` row with no broker id, no incident and no settlement (`OrderResolved`); an
 incident only once (`OrderIncident`), a type (a) incident only while the row is still
-`pending`/`unknown` with no broker id, and a type (b) incident only while `resolve_since`
-still holds the clock its decision observed; a clock start never moves an existing clock, and
-a clear only erases the clock it observed. A write that matched no row writes nothing and
-publishes nothing.
+`pending`/`unknown` with no broker id, a type (b) incident only while `resolve_since`
+still holds the clock its decision observed, and a `fills_missing` incident (WP 1.6b spec 6.1)
+only while the row still has the decision's broker id and a final status; a clock start never
+moves an existing clock, and a clear only erases the clock it observed. A write that matched
+no row writes nothing and publishes nothing.
 
 Booking never touches an incident row: `_book` checks `incident` inside its own transaction
 and defers, so an update read before the incident committed books nothing and the row keeps
@@ -512,7 +513,10 @@ class Ledger:
             Order.incident.is_(None),
             Order.settled_at.is_(None),
         ]
-        if r.clock is not None:  # type (b): only while the clock it observed still holds
+        if r.reason == "fills_missing":  # spec 6.1: the linked final row the decision read
+            guard.append(Order.broker_order_id == r.broker_order_id)
+            guard.append(Order.status.in_(FINAL))
+        elif r.clock is not None:  # type (b): only while the clock it observed still holds
             guard.append(Order.resolve_since == r.clock)
         else:  # type (a): only while the row still has no broker id (not acked since the read)
             # and is not locally final since the read (rejected / not_submitted): an incident

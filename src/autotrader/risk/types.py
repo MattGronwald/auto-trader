@@ -121,7 +121,8 @@ class OrderResolution(_Frozen):
     order_row_id: int
     action: Literal["link", "incident", "start_clock", "clear_clock"]
     at: AwareDatetime
-    broker_order_id: str | None = None  # link only
+    # link: the id to link; a `fills_missing` incident: the row's id the decision read
+    broker_order_id: str | None = None
     reason: IncidentReason | None = None  # incident only
     # clear_clock and type (b) incidents: the resolve_since the decision observed
     clock: AwareDatetime | None = None
