@@ -110,7 +110,9 @@ _D0 = Decimal(0)
 _PRICE_QUANTUM = Decimal("1e-12")  # the journal's price precision (`_reprice`)
 _OVERRIDE = "override:"  # the synthetic fill id's prefix (WP 1.6b spec 6.2)
 CASH_CHECK_KEY = "cash_check"
-CASH_TOLERANCE_PER_FILL = Decimal("0.02")  # Alpaca rounds up per fill (spec 5)
+# Spec 5: one cent for Alpaca's cent rounding of each leg, one for our sell fee estimate,
+# rounded up per fill while Alpaca charged one rounded fee per order in the samples.
+CASH_TOLERANCE_PER_FILL = Decimal("0.02")
 CashResult = Literal["baseline", "ok", "discrepancy", "skipped"]
 
 AnomalyKind = Literal[
@@ -1117,6 +1119,11 @@ class Ledger:
             exit_reason=position.exit_reason,
             realized_pnl=str(position.realized_pnl),
         )
+        # A close at 0 carries no allowance. The premise: it closes on a sell's settle, whose
+        # exit sold `qty_available`, the broker's whole holding, residue included. Known
+        # exception, unreachable in practice: a close on a buy's settle, an entry whose every
+        # fill nets to 0 after its per-fill coin fee estimate (rounded up to 1e-9) while Alpaca
+        # rounds once per order, so the broker may still hold up to (n-1) * 1e-9 (1.6d item).
         if position.qty == 0:
             return None
         allowance = await _own_allowance(session, position, quantum)

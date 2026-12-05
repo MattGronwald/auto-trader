@@ -216,6 +216,13 @@ So `symbol_dust` gains `rounding_allowance` (Money, not null, default 0):
 - When `_maybe_close` writes a remainder (`position.qty > 0`) to `symbol_dust`, it also adds
   the position's unused allowance (`quantum * n - fee_rounding_qty`). A position that closes
   at 0 carries nothing: its exit sold the broker's whole holding.
+  *Note 2026-12-05 (implementation review):* that premise holds for a close on a sell's
+  settle (the exit sells `qty_available`, residue included), not strictly for a close on a
+  buy's settle: an entry whose every fill nets to 0 after its per-fill coin fee estimate
+  (rounded up to 1e-9) while Alpaca rounds the fee once per order can leave the broker
+  holding up to `(n-1) * 1e-9`, which no allowance then covers. Unreachable in practice (a
+  fill whose fee equals its qty); the rule stays, and 1.6d confirms on paper whether the
+  residue occurs. `_maybe_close`'s comment states the premise and the exception.
 - `_sell` consumes, in order: carried dust, the position's own allowance, the symbol's
   carried allowance, then `excess_external`, then `oversell`. **The two pools are tracked
   apart** (Codex R3 P2): `positions.fee_rounding_qty` records only what the position's own
