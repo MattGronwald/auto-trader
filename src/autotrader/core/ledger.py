@@ -574,6 +574,7 @@ class Ledger:
                 fee=_norm(fill.fee),
                 ts=fill.ts,
                 external_qty=_D0,
+                fee_estimated=fill.fee_estimated,
             )
             session.add(fill_row)
             if order.side == "buy":

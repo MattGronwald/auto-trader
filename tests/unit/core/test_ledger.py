@@ -1919,3 +1919,22 @@ async def test_failed_resolution_does_not_block_booking(
     assert errors[0]["exc_info"] is True
     assert (await order_row(sessions, row)).broker_order_id is None
     assert (await order_row(sessions, eth)).settled_at is not None
+
+
+async def test_a_fills_estimated_flag_is_persisted(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    sim = make_sim()
+    row, oid = await place(sessions, sim, "buy", "1")
+    sim.process_bar(bar(1))
+    assert await ledger.apply(await update(sim, row, oid)) == "applied"
+    (sim_fill,) = await fills(sessions)
+    assert sim_fill.fee_estimated is False
+
+    row2, oid2 = await place(sessions, sim, "buy", "1", symbol=ETH)
+    sim.process_bar(bar(2, symbol=ETH))
+    upd = await update(sim, row2, oid2)
+    flagged = tuple(f.model_copy(update={"fee_estimated": True}) for f in upd.fills)
+    assert await ledger.apply(upd.model_copy(update={"fills": flagged})) == "applied"
+    rows = await fills(sessions)
+    assert [f.fee_estimated for f in rows if f.id != sim_fill.id] == [True]

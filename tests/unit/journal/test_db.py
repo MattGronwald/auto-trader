@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import Connection, inspect, select, text
+from sqlalchemy import Connection, create_engine, inspect, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -407,3 +407,44 @@ def test_0007_columns_default_for_existing_rows(db_url: str) -> None:
             await engine.dispose()
 
     assert asyncio.run(read()) == (False, None, None, None)
+
+
+_1_6B_COLUMNS = {
+    "positions": "fee_rounding_qty",
+    "symbol_dust": "rounding_allowance",
+    "fills": "fee_estimated",
+    "orders": "fills_override",
+}
+
+
+def _columns(url: str) -> dict[str, set[str]]:
+    engine = create_engine(url.replace("+aiosqlite", ""))
+    try:
+        insp = inspect(engine)
+        return {t: {c["name"] for c in insp.get_columns(t)} for t in _1_6B_COLUMNS}
+    finally:
+        engine.dispose()
+
+
+def test_downgrade_to_0007_drops_the_fills_ledger_columns(db_url: str) -> None:
+    _run_sql(
+        db_url,
+        "INSERT INTO symbol_dust (symbol, qty, updated_at) VALUES ('BTC/USD', '0.1', '2026-12-04')",
+    )
+    downgrade(db_url, "0007")
+    after = _columns(db_url)
+    assert all(col not in after[t] for t, col in _1_6B_COLUMNS.items())
+
+    upgrade(db_url)
+    after = _columns(db_url)
+    assert all(col in after[t] for t, col in _1_6B_COLUMNS.items())
+
+    async def read() -> object:
+        engine = make_engine(db_url)
+        try:
+            async with make_sessionmaker(engine)() as s:
+                return (await s.scalars(select(m.SymbolDust))).one().rounding_allowance
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(read()) == 0
