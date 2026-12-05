@@ -45,9 +45,13 @@ between). A final `filled_qty` above that total is a shortfall: `risk.fills_pend
 every 60 s per row) names it. Only the sync loop's resolver pass turns a shortfall into the
 incident `fills_missing`, once `submitted_at + order_resolution_timeout_s` has passed
 (anchored on the journal, so a restart neither delays nor resets it). A read that fails is
-`failed`, never a shortfall; a non-final status never is. `check()` sees such a row only as
-an unsettled row: before the bound it reads it like any other, and it never reads an open
-`fills_missing` row (plan call 14), which blocks only its own symbol. The sync loop re-reads an
+`failed`, never a shortfall; a non-final status never is. A past-bound shortfall whose own
+update never books (an earlier row holds its symbol, so its journal status never turns final and
+the ledger never writes the incident) is read at most every `FILLS_MISSING_REREAD_S` by both
+paths; a skipped read leaves it without an update, so it holds its symbol and stays an open row.
+`check()` sees such a row only as an unsettled row: before the bound it reads it like any other,
+and it never reads an open `fills_missing` row (plan call 14), which blocks only its own
+symbol. The sync loop re-reads an
 open one at most every `FILLS_MISSING_REREAD_S` (30 s, per process: after a restart the first
 pass reads it), after every other row and after the resolver, with what is left of its budget;
 a row the spent budget did not reach stays due, and one without a broker id goes to `failed`
@@ -311,9 +315,10 @@ class RiskEngine:
         self._incident_logged_at: float | None = None  # monotonic time of the last reminder
         # Monotonic time of the last `risk.fills_pending` per row; pruned to unsettled rows.
         self._fills_pending_logged: dict[int, float] = {}
-        # Monotonic time of the last read attempt of each open `fills_missing` row (the 30 s
-        # cadence, spec 6.1); pruned to open `fills_missing` rows. Per process: after a
-        # restart the first pass reads the row.
+        # Monotonic time of the last read attempt of each open `fills_missing` row and each
+        # past-bound shortfall (the 30 s cadence, spec 6.1); pruned to unsettled rows that are
+        # open `fills_missing` or carry no incident. Per process: after a restart the first
+        # pass reads the row.
         self._fills_missing_read_at: dict[int, float] = {}
 
     async def _journal_id(self) -> str | None:
@@ -573,8 +578,13 @@ class RiskEngine:
         never raised: the caller decides, and `check()` then fails closed. No incident row is
         read here: each lands in `read.incidents` (its symbol stays held), and an open
         `fills_missing` row whose last read attempt is 30 s old (or unrecorded) is also due
-        (`read.due_incidents`), which only `sync_orders` reads, last. A successful read of a
-        row with a type (b) clock clears exactly the clock it observed."""
+        (`read.due_incidents`), which only `sync_orders` reads, last. A past-bound shortfall
+        that is not final in the journal (its update was held back) keeps its stamp and is
+        read, in both paths, only once the stamp is 30 s old, then stamped again; a skipped
+        read is no update, so the ledger holds its symbol. A stamped row that is final in the
+        journal is read every pass, so its incident is written on the next one (plan call 13).
+        A successful read of a row with a type (b) clock clears exactly the clock it
+        observed."""
         now = self._clock()
         async with self._sessions() as session:
             rows = await repo.unsettled_orders(session)
@@ -583,8 +593,10 @@ class RiskEngine:
             k: v for k, v in self._fills_pending_logged.items() if k in unsettled
         }
         open_missing = {row.id for row in rows if row.incident == "fills_missing"}
+        # Only open `fills_missing` rows and past-bound shortfalls (no incident) are stamped.
+        kept = open_missing | {row.id for row in rows if row.incident is None}
         self._fills_missing_read_at = {
-            k: v for k, v in self._fills_missing_read_at.items() if k in open_missing
+            k: v for k, v in self._fills_missing_read_at.items() if k in kept
         }
         read = _Read()
         min_qty: dict[str, Decimal] = {}
@@ -597,6 +609,11 @@ class RiskEngine:
                 ):
                     read.due_incidents.append(row)
                 continue
+            last = self._fills_missing_read_at.get(row.id)
+            if last is not None and row.status not in FINAL:  # a held past-bound shortfall
+                if self._monotonic() - last < FILLS_MISSING_REREAD_S:
+                    continue  # no update: the ledger holds its symbol, the row stays open
+                self._fills_missing_read_at[row.id] = self._monotonic()
             broker_id = row.broker_order_id
             if broker_id is None:
                 if row.status in _LOCAL_FINAL:
@@ -709,12 +726,12 @@ class RiskEngine:
         # Shortfalls past their bound (spec 6.1). The ledger's guard wants the journal status
         # final and books the pass's updates after its resolutions, so when the first read
         # that sees the order final is already past the bound (a restart, a slow final), the
-        # incident is written one pass later (plan call 13); the reminder below can then name
-        # the row one pass before the ledger writes it. A row whose own update never books
-        # (an earlier row holds its symbol) never turns final in the journal and gets no
-        # incident: the earlier row's failure or incident is what the operator sees. This pass
-        # read the row, so its 30 s re-read cadence is recorded here: the next read is 30 s
-        # later.
+        # incident is written one pass later (plan call 13). The reminder below names it only
+        # when the journal row is final, i.e. when the ledger writes it on this pass. A row
+        # whose own update never books (an earlier row holds its symbol) never turns final in
+        # the journal and gets no incident: the earlier row's failure or incident is what the
+        # operator sees. This pass read the row, so its 30 s re-read cadence is recorded here
+        # either way: `_read` skips a held row until the stamp is 30 s old.
         for row in read.shortfalls:
             if now >= row.submitted_at + self._resolution_timeout:
                 self._fills_missing_read_at[row.id] = self._monotonic()
@@ -727,7 +744,8 @@ class RiskEngine:
                         broker_order_id=row.broker_order_id,
                     )
                 )
-                incidents[row.id] = "fills_missing"
+                if row.status in FINAL:  # the ledger's guard: it writes this one
+                    incidents[row.id] = "fills_missing"
         self._remind(incidents)
         return SyncResult(
             updates=tuple(read.updates), failed=tuple(failed), resolutions=tuple(resolutions)

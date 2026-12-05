@@ -570,6 +570,15 @@ when the first read that sees the order final is already past it (a restart afte
 incident is written one pass (2 s) later. A read that fails is never a shortfall: that is
 `risk.order_sync_failed`.
 
+A shortfall row behind an earlier row on its symbol that holds back its bookings (an open
+incident, or a row whose read failed) never becomes `fills_missing`: the incident needs the row
+final in the journal, and its own update is held back. The earlier row's incident or failure is
+what alerts; the shortfall row shows only as `risk.fills_pending`, is not named by the
+`risk.order_incident_open` reminder and not found by the query below. Its symbol stays blocked
+(it is an unsettled row). Past its bound it is read at most every 30 s, by the sync loop and by
+entry checks alike. Once the earlier row is resolved, its next read (within 30 s) books its final
+status, and if the fills are still missing it becomes `fills_missing` on the pass after.
+
 **While it is open:**
 - Entries on its own symbol are rejected (as for any incident; a sell row also gives `unsettled
   sell on <SYM>`); entries on other symbols go on while the core runs. After a restart the cash

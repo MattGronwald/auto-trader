@@ -451,6 +451,45 @@ async def test_an_open_fills_missing_row_is_read_at_most_every_30_s(r: Rig) -> N
     assert len(reminders) == 1  # 60 s apart: at 80 s only
 
 
+async def test_a_held_shortfall_is_read_every_30_s_and_never_named_an_incident(r: Rig) -> None:
+    """A shortfall row behind an earlier incident row on its symbol: its update never books,
+    so its journal status never turns final and the ledger never writes `fills_missing` on it.
+    It keeps the 30 s cadence (also in `check()`, which still blocks its symbol) and the
+    reminder names only the incident the journal holds."""
+    first = await tr.insert_row(r.sessions, cid=None)  # no ownership proof: an incident at once
+    row, oid = await gtc_row(r)
+    sim(r).hidden.add(oid)
+    r.sim.process_bar(tr.bar(31, BTC))
+    assert (await r.sim.get_order(oid)).status == "filled"
+    for s in range(2, 80, 2):  # inside the bound: read every pass, as any row
+        await at(r, s)
+    held = await tr.order(r.sessions, first)
+    assert held.incident is not None
+    sim(r).reads.clear()
+    with capture_logs() as logs:
+        for s in range(80, 200, 2):
+            await at(r, s)
+        assert sim(r).reads.count(oid) == 4  # at 80, 110, 140 and 170 s
+        assert r.engine._fills_missing_read_at == {row: 170.0}  # kept across passes
+        r.mono.t, r.clock.now = 199, NOW + 199 * SEC  # inside the 30 s
+        btc = await r.entry(BTC)
+        assert not btc.decision.approved
+        assert not btc.decision.reasons[0].startswith("state unavailable")
+        assert sim(r).reads.count(oid) == 4  # check() did not read it either
+        r.mono.t, r.clock.now = 201, NOW + 201 * SEC  # due: check() reads it and records it
+        assert not (await r.entry(BTC)).decision.approved
+        assert sim(r).reads.count(oid) == 5
+        assert r.engine._fills_missing_read_at == {row: 201.0}
+        await at(r, 202)
+        assert sim(r).reads.count(oid) == 5
+    kept = await tr.order(r.sessions, row)
+    assert (kept.status, kept.incident, kept.filled_qty) == ("new", None, D(0))
+    reminders = [e for e in logs if e["event"] == "risk.order_incident_open"]
+    assert reminders and all(
+        e["order_rows"] == [{"order_row": first, "reason": held.incident}] for e in reminders
+    )
+
+
 async def test_it_holds_its_symbol_on_every_pass_also_on_a_noop(r: Rig) -> None:
     row, _ = await open_incident(r)
     # A later BTC buy (journaled, fills visible): unlike a sell, nothing else defers it.

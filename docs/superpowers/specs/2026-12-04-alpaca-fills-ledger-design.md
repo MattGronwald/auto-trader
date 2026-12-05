@@ -386,6 +386,14 @@ unsettled order. So a shortfall gets a fallback read and, if it persists, a boun
   `apply_all` applies the pass's resolutions before its updates, so when the first read that
   sees the order final is already past the bound (a restart after downtime), the incident is
   written one pass (2 s) later than the bound.
+- *Note 2026-12-05 (implementation review, a held shortfall):* a past-bound shortfall whose own
+  update never books (an earlier row holds back its symbol, so its journal status never turns
+  final and the third guard never writes the incident) is read at most every 30 s too, by the
+  sync loop and by `check()` alike: a skipped read is no update, so the row still holds its
+  symbol and stays unsettled (fail closed). The `risk.order_incident_open` reminder names
+  `fills_missing` only for a row whose journal row carries it or that the ledger writes on that
+  pass (journal status final); it no longer names a row one pass before the ledger writes it
+  (the plan call 13 case), since at that pass such a row cannot be told apart from a held one.
 - `repair link` and `repair not-submitted` refuse it. **`repair oversell` accepts it**
   (Fable R2 I3): a `fills_missing` sell whose late or synthetic fills then exceed position +
   dust + allowance is an `oversell` anomaly; the unit rolls back, so the incident stays, and

@@ -752,6 +752,11 @@ violated (incl. a re-linked row with another broker id, and status `new`) writes
   the next `_read` if no incident was written). If the row's own update never books because an
   earlier row holds its symbol, its journal status never turns final, so no incident is raised;
   the earlier row's own failure or incident is what the operator sees.
+  *Note 2026-12-05 (implementation review, supersedes the two side effects above):* the
+  reminder names `fills_missing` only for a row that is final in the journal (the ledger writes
+  it on that pass), so it no longer names a row one pass early; and a past-bound shortfall's
+  stamp is kept while the row has no incident, so a held row is read at most every 30 s (by
+  `check()` too) instead of on every pass (spec 6.1 note).
 - [ ] **Step 4: Run** `uv run pytest -q` plus the `risk/` coverage command — PASS, 100 %.
 - [ ] **Step 5: Commit** `feat(risk): fills_missing incident for final orders whose fills stay missing`.
 
