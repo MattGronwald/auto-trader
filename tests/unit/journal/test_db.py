@@ -427,24 +427,35 @@ def _columns(url: str) -> dict[str, set[str]]:
 
 
 def test_downgrade_to_0007_drops_the_fills_ledger_columns(db_url: str) -> None:
-    _run_sql(
-        db_url,
-        "INSERT INTO symbol_dust (symbol, qty, updated_at) VALUES ('BTC/USD', '0.1', '2026-12-04')",
-    )
     downgrade(db_url, "0007")
     after = _columns(db_url)
     assert all(col not in after[t] for t, col in _1_6B_COLUMNS.items())
 
+    # Rows that exist before the upgrade get every new column's default.
+    _run_sql(
+        db_url,
+        _ORDER_0003.format(id=1, broker="'b-1'", status="filled"),
+        "INSERT INTO fills (order_id, broker_fill_id, side, fee_asset, qty, price, fee, ts)"
+        " VALUES (1, 'f-1', 'buy', 'quote', '1', '100', '0', '2026-10-09 12:00:00')",
+        "INSERT INTO positions (symbol, side, qty, entry_price, opened_at) VALUES"
+        " ('BTC/USD', 'long', '1', '100', '2026-10-09 12:00:00')",
+        "INSERT INTO symbol_dust (symbol, qty, updated_at) VALUES ('BTC/USD', '0.1', '2026-12-04')",
+    )
     upgrade(db_url)
     after = _columns(db_url)
     assert all(col in after[t] for t, col in _1_6B_COLUMNS.items())
 
-    async def read() -> object:
+    async def read() -> tuple[object, ...]:
         engine = make_engine(db_url)
         try:
             async with make_sessionmaker(engine)() as s:
-                return (await s.scalars(select(m.SymbolDust))).one().rounding_allowance
+                return (
+                    (await s.scalars(select(m.Position))).one().fee_rounding_qty,
+                    (await s.scalars(select(m.SymbolDust))).one().rounding_allowance,
+                    (await s.scalars(select(m.Fill))).one().fee_estimated,
+                    (await s.scalars(select(m.Order))).one().fills_override,
+                )
         finally:
             await engine.dispose()
 
-    assert asyncio.run(read()) == 0
+    assert asyncio.run(read()) == (0, 0, False, False)
