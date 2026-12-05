@@ -109,6 +109,9 @@ class OrderUpdate(_Frozen):
     filled_qty: Dec  # the broker's cumulative filled qty (0 for local finals)
     fills: tuple[Fill, ...] = ()
     min_qty: Dec | None = None  # None only for local finals: no broker call, no fills
+    # The broker's fee schedule; its `coin_fee_quantum` bounds the ledger's fee-rounding
+    # allowance (WP 1.6b spec 4). None only for local finals, like `min_qty`.
+    fees: FeeSchedule | None = None
 
 
 class OrderResolution(_Frozen):

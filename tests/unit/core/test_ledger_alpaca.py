@@ -1,8 +1,8 @@
 """Ledger against Alpaca-shaped fills (WP 1.6b; spec 2026-12-04-alpaca-fills-ledger-
-design.md): fill validation, loose comparison of estimated fees. Shared harness for the
-later 1.6b ledger tests."""
+design.md): fill validation, loose comparison of estimated fees, the coin-fee rounding
+allowance (spec 4, 4.1). Shared harness for the later 1.6b ledger tests."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from decimal import Decimal as D
@@ -12,9 +12,11 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from autotrader.broker.alpaca import FEE_TIERS
-from autotrader.broker.base import Fill, estimate_fee
+from autotrader.broker.base import FeeSchedule, Fill, estimate_fee
+from autotrader.core.admission import journal_holdings
 from autotrader.core.bus import EventBus
 from autotrader.core.kill import PAUSED_KEY
 from autotrader.core.ledger import Ledger
@@ -65,6 +67,7 @@ async def row(
     status: str = "new",
     cycle_id: int | None = None,
     submitted_at: datetime = T0,
+    external: bool = False,
 ) -> int:
     """Journal an order row already linked to its broker order."""
     async with sessions() as s:
@@ -83,6 +86,7 @@ async def row(
             status=status,
             now=submitted_at,
             exit_reason="flatten" if side == "sell" else None,
+            external=external,
         )
         await repo.update_order(
             s, order.id, status=status, now=submitted_at, broker_order_id=broker_id
@@ -118,14 +122,17 @@ def fill(
     )
 
 
-def upd(row_id: int, status: str, filled: str, *fills: Fill) -> OrderUpdate:
-    """Tasks 4 and 10 add the `fees` and `avg` parameters with the fields they need."""
+def upd(
+    row_id: int, status: str, filled: str, *fills: Fill, fees: FeeSchedule | None = ALPACA
+) -> OrderUpdate:
+    """Task 10 adds the `avg` parameter with the field it needs."""
     return OrderUpdate(
         order_row_id=row_id,
         status=status,
         filled_qty=D(filled),
         fills=fills,
         min_qty=D("0.0001"),
+        fees=fees,
     )
 
 
@@ -238,3 +245,319 @@ async def test_an_exact_fee_is_still_compared(
     assert await ledger.apply(upd(r, "filled", "0.0002", again, second)) == "anomaly"
 
     assert (await anomalies(sessions))[-1]["kind"] == "fill_mismatch"
+
+
+# --- the coin-fee rounding allowance (spec 4, 4.1) ---------------------------------------
+
+SIM = FeeSchedule(maker_bps=D(15), taker_bps=D(25), buy_fee_asset="base")  # no quantum
+JOURNAL = D("0.0001995")  # a 0.0002 buy @100 nets 0.0002 - 5E-7
+
+
+async def open_btc(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession], *qtys: str, broker_id: str = "b1"
+) -> m.Position:
+    """One filled entry, one Alpaca buy fill per qty (n = len(qtys)), all @100."""
+    total = sum((D(q) for q in qtys), D(0))
+    r = await row(sessions, "buy", str(total), broker_id=broker_id)
+    fills = [
+        fill(f"{broker_id}-{i}", broker_id, "buy", q, "100", ts=T0 + timedelta(seconds=i))
+        for i, q in enumerate(qtys)
+    ]
+    assert await ledger.apply(upd(r, "filled", str(total), *fills)) == "applied"
+    async with sessions() as s:
+        position = await s.scalar(select(m.Position).where(m.Position.closed_at.is_(None)))
+        assert position is not None
+        return position
+
+
+async def sell(
+    ledger: Ledger,
+    sessions: async_sessionmaker[AsyncSession],
+    *qtys: D,
+    broker_id: str = "s1",
+    status: str = "filled",
+    external: bool = False,
+    excess_external: bool = False,
+    fees: FeeSchedule | None = ALPACA,
+) -> tuple[int, str]:
+    """One sell row with one fill per qty (@110, one second apart)."""
+    total = sum(qtys, D(0))
+    r = await row(sessions, "sell", str(total), broker_id=broker_id, external=external)
+    if excess_external:
+        async with sessions() as s:
+            order = await s.get(m.Order, r)
+            assert order is not None
+            order.excess_external = True
+            await s.commit()
+    fills = [
+        fill(f"{broker_id}-{i}", broker_id, "sell", str(q), "110", ts=T0 + timedelta(seconds=i))
+        for i, q in enumerate(qtys)
+    ]
+    return r, await ledger.apply(upd(r, status, str(total), *fills, fees=fees))
+
+
+async def seed_dust(
+    sessions: async_sessionmaker[AsyncSession], qty: str, allowance: str = "0"
+) -> None:
+    async with sessions() as s:
+        s.add(m.SymbolDust(symbol=BTC, qty=D(qty), rounding_allowance=D(allowance), updated_at=T0))
+        await s.commit()
+
+
+async def get_position(sessions: async_sessionmaker[AsyncSession], pid: int) -> m.Position:
+    async with sessions() as s:
+        position = await s.get(m.Position, pid)
+        assert position is not None
+        return position
+
+
+async def get_dust(sessions: async_sessionmaker[AsyncSession]) -> m.SymbolDust | None:
+    async with sessions() as s:
+        return await s.get(m.SymbolDust, BTC)
+
+
+def rounding_logs(logs: list[MutableMapping[str, Any]]) -> list[MutableMapping[str, Any]]:
+    return [x for x in logs if x["event"] == "ledger.fee_rounding"]
+
+
+def cash_effect(f: m.Fill) -> Decimal:
+    notional = f.qty * f.price
+    if f.side == "buy":
+        return -notional - (f.fee if f.fee_asset == "quote" else D(0))
+    return notional - f.fee
+
+
+async def test_an_exit_selling_one_quantum_more_books_it_as_fee_rounding(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    position = await open_btc(ledger, sessions, "0.0002")
+    assert position.qty == JOURNAL
+
+    with capture_logs() as logs:
+        _, outcome = await sell(ledger, sessions, JOURNAL + Q)
+
+    assert outcome == "applied"
+    closed = await get_position(sessions, position.id)
+    assert closed.closed_at is not None
+    assert (closed.qty, closed.fee_rounding_qty) == (D(0), Q)
+    assert await anomalies(sessions) == []
+    assert not await is_paused(sessions)
+    assert closed.realized_pnl == sum((cash_effect(f) for f in await fill_rows(sessions)), D(0))
+    (entry,) = rounding_logs(logs)
+    assert entry["log_level"] == "info"
+    assert {k: entry[k] for k in ("position_id", "own", "carried", "bound")} == {
+        "position_id": position.id,
+        "own": "0.000000001",
+        "carried": "0",
+        "bound": "0.000000001",
+    }
+
+
+async def test_fee_rounding_is_not_logged_for_a_rolled_back_unit(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:  # dry run C
+    position = await open_btc(ledger, sessions, "0.0002")
+
+    with capture_logs() as logs:
+        _, outcome = await sell(ledger, sessions, JOURNAL + Q, Q)
+
+    assert outcome == "anomaly"
+    assert (await anomalies(sessions))[0]["kind"] == "oversell"
+    assert rounding_logs(logs) == []
+    assert (await get_position(sessions, position.id)).fee_rounding_qty == 0
+
+
+async def test_beyond_the_allowance_without_dust_is_oversell(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.0002")  # n = 1
+
+    _, outcome = await sell(ledger, sessions, JOURNAL + 2 * Q)
+
+    assert outcome == "anomaly"
+    (anomaly,) = await anomalies(sessions)
+    assert anomaly["kind"] == "oversell"
+    assert await is_paused(sessions)
+
+
+async def test_dust_is_consumed_before_the_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await seed_dust(sessions, "0.000000003")
+    position = await open_btc(ledger, sessions, "0.0002")
+
+    _, outcome = await sell(ledger, sessions, JOURNAL + 4 * Q)
+
+    assert outcome == "applied"
+    dust = await get_dust(sessions)
+    assert dust is not None and dust.qty == 0
+    closed = await get_position(sessions, position.id)
+    assert (closed.dust_consumed, closed.fee_rounding_qty) == (3 * Q, Q)
+
+
+async def test_a_symbol_with_carried_dust_passes_the_holdings_check_after_its_exit(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await seed_dust(sessions, "0.000000003")
+    await open_btc(ledger, sessions, "0.0002")
+
+    _, outcome = await sell(ledger, sessions, JOURNAL + 4 * Q)
+
+    assert outcome == "applied"
+    open_qty, dust_qty = (await journal_holdings(sessions)).get(BTC, (D(0), D(0)))
+    assert (open_qty, dust_qty) == (D(0), D(0))
+    assert open_qty + dust_qty <= 0  # the broker holds nothing after the exit
+
+
+async def test_a_dust_close_carries_the_unused_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    position = await open_btc(ledger, sessions, "0.0001", "0.0001")  # n = 2, qty 0.0001995
+
+    _, outcome = await sell(ledger, sessions, JOURNAL - D("0.00005"))
+
+    assert outcome == "applied"
+    closed = await get_position(sessions, position.id)
+    assert (closed.closed_at is not None, closed.dust_qty) == (True, D("0.00005"))
+    dust = await get_dust(sessions)
+    assert dust is not None
+    assert (dust.qty, dust.rounding_allowance) == (D("0.00005"), 2 * Q)
+
+
+async def test_a_dust_close_adds_to_an_existing_carried_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await seed_dust(sessions, "0", "0.000000001")
+    await open_btc(ledger, sessions, "0.0002")  # n = 1
+
+    _, outcome = await sell(ledger, sessions, JOURNAL - D("0.00005"))
+
+    assert outcome == "applied"
+    dust = await get_dust(sessions)
+    assert dust is not None
+    assert (dust.qty, dust.rounding_allowance) == (D("0.00005"), 2 * Q)
+
+
+async def test_the_next_exit_uses_the_carried_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await seed_dust(sessions, "0.00005", "0.000000002")
+    position = await open_btc(ledger, sessions, "0.0002")  # n = 1
+
+    with capture_logs() as logs:
+        _, outcome = await sell(ledger, sessions, JOURNAL + D("0.00005") + 3 * Q)
+
+    assert outcome == "applied"
+    dust = await get_dust(sessions)
+    assert dust is not None
+    assert (dust.qty, dust.rounding_allowance) == (D(0), D(0))
+    assert (await get_position(sessions, position.id)).fee_rounding_qty == Q
+    (entry,) = rounding_logs(logs)
+    assert (entry["own"], entry["carried"], entry["bound"]) == (
+        "0.000000001",
+        "0.000000002",
+        "0.000000001",
+    )
+
+
+async def test_a_multi_fill_exit_uses_dust_then_own_then_carried_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:  # Review Focus 4
+    await seed_dust(sessions, "0.00005", "0.000000001")
+    position = await open_btc(ledger, sessions, "0.0002")  # n = 1
+
+    _, outcome = await sell(ledger, sessions, JOURNAL + D("0.00005"), 2 * Q)
+
+    assert outcome == "applied"
+    closed = await get_position(sessions, position.id)
+    assert (closed.dust_consumed, closed.fee_rounding_qty) == (D("0.00005"), Q)  # never > Q*n
+    dust = await get_dust(sessions)
+    assert dust is not None
+    assert (dust.qty, dust.rounding_allowance) == (D(0), D(0))
+
+
+async def test_the_carried_allowance_is_never_reset(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await seed_dust(sessions, "0.00005", "0.000000001")
+    await open_btc(ledger, sessions, "0.0002")
+    # (a) a filled sell while another sell row on the symbol is unsettled
+    await row(sessions, "sell", "0.0001", broker_id="s0")
+    _, outcome = await sell(ledger, sessions, D("0.00005"), broker_id="s1")
+    assert outcome == "applied"
+    dust = await get_dust(sessions)
+    assert dust is not None and dust.rounding_allowance == Q
+
+    # (b) an external sell that sells exactly the dust and is cancelled
+    async with sessions() as s:  # clear the open position: the sell is external
+        for p in await s.scalars(select(m.Position)):
+            p.closed_at = T0
+        for o in await s.scalars(select(m.Order)):
+            o.settled_at = T0
+        await s.commit()
+    _, outcome = await sell(
+        ledger, sessions, D("0.00005"), broker_id="s3", status="canceled", external=True
+    )
+    assert outcome == "applied"
+    dust = await get_dust(sessions)
+    assert dust is not None
+    assert (dust.qty, dust.rounding_allowance) == (D(0), Q)
+
+
+async def test_an_external_sale_consumes_the_carried_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await seed_dust(sessions, "0.00005", "0.000000001")
+
+    _, outcome = await sell(ledger, sessions, D("0.00005") + Q, external=True)
+
+    assert outcome == "applied"
+    async with sessions() as s:
+        (event,) = await s.scalars(
+            select(m.Event.payload).where(m.Event.type == "ExternalHoldingSold")
+        )
+    assert (
+        D(event["dust_consumed"]),
+        D(event["allowance_consumed"]),
+        D(event["external_qty"]),
+    ) == (D("0.00005"), Q, D(0))
+    dust = await get_dust(sessions)
+    assert dust is not None
+    assert (dust.qty, dust.rounding_allowance) == (D(0), D(0))
+
+
+async def test_a_close_at_zero_carries_nothing(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    position = await open_btc(ledger, sessions, "0.0001", "0.0001")  # n = 2
+
+    _, outcome = await sell(ledger, sessions, JOURNAL)
+
+    assert outcome == "applied"
+    closed = await get_position(sessions, position.id)
+    assert (closed.closed_at is not None, closed.qty, closed.fee_rounding_qty) == (True, D(0), D(0))
+    assert await get_dust(sessions) is None
+
+
+async def test_sim_fees_get_no_allowance(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await open_btc(ledger, sessions, "0.0002")
+
+    _, outcome = await sell(ledger, sessions, JOURNAL + Q, fees=SIM)
+
+    assert outcome == "anomaly"
+    assert (await anomalies(sessions))[0]["kind"] == "oversell"
+
+
+async def test_an_excess_external_row_takes_the_allowance_before_the_external_part(
+    ledger: Ledger, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    position = await open_btc(ledger, sessions, "0.0002")
+
+    _, outcome = await sell(ledger, sessions, JOURNAL + Q + D("0.001"), excess_external=True)
+
+    assert outcome == "applied"
+    (exit_fill,) = [f for f in await fill_rows(sessions) if f.side == "sell"]
+    assert exit_fill.external_qty == D("0.001")
+    assert (await get_position(sessions, position.id)).fee_rounding_qty == Q

@@ -736,6 +736,7 @@ class RiskEngine:
             filled_qty=status.filled_qty,
             fills=tuple(fills),
             min_qty=min_qty[symbol],
+            fees=self._broker.fee_schedule(),
         )
 
     async def _broker_positions(
