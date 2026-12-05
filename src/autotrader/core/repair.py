@@ -219,9 +219,12 @@ async def prepare_oversell(sessions: async_sessionmaker[AsyncSession], row_id: i
     return _plan(order, "oversell", {"excess_external": True})
 
 
-async def prepare_fills_missing(
-    sessions: async_sessionmaker[AsyncSession], row_id: int, read_status: StatusRead
-) -> RepairPlan:
+async def precheck_fills_missing(
+    sessions: async_sessionmaker[AsyncSession], row_id: int
+) -> tuple[Order, str]:
+    """The row-level preconditions of `fills_missing`, before any broker read: the order row
+    and its broker id. The CLI runs this before it connects, so a refusal never waits on (or
+    fails with) the broker."""
     order = await _row(sessions, row_id)
     if order.side != "sell":
         raise RepairRefused(BUY_FILLS_MISSING)
@@ -230,8 +233,15 @@ async def prepare_fills_missing(
             f"order row {row_id} needs a broker id and a fills_missing incident "
             f"(broker id {order.broker_order_id}, incident {order.incident})"
         )
+    return order, order.broker_order_id
+
+
+async def prepare_fills_missing(
+    sessions: async_sessionmaker[AsyncSession], row_id: int, read_status: StatusRead
+) -> RepairPlan:
+    order, broker_order_id = await precheck_fills_missing(sessions, row_id)
     try:
-        status = await read_status(order.broker_order_id)
+        status = await read_status(broker_order_id)
     except Exception as e:  # a failed broker read refuses; CancelledError propagates
         raise RepairRefused(f"broker read failed: {type(e).__name__}: {e}") from e
     if status.status not in _FINAL:

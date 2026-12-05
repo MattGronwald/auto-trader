@@ -6,6 +6,7 @@ as one sync pass. `link`'s broker read is `read_order_by_client_id` bound to the
 as the CLI binds it to its broker.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 from decimal import Decimal as D
 from pathlib import Path
@@ -820,3 +821,15 @@ async def test_fills_missing_commit_refuses_a_row_changed_since_prepare(r: Rig) 
         await do(r, plan)
     assert (await tr.order(r.sessions, row)).fills_override is False
     assert await repairs(r.sessions) == []
+
+
+async def test_fills_missing_read_cancellation_propagates(r: Rig) -> None:
+    row = await missing_row(r.sessions)
+
+    async def cancelled(order_id: str) -> OrderStatus:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await prepare_fills_missing(r.sessions, row, cancelled)
+    assert await repairs(r.sessions) == []
+    assert (await tr.order(r.sessions, row)).fills_override is False

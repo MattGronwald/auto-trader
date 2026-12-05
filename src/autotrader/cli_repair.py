@@ -116,6 +116,7 @@ async def _prepare(
 
         return await _with_broker(settings, connect_broker, link_with)
     if action == "fills_missing":
+        await repair.precheck_fills_missing(sessions, row_id)  # refuse before connecting
 
         async def fills_with(broker: Broker) -> RepairPlan:
             read: Callable[[str], Awaitable[OrderStatus]] = partial(

@@ -24,12 +24,14 @@ from autotrader.broker.base import (
     BrokerOrder,
     BrokerOrderView,
     OrderMethodsUnavailable,
+    OrderStatus,
 )
 from autotrader.broker.sim import SimBroker
 from autotrader.cli import app
 from autotrader.cli_repair import NOT_SUBMITTED_CONDITION, _run_repair
 from autotrader.core import lock as journal_lock
 from autotrader.core.config import AppConfig, Settings, load_config
+from autotrader.core.repair import BUY_FILLS_MISSING
 from autotrader.journal import db
 from autotrader.journal import models as m
 from autotrader.risk.resolve import entry_client_id
@@ -441,12 +443,10 @@ def fills_missing_row(rig: Rig, oid: str) -> int:
     return row
 
 
-def canceled_with_fill(oid: str, cls: type[SimBroker] = SimBroker) -> SimBroker:
+def canceled_with_fill(cls: type[SimBroker] = SimBroker) -> SimBroker:
     sim = tr.make_sim(cls)
 
-    async def status(order_id: str) -> Any:
-        from autotrader.broker.base import OrderStatus
-
+    async def status(order_id: str) -> OrderStatus:
         return OrderStatus(
             order_id=order_id, status="canceled", filled_qty=D("0.0005"), avg_fill_price=D("100")
         )
@@ -459,7 +459,7 @@ def test_fills_missing_reads_the_status_and_closes_the_broker(
     rig: Rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
     row = fills_missing_row(rig, "B-1")
-    sim = canceled_with_fill("B-1", ClosingSim)
+    sim = canceled_with_fill(ClosingSim)
 
     code = rig.run("fills_missing", row, broker=connect_to(sim), yes=True)
 
@@ -483,9 +483,12 @@ def test_fills_missing_buy_is_refused_with_the_runbook_pointer(
 
     rig.db(buy)
 
-    code = rig.run("fills_missing", row, broker=connect_to(canceled_with_fill("B-1")), yes=True)
+    async def connect(settings: Settings) -> Broker:
+        raise AssertionError("connect must not be called for a refused row")
 
-    assert code == 1 and "docs/runbook.md" in capsys.readouterr().err and rig.rows() == []
+    code = rig.run("fills_missing", row, broker=connect, yes=True)
+
+    assert code == 1 and BUY_FILLS_MISSING in capsys.readouterr().err and rig.rows() == []
 
 
 def test_a_connect_that_hangs_is_refused_after_the_deadline(
@@ -513,7 +516,7 @@ def test_a_failing_aclose_is_logged_not_raised(
             raise RuntimeError("socket gone")
 
     row = fills_missing_row(rig, "B-1")
-    sim = canceled_with_fill("B-1", BadClose)
+    sim = canceled_with_fill(BadClose)
 
     with capture_logs() as logs:
         code = rig.run("fills_missing", row, broker=connect_to(sim), yes=True)
