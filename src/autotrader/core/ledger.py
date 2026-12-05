@@ -11,25 +11,38 @@ Risk Engine (SPEC 0.1).
 Status and fills are separate broker reads, so the fills may be ahead of the status: fills
 are applied as seen, and an order settles only on a final status whose `filled_qty`
 equals the applied qty (spec 4.3). Only a contradiction against an authoritative bound is
-an anomaly: the update is rolled back and entries are paused until an operator resumes
-them (spec 4.5).
+an anomaly (`fill_mismatch`, `invalid_fill` for a fill that cannot belong to its order or
+is impossible in itself, `overfilled`, `fill_after_settle`, the sell kinds): the update is
+rolled back and entries are paused until an operator resumes them (spec 4.5).
 
 A sell marked `external` (1.5c decision 13, spec 4.4.1) of a broker holding the journal
 doesn't know is booked without a position: its fills (and so its cash effect) and its
 settlement, but no position and no P&L, since there is no buy cost to set against it. On
 settlement, once, from the order's booked fills, the sold qty first consumes the symbol's
-written-off dust (`symbol_dust`); the remainder is external and reported in
-`ExternalHoldingSold`. A marked sell that finds an open position books through the normal
-sell path, `oversell` included.
+written-off dust (`symbol_dust`), then its carried rounding allowance; the remainder is
+external and reported in `ExternalHoldingSold`. A marked sell that finds an open position
+books through the normal sell path, `oversell` included.
 
 An operator-marked oversell (`repair oversell` sets `orders.excess_external`, WP 1.5d-2,
 spec 2026-11-10 5.4) is split per fill, in booking order, when the fill is booked: the
-position absorbs up to its open qty plus the carried dust (consumed as for any sell), and
-the rest of that fill, and every later fill of the row, is external, persisted in
-`fills.external_qty` (0 on every ordinary fill). Position fees and realized P&L take only
-each fill's position share; at the row's settlement `ExternalHoldingSold` reports the
-external shares from the stored split (`dust_consumed` 0). A marked row whose position
-absorbs the whole sell books like any sell, with no external part and no event.
+position absorbs up to its open qty plus the carried dust and the rounding allowances
+(consumed as for any sell), and the rest of that fill, and every later fill of the row, is
+external, persisted in `fills.external_qty` (0 on every ordinary fill). Position fees and
+realized P&L take only each fill's position share; at the row's settlement
+`ExternalHoldingSold` reports the external shares from the stored split (`dust_consumed` 0).
+A marked row whose position absorbs the whole sell books like any sell, with no external
+part and no event.
+
+Coin-fee rounding allowance (WP 1.6b, spec 4 and 4.1): Alpaca posts a buy's coin fee per
+order while we estimate it per fill, rounded up to `coin_fee_quantum` (1e-9), so the broker
+may hold up to `quantum * n` more than the journal (`n`: the position's booked buy fills
+with a `base` fee). A sell beyond the open qty consumes, in order: the carried dust, the
+position's own allowance (`quantum * n - positions.fee_rounding_qty`, recorded in
+`fee_rounding_qty`), the symbol's carried allowance (`symbol_dust.rounding_allowance`), then
+`excess_external`; anything left is `oversell`. A position that closes with dust adds its
+unused own allowance to the symbol's carried allowance. The carried allowance is never
+reset: it is a bound, not a holding, and the holdings check does not count it. With no
+quantum (`OrderUpdate.fees` None or a schedule without one, e.g. SimBroker) there is none.
 
 Order resolver decisions (WP 1.5d-2, spec 2026-11-10 3.5-3.7) arrive with the sync pass as
 `SyncResult.resolutions`; `apply_all` applies them first, each in its own unit, then books.
@@ -37,20 +50,35 @@ Each is a conditional `UPDATE` whose guard lives in its `WHERE` clause (never a 
 before the write: another session may commit between the two): a link only on a
 `pending`/`unknown` row with no broker id, no incident and no settlement (`OrderResolved`); an
 incident only once (`OrderIncident`), a type (a) incident only while the row is still
-`pending`/`unknown` with no broker id, and a type (b) incident only while `resolve_since`
-still holds the clock its decision observed; a clock start never moves an existing clock, and
-a clear only erases the clock it observed. A write that matched no row writes nothing and
-publishes nothing.
+`pending`/`unknown` with no broker id, a type (b) incident only while `resolve_since`
+still holds the clock its decision observed, and a `fills_missing` incident (WP 1.6b spec 6.1)
+only while the row still has the decision's broker id and a final status; a clock start never
+moves an existing clock, and a clear only erases the clock it observed. A write that matched
+no row writes nothing and publishes nothing.
 
-Booking never touches an incident row: `_book` checks `incident` inside its own transaction
-and defers, so an update read before the incident committed books nothing and the row keeps
-holding back its symbol's later rows until an operator repair clears it (D20.10).
+Booking never touches an incident row other than `fills_missing`: `_book` checks `incident`
+inside its own transaction and defers, so an update read before the incident committed books
+nothing and the row keeps holding back its symbol's later rows until an operator repair
+clears it (D20.10). A `fills_missing` row (WP 1.6b spec 6.1) is booked: its update (read by
+the sync loop at most every 30 s) books whatever fills it brings, and the unit that settles
+the row also clears `incident` and `incident_at` (`OrderIncidentCleared`), so it books and
+clears itself. Until then it holds its symbol on every pass, also on one where its own update
+booked or settled it (`apply_all`, plan call 7).
+
+A `fills_missing` sell row an operator flagged (`repair fills-missing` sets
+`orders.fills_override`, WP 1.6b spec 6.2) whose final update reports more filled qty than is
+booked gets one synthetic fill for the shortfall, `override:<broker order id>`, priced from
+the update's `avg_fill_price` so the row's fills reach its notional, at the row's
+`submitted_at`, with the estimated taker fee. It books through `_sell` like any sell fill
+(`oversell` included). A settled row holding it drops a later update with new fills
+(`ledger.late_fill_after_override`, `noop`); every other settled row keeps
+`fill_after_settle`.
 
 Money columns are text on SQLite, so Decimal values are compared in Python, never in SQL.
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal, cast
@@ -62,7 +90,7 @@ from sqlalchemy import CursorResult, func, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from autotrader.broker.base import Account, Fill
+from autotrader.broker.base import Account, Fill, estimate_fee
 from autotrader.core.bus import DomainEvent, EventBus
 from autotrader.core.cycle import CycleState, CycleTransitioned, check_edge
 from autotrader.core.kill import PAUSED_KEY
@@ -79,12 +107,15 @@ _RANK = {"new": 1, "partially_filled": 2}  # pending / unknown: 0, final: 3
 # `core/repair.py` accepts for `link` / `not-submitted`.
 _TYPE_A_STATUSES = ("pending", "unknown")
 _D0 = Decimal(0)
+_PRICE_QUANTUM = Decimal("1e-12")  # the journal's price precision (`_reprice`)
+_OVERRIDE = "override:"  # the synthetic fill id's prefix (WP 1.6b spec 6.2)
 CASH_CHECK_KEY = "cash_check"
-CENT = Decimal("0.01")
+CASH_TOLERANCE_PER_FILL = Decimal("0.02")  # Alpaca rounds up per fill (spec 5)
 CashResult = Literal["baseline", "ok", "discrepancy", "skipped"]
 
 AnomalyKind = Literal[
     "fill_mismatch",
+    "invalid_fill",
     "overfilled",
     "fill_after_settle",
     "sell_without_position",
@@ -155,8 +186,19 @@ class OrderIncident(LedgerEvent):
     submitted_at: datetime
 
 
+class OrderIncidentCleared(LedgerEvent):
+    """A `fills_missing` row settled once its fills showed up (WP 1.6b spec 6.1): the unit
+    that settled it cleared its incident."""
+
+    order_row_id: int
+    reason: str
+    broker_order_id: str | None
+
+
 class ExternalHoldingSold(LedgerEvent):
-    """A settled external sale (spec 4.4.1): no position, no P&L; accounted for by hand."""
+    """A settled external sale (spec 4.4.1): no position, no P&L; accounted for by hand.
+    `allowance_consumed`: the part the symbol's carried rounding allowance covered (WP 1.6b
+    spec 4.1), neither dust nor external."""
 
     order_row_id: int
     symbol: str
@@ -165,6 +207,7 @@ class ExternalHoldingSold(LedgerEvent):
     external_qty: Decimal
     proceeds_usd: Decimal
     fees_usd: Decimal
+    allowance_consumed: Decimal = Decimal(0)
 
 
 class CashChecked(LedgerEvent):
@@ -217,6 +260,10 @@ class _Unit:
     cycle_id: int | None = None
     result: CashResult = "skipped"
     external: ExternalHoldingSold | None = None
+    cleared: OrderIncidentCleared | None = None  # logged once the unit committed
+    # (position id, own, carried, bound) per sell fill that used a rounding allowance,
+    # logged `ledger.fee_rounding` only once the unit committed (dry run C)
+    fee_rounding: list[tuple[int, Decimal, Decimal, Decimal]] = field(default_factory=list)
 
 
 def _rank(status: str) -> int:
@@ -258,12 +305,92 @@ def _split(amount: Decimal, qty: Decimal, external_qty: Decimal) -> tuple[Decima
 
 
 def _same(row: FillRow, fill: Fill) -> bool:
-    return (row.side, row.fee_asset, row.qty, row.price, row.fee) == (
+    """The booked row equals the re-read fill. An estimated fee is ours and may change
+    with the fee tier after a restart, so it is left out of the comparison."""
+    if (row.side, row.fee_asset, row.qty, row.price) != (
         fill.side,
         fill.fee_asset,
         fill.qty,
         fill.price,
-        fill.fee,
+    ):
+        return False
+    return fill.fee_estimated or row.fee == fill.fee
+
+
+def _check_fill(order: Order, fill: Fill) -> str | None:
+    """The first rule `fill` breaks against its order, as text; None when it holds."""
+    if fill.order_id != order.broker_order_id:
+        return f"fill {fill.fill_id}: order_id {fill.order_id} != {order.broker_order_id}"
+    if fill.symbol != order.symbol:
+        return f"fill {fill.fill_id}: symbol {fill.symbol} != {order.symbol}"
+    if fill.side != order.side:
+        return f"fill {fill.fill_id}: side {fill.side} != {order.side}"
+    if fill.qty <= 0:
+        return f"fill {fill.fill_id}: qty {fill.qty} <= 0"
+    if fill.price <= 0:
+        return f"fill {fill.fill_id}: price {fill.price} <= 0"
+    if fill.fee < 0:
+        return f"fill {fill.fill_id}: fee {fill.fee} < 0"
+    if fill.fee_asset == "base" and fill.fee > fill.qty:
+        return f"fill {fill.fill_id}: fee {fill.fee} > qty {fill.qty}"
+    return None
+
+
+def _dedupe(fills: Sequence[Fill]) -> list[Fill]:
+    """One entry per fill id: an identical copy collapses, a different one is a mismatch."""
+    seen: dict[str, Fill] = {}
+    for fill in fills:
+        first = seen.setdefault(fill.fill_id, fill)
+        if first != fill:
+            raise _Anomaly("fill_mismatch", f"fill {fill.fill_id} differs within one update")
+    return list(seen.values())
+
+
+def _synthetic(
+    order: Order, u: OrderUpdate, applied: Decimal, booked: Sequence[FillRow], new: Sequence[Fill]
+) -> Fill | None:
+    """The one fill that books a flagged row's shortfall `u.filled_qty - applied` (WP 1.6b
+    spec 6.2): id `override:<broker order id>`, priced so all of the row's fills (booked and
+    new) reach `u.filled_qty * avg_fill_price`, quantized to 1e-12 (the journal's precision,
+    as `_reprice`), or the average itself when that is not positive; `ts` the row's
+    `submitted_at`; the estimated taker fee. None (logged) when the update has no average
+    price: nothing to price it with."""
+    if u.avg_fill_price is None:
+        log.warning("ledger.override_without_price", order_row=order.id)
+        return None
+    if order.side != "sell" or order.broker_order_id is None or order.symbol is None:
+        raise _Anomaly(
+            "invalid_fill",
+            f"override on order row {order.id}: needs a sell with a broker id and a symbol "
+            f"(side {order.side}, broker id {order.broker_order_id}, symbol {order.symbol})",
+        )
+    if u.fees is None:
+        raise _Anomaly("invalid_fill", f"override on order row {order.id}: no fee schedule")
+    qty = u.filled_qty - applied
+    notional = sum((r.qty * r.price for r in booked), _D0) + sum(
+        (f.qty * f.price for f in new), _D0
+    )
+    price = ((u.filled_qty * u.avg_fill_price - notional) / qty).quantize(_PRICE_QUANTUM)
+    if price <= 0:
+        log.warning(
+            "ledger.override_price_fallback",
+            order_row=order.id,
+            price=str(price),
+            avg_fill_price=str(u.avg_fill_price),
+        )
+        price = u.avg_fill_price
+    fee, fee_asset = estimate_fee("sell", qty, price, u.fees)
+    return Fill(
+        fill_id=f"{_OVERRIDE}{order.broker_order_id}",
+        order_id=order.broker_order_id,
+        symbol=order.symbol,
+        side="sell",
+        qty=qty,
+        price=price,
+        fee=fee,
+        fee_asset=fee_asset,
+        ts=order.submitted_at,
+        fee_estimated=True,
     )
 
 
@@ -301,6 +428,28 @@ def _opt_dec(value: object) -> Decimal | None:
     return None if value is None else Decimal(str(value))
 
 
+async def _own_allowance(
+    session: AsyncSession, position: Position, quantum: Decimal | None
+) -> Decimal:
+    """What is left of the position's own fee-rounding allowance (spec 4):
+    `quantum * n - fee_rounding_qty`, `n` = its booked buy fills with a `base` fee; 0 without
+    a quantum. Flushes first, so fills added in the same unit count."""
+    if quantum is None:
+        return _D0
+    await session.flush()
+    n = await session.scalar(
+        select(func.count())
+        .select_from(FillRow)
+        .join(Order, FillRow.order_id == Order.id)
+        .where(
+            Order.position_id == position.id,
+            FillRow.side == "buy",
+            FillRow.fee_asset == "base",
+        )
+    )
+    return quantum * (n or 0) - position.fee_rounding_qty
+
+
 async def _earlier_unsettled(session: AsyncSession, order: Order) -> bool:
     n = await session.scalar(
         select(func.count())
@@ -328,7 +477,10 @@ class Ledger:
         """Book one sync pass (spec 4.1): per symbol in order-row id order. An unsettled row
         without an update (failed lookup, or pending/unknown with no broker id), and an
         update that was deferred or anomalous, hold back the later rows of its symbol, so a
-        catch-up never books an exit before its entry.
+        catch-up never books an exit before its entry. A row that was an open incident when
+        the pass read it (a `fills_missing` row is booked) holds its symbol whatever its
+        outcome, also when its update settled it (plan call 7): the later rows book on the
+        next pass.
 
         A row whose booking raises is logged and holds back its own symbol only; the other
         symbols still book. Returns the symbols that raised on this pass (the caller fails
@@ -359,7 +511,7 @@ class Ledger:
                 held.add(symbol)
                 failed.add(symbol)
                 continue
-            if outcome in ("deferred", "anomaly"):
+            if outcome in ("deferred", "anomaly") or row.incident is not None:
                 held.add(symbol)
         return frozenset(failed)
 
@@ -438,7 +590,10 @@ class Ledger:
             Order.incident.is_(None),
             Order.settled_at.is_(None),
         ]
-        if r.clock is not None:  # type (b): only while the clock it observed still holds
+        if r.reason == "fills_missing":  # spec 6.1: the linked final row the decision read
+            guard.append(Order.broker_order_id == r.broker_order_id)
+            guard.append(Order.status.in_(FINAL))
+        elif r.clock is not None:  # type (b): only while the clock it observed still holds
             guard.append(Order.resolve_since == r.clock)
         else:  # type (a): only while the row still has no broker id (not acked since the read)
             # and is not locally final since the read (rejected / not_submitted): an incident
@@ -501,6 +656,23 @@ class Ledger:
                 return None
 
         event = await self._bus.publish_tx(build, verify_unit)
+        if event is not None and unit.error is None:
+            for position_id, own, carried, bound in unit.fee_rounding:
+                # fixed-point text: str() would print 1e-9 as "1E-9"
+                log.info(
+                    "ledger.fee_rounding",
+                    position_id=position_id,
+                    own=format(_norm(own), "f"),
+                    carried=format(_norm(carried), "f"),
+                    bound=format(_norm(bound), "f"),
+                )
+        if event is not None and unit.cleared is not None:
+            log.info(
+                "risk.order_incident_cleared",
+                order_row=unit.cleared.order_row_id,
+                reason=unit.cleared.reason,
+                broker_order_id=unit.cleared.broker_order_id,
+            )
         if unit.external is not None:
             sold = unit.external
             log.warning(
@@ -509,6 +681,7 @@ class Ledger:
                 symbol=sold.symbol,
                 external_qty=str(sold.external_qty),
                 dust_consumed=str(sold.dust_consumed),
+                allowance_consumed=str(sold.allowance_consumed),
             )
         if isinstance(unit.error, _Anomaly):
             await self._anomaly(update.order_row_id, unit.cycle_id, unit.error)
@@ -521,36 +694,71 @@ class Ledger:
     async def _book(
         self, session: AsyncSession, u: OrderUpdate, unit: _Unit
     ) -> tuple[DomainEvent, ...] | None:
+        """Book one update in the caller's transaction; returns its events, or None.
+
+        The override path (WP 1.6b spec 6.2): a sell row `repair fills-missing` flagged
+        (`fills_override`, read here in this transaction) whose final update reports more
+        filled qty than is booked gets one synthetic fill for the shortfall after the real
+        fills it was given (`_synthetic`), and books and settles like any sell. A settled row
+        holding such a fill drops a later update that brings new fills
+        (`ledger.late_fill_after_override`) instead of raising `fill_after_settle`."""
         now = self._clock()
+        quantum = u.fees.coin_fee_quantum if u.fees is not None else None
         order = await session.get(Order, u.order_row_id)
         if order is None:
             raise LookupError(f"no order row {u.order_row_id}")
         unit.cycle_id = order.cycle_id
-        if order.incident is not None:
+        if order.incident not in (None, "fills_missing"):
             # Read inside the booking transaction: an update read before the incident
             # committed (check() and the sync loop overlap) must not book it. Only an
             # operator repair clears it (D20.10); deferring holds the symbol's later rows.
+            # A `fills_missing` row books, and the unit that settles it clears it (spec 6.1).
             raise _Deferred(f"order row {order.id} is an open incident ({order.incident})")
+        fills = _dedupe(u.fills)
+        for fill in fills:
+            if (broken := _check_fill(order, fill)) is not None:
+                raise _Anomaly("invalid_fill", broken)
         booked = {
             r.broker_fill_id: r
             for r in await session.scalars(select(FillRow).where(FillRow.order_id == order.id))
         }
         new: list[Fill] = []
-        for fill in sorted(u.fills, key=lambda f: (f.ts, f.fill_id)):
+        for fill in sorted(fills, key=lambda f: (f.ts, f.fill_id)):
             row = booked.get(fill.fill_id)
             if row is not None:
                 if not _same(row, fill):
                     raise _Anomaly(
                         "fill_mismatch", f"fill {fill.fill_id} differs from the booked one"
                     )
-            elif all(f.fill_id != fill.fill_id for f in new):
+            else:
                 new.append(fill)
         if order.settled_at is not None:
+            if new and any(fid.startswith(_OVERRIDE) for fid in booked):
+                # Runs only for a row that settled after `apply_all` read the unsettled rows
+                # and before this unit, or for a direct `apply` (dry run B): `apply_all`
+                # itself skips rows that are already settled. Since plan call 14, only the
+                # sync loop reads a flagged row, so no engine path delivers such a stale
+                # update: the branch is defensive (Codex round 3). The synthetic fill stands.
+                log.warning(
+                    "ledger.late_fill_after_override",
+                    order_row=order.id,
+                    fill_ids=[f.fill_id for f in new],
+                )
+                return None
             if new:
                 raise _Anomaly("fill_after_settle", f"new fill {new[0].fill_id} on a settled order")
             return None  # a stale update for an order that is already settled
         applied = order.filled_qty + sum((f.qty for f in new), _D0)
         final = u.status in FINAL
+        if order.fills_override and final and u.filled_qty > applied:
+            synthetic = _synthetic(order, u, applied, [*booked.values()], new)
+            if synthetic is not None:
+                # held to the same rules as a real fill: an `avg_fill_price` <= 0 would book
+                # a non-positive price through the fallback
+                if (broken := _check_fill(order, synthetic)) is not None:
+                    raise _Anomaly("invalid_fill", broken)
+                new.append(synthetic)
+                applied = u.filled_qty
         # An exit sells an exact qty (its free holding, via submit_order), but rows from
         # journals that closed with close_position can exceed their recorded qty: the sell
         # side stays exempt. Only an entry's own qty bounds it.
@@ -574,12 +782,15 @@ class Ledger:
                 fee=_norm(fill.fee),
                 ts=fill.ts,
                 external_qty=_D0,
+                fee_estimated=fill.fee_estimated,
             )
             session.add(fill_row)
             if order.side == "buy":
                 position = await self._buy(session, order, position, fill)
             else:
-                position = await self._sell(session, order, position, fill, fill_row, now)
+                position = await self._sell(
+                    session, order, position, fill, fill_row, now, quantum, unit
+                )
         changed = bool(new)
         if new:
             order.filled_qty = _norm(applied)
@@ -598,7 +809,7 @@ class Ledger:
                 if moved is not None:
                     extra.append(moved)
             if position is not None:
-                dust = await self._maybe_close(session, position, u.min_qty, now)
+                dust = await self._maybe_close(session, position, u.min_qty, now, quantum)
                 if dust is not None:
                     extra.append(dust)
             if order.side == "sell" and order.excess_external:
@@ -607,6 +818,17 @@ class Ledger:
                 unit.external = await self._external_sale(session, order, now)
             if unit.external is not None:
                 extra.append(unit.external)
+            if order.incident is not None:  # fills_missing: its fills arrived (spec 6.1)
+                unit.cleared = OrderIncidentCleared(
+                    ts=now,
+                    cycle_id=order.cycle_id,
+                    order_row_id=order.id,
+                    reason=order.incident,
+                    broker_order_id=order.broker_order_id,
+                )
+                order.incident = None
+                order.incident_at = None
+                extra.append(unit.cleared)
         if not changed:
             return None
         order.updated_at = now
@@ -658,16 +880,21 @@ class Ledger:
         fill: Fill,
         fill_row: FillRow,
         now: datetime,
+        quantum: Decimal | None,
+        unit: _Unit,
     ) -> Position | None:
-        """Reduce the symbol's open position. A sell beyond the open qty is carried dust of
-        earlier trades, resolved only once every earlier order on the symbol is settled
-        (spec 4.3): until then the whole update is deferred, never an anomaly. A marked
-        external sell with no open position books no position (None, spec 4.4.1).
+        """Reduce the symbol's open position. A sell beyond the open qty is resolved only
+        once every earlier order on the symbol is settled (spec 4.3): until then the whole
+        update is deferred, never an anomaly. A marked external sell with no open position
+        books no position (None, spec 4.4.1).
 
-        Beyond the open qty and the carried dust, an unmarked row is an `oversell`; a row
-        marked `excess_external` (spec 2026-11-10 5.4) consumes the dust, empties the
-        position and persists the rest of the fill in `fill_row.external_qty`. The position
-        is charged only the position's share of the fill's fee."""
+        The excess consumes, in order (WP 1.6b spec 4, 4.1): the carried dust of earlier
+        trades, the position's own fee-rounding allowance (`_own_allowance`, recorded in
+        `fee_rounding_qty`), the symbol's carried `rounding_allowance` (debited there, never
+        reset). Beyond those an unmarked row is an `oversell`; a row marked
+        `excess_external` (spec 2026-11-10 5.4) empties the position and persists the rest
+        of the fill in `fill_row.external_qty`. The position is charged only the position's
+        share of the fill's fee."""
         if position is None:
             # Never "the oldest open one": check() keeps one open journal trade per symbol,
             # so more than one is a contradiction, not a choice (PR #25 review).
@@ -701,22 +928,36 @@ class Ledger:
                 raise _Deferred(
                     f"sells {excess} beyond the open qty; an earlier order is unsettled"
                 )
+            rest = excess
             dust = await session.get(SymbolDust, position.symbol)
-            available = _D0 if dust is None else dust.qty
-            if order.excess_external:
-                consumed = min(excess, available)
-                external = excess - consumed
-            elif dust is None or excess > available:
+            from_dust = min(rest, _D0 if dust is None else dust.qty)
+            rest -= from_dust
+            left = await _own_allowance(session, position, quantum)
+            own = min(rest, left)
+            rest -= own
+            carried = min(rest, _D0 if dust is None else dust.rounding_allowance)
+            rest -= carried
+            if rest > 0 and not order.excess_external:
+                # Same input, same text: the anomaly repeat check compares it.
+                carried_dust = _D0 if dust is None else dust.qty
                 raise _Anomaly(
-                    "oversell", f"sells {excess} beyond the open qty, carried dust {available}"
+                    "oversell",
+                    f"sells {excess} beyond the open qty, carried dust {carried_dust}, "
+                    f"rounding allowance {_norm(own + carried)}",
                 )
-            else:
-                consumed = excess
-            if dust is not None and consumed > 0:
-                dust.qty = _norm(available - consumed)
+            if dust is not None and (from_dust > 0 or carried > 0):
+                dust.qty = _norm(dust.qty - from_dust)
+                dust.rounding_allowance = _norm(dust.rounding_allowance - carried)
                 dust.updated_at = now
-            position.dust_consumed = _norm(position.dust_consumed + consumed)
+            position.dust_consumed = _norm(position.dust_consumed + from_dust)
+            if own > 0 or carried > 0:
+                # bound: the position's whole own allowance, quantum * n (Fable I3)
+                unit.fee_rounding.append(
+                    (position.id, own, carried, left + position.fee_rounding_qty)
+                )
+            position.fee_rounding_qty = _norm(position.fee_rounding_qty + own)
             position.qty = _D0
+            external = rest
             fill_row.external_qty = _norm(external)
         fee_usd = _fee_usd(fill.fee, fill.fee_asset, fill.price)
         position.fees = _norm((position.fees or _D0) + _split(fee_usd, fill.qty, external)[0])
@@ -755,8 +996,9 @@ class Ledger:
         self, session: AsyncSession, order: Order, now: datetime
     ) -> ExternalHoldingSold | None:
         """Allocate a settled external sale once, from its booked fills (never from memory,
-        so partial fills and restarts can't consume the dust twice). A zero-fill order
-        settles silently."""
+        so partial fills and restarts can't consume the dust twice): the dust first, then the
+        symbol's carried rounding allowance (WP 1.6b spec 4.1, never reset), the rest is
+        external. A zero-fill order settles silently."""
         await session.flush()
         rows = list(await session.scalars(select(FillRow).where(FillRow.order_id == order.id)))
         sold = sum((r.qty for r in rows), _D0)
@@ -766,8 +1008,10 @@ class Ledger:
         dust = await session.get(SymbolDust, symbol)
         balance = _D0 if dust is None else dust.qty
         consumed = min(sold, balance)
-        if dust is not None and consumed > 0:
+        allowance = min(sold - consumed, _D0 if dust is None else dust.rounding_allowance)
+        if dust is not None and (consumed > 0 or allowance > 0):
             dust.qty = _norm(balance - consumed)
+            dust.rounding_allowance = _norm(dust.rounding_allowance - allowance)
             dust.updated_at = now
         if balance > sold:
             log.warning("ledger.dust_residual", symbol=symbol, residual=str(balance - sold))
@@ -778,18 +1022,20 @@ class Ledger:
             symbol=symbol,
             qty=_norm(sold),
             dust_consumed=_norm(consumed),
-            external_qty=_norm(sold - consumed),
+            external_qty=_norm(sold - consumed - allowance),
             proceeds_usd=_norm(sum((r.qty * r.price for r in rows), _D0)),
             fees_usd=_norm(sum((r.fee for r in rows), _D0)),
+            allowance_consumed=_norm(allowance),
         )
 
     async def _reprice(self, session: AsyncSession, order: Order, position: Position) -> None:
-        """`entry_price` = gross VWAP of the entry's buy fills (Alpaca's convention)."""
+        """`entry_price` = gross VWAP of the entry's buy fills (Alpaca's convention). The booked
+        qty is positive: `_check_fill` rejects a fill with qty <= 0 before it is booked."""
         await session.flush()
         rows = list(await session.scalars(select(FillRow).where(FillRow.order_id == order.id)))
         qty = sum((r.qty for r in rows), _D0)
         vwap = sum((r.qty * r.price for r in rows), _D0) / qty
-        position.entry_price = _norm(vwap.quantize(Decimal("1e-12")))
+        position.entry_price = _norm(vwap.quantize(_PRICE_QUANTUM))
 
     async def _complete_cycle(
         self, session: AsyncSession, order: Order, applied: Decimal, now: datetime
@@ -827,12 +1073,20 @@ class Ledger:
         )
 
     async def _maybe_close(
-        self, session: AsyncSession, position: Position, min_qty: Decimal | None, now: datetime
+        self,
+        session: AsyncSession,
+        position: Position,
+        min_qty: Decimal | None,
+        now: datetime,
+        quantum: Decimal | None,
     ) -> DustLeft | None:
         """Close once every order of the position is settled and less than `min_qty` is
         left (spec 4.3/4.4; stricter than "entry settled", see the plan's clarification 1).
         Realized P&L is cash in minus cash out, so dust is written off (D17); a fill's
-        external part (`excess_external`, spec 2026-11-10 5.4) is not the trade's."""
+        external part (`excess_external`, spec 2026-11-10 5.4) is not the trade's. A
+        remainder goes to `symbol_dust` with the position's unused own rounding allowance
+        added to the carried `rounding_allowance` (WP 1.6b spec 4.1, never reset); a close at
+        0 carries nothing."""
         if position.closed_at is not None or min_qty is None or position.qty >= min_qty:
             return None
         await session.flush()
@@ -863,11 +1117,20 @@ class Ledger:
         )
         if position.qty == 0:
             return None
+        allowance = await _own_allowance(session, position, quantum)
         dust = await session.get(SymbolDust, position.symbol)
         if dust is None:
-            session.add(SymbolDust(symbol=position.symbol, qty=position.qty, updated_at=now))
+            session.add(
+                SymbolDust(
+                    symbol=position.symbol,
+                    qty=position.qty,
+                    rounding_allowance=_norm(allowance),
+                    updated_at=now,
+                )
+            )
         else:
             dust.qty = _norm(dust.qty + position.qty)
+            dust.rounding_allowance = _norm(dust.rounding_allowance + allowance)
             dust.updated_at = now
         return DustLeft(
             ts=now,
@@ -967,7 +1230,7 @@ class Ledger:
             )
             expected = Decimal(baseline["cash"]) + sum((_cash_effect(r) for r in rows), _D0)
             diff = account.cash - expected
-            if abs(diff) <= max(CENT, CENT * len(rows)):
+            if abs(diff) <= max(CASH_TOLERANCE_PER_FILL, CASH_TOLERANCE_PER_FILL * len(rows)):
                 unit.result = "ok"
                 return CashChecked(
                     ts=now, result="ok", expected=expected, actual=account.cash, n_fills=len(rows)

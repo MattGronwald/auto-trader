@@ -109,6 +109,12 @@ class OrderUpdate(_Frozen):
     filled_qty: Dec  # the broker's cumulative filled qty (0 for local finals)
     fills: tuple[Fill, ...] = ()
     min_qty: Dec | None = None  # None only for local finals: no broker call, no fills
+    # The broker's fee schedule; its `coin_fee_quantum` bounds the ledger's fee-rounding
+    # allowance (WP 1.6b spec 4). None only for local finals, like `min_qty`.
+    fees: FeeSchedule | None = None
+    # The status read's average fill price; the ledger prices the synthetic fill of a row
+    # flagged `fills_override` from it (WP 1.6b spec 6.2). None when the broker gave none.
+    avg_fill_price: Dec | None = None
 
 
 class OrderResolution(_Frozen):
@@ -118,7 +124,8 @@ class OrderResolution(_Frozen):
     order_row_id: int
     action: Literal["link", "incident", "start_clock", "clear_clock"]
     at: AwareDatetime
-    broker_order_id: str | None = None  # link only
+    # link: the id to link; a `fills_missing` incident: the row's id the decision read
+    broker_order_id: str | None = None
     reason: IncidentReason | None = None  # incident only
     # clear_clock and type (b) incidents: the resolve_since the decision observed
     clock: AwareDatetime | None = None

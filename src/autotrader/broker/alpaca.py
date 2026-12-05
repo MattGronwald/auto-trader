@@ -26,17 +26,23 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   outside the spec 3.4 table raises `UnknownOrderStatus`, checked before `filled_qty` is
   decoded (from the submit ack it first logs
   `alpaca.ack_status_unknown` with the broker order id); a mapped status contradicted by
-  `filled_qty` (`filled` with none, any negative) raises `BrokerError` (Codex P2-2), so the
-  read fails and the row stays unsettled. The submit ack must echo the
+  `filled_qty` (`filled` with none, any negative) raises `_Answered`, a `BrokerError` (Codex
+  P2-2), so the read fails and the row stays unsettled. The submit ack must echo the
   order (client id, symbol, side, type, TIF, qty, limit price);
-  a difference logs `alpaca.ack_mismatch` with the broker order id and raises `BrokerError`.
+  a difference logs `alpaca.ack_mismatch` with the broker order id and raises `_Answered`.
+  `crypto_tier` must be a JSON integer (`true` and `"1"` are refused).
   Order ids (ack, `get_order_by_client_id`, and every id `get_order` / `cancel_order` put
   into a path) must be Alpaca's UUID form (`_ORDER_ID`, Codex P2-3).
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
   strange order under our client id stays a mismatch, not a failed lookup).
 - Order writes (`submit_order`, `cancel_order`) are refused before any I/O unless
   `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d; paper only).
-  `order_fills` lands in WP 1.6b. Reads of one order work from 1.6a on (`repair link`).
+  Reads of one order work from 1.6a on (`repair link`).
+- `order_fills` (WP 1.6b) reads the order's `FILL` activities by order id: paged, at most
+  1,000 fills, every field validated; the fee is our estimate (`estimate_fee`), the activity
+  carries none. A read that sums to less than the order's `filled_qty` is followed by a
+  bounded time read (`FILLS_LOOKBACK`, `FILLS_LOOKAHEAD`, at most `FILLS_TIME_MAX_PAGES`
+  pages) and the two merge.
 - `asset_rules` is cached per symbol for `ASSET_RULES_TTL_S` on an injected monotonic clock
   (request budget, spec 3.1); a failed fetch caches nothing.
 - Fees are volume-tiered; `fee_schedule()` follows the account's `crypto_tier`.
@@ -46,9 +52,9 @@ docs/alpaca-notes.md for sources, raw values and open questions.
 
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -65,6 +71,7 @@ from autotrader.broker.alpaca_http import (
     wire_decimal,
 )
 from autotrader.broker.base import (
+    COIN_FEE_QUANTUM,
     Account,
     AssetRules,
     BrokerError,
@@ -81,12 +88,18 @@ from autotrader.broker.base import (
     OrderStatus,
     Position,
     UnknownOrderStatus,
+    estimate_fee,
 )
 from autotrader.core.config import Settings
 
 # 30-day-volume fee tiers (maker, taker in bps), docs verified 2026-10-11.
 FEE_TIERS: dict[int, FeeSchedule] = {
-    tier: FeeSchedule(maker_bps=Decimal(maker), taker_bps=Decimal(taker), buy_fee_asset="base")
+    tier: FeeSchedule(
+        maker_bps=Decimal(maker),
+        taker_bps=Decimal(taker),
+        buy_fee_asset="base",
+        coin_fee_quantum=COIN_FEE_QUANTUM,
+    )
     for tier, (maker, taker) in {
         1: (15, 25),
         2: (12, 22),
@@ -99,6 +112,21 @@ FEE_TIERS: dict[int, FeeSchedule] = {
     }.items()
 }
 ASSET_RULES_TTL_S = 300.0
+# `order_fills` (spec 6): `page_token` is the last activity id; 10 data pages are 1,000 fills.
+FILLS_PATH = "/account/activities/FILL"
+FILLS_PAGE_SIZE = 100
+FILLS_MAX_PAGES = 10
+# The time read (spec 6.1) for fills the `order_id` read lacks. The lookback equals
+# `risk.resolve.CREATED_AT_SKEW` and the lookahead the engine's `io_timeout_s` default; the
+# broker must not import `risk/`, so tests pin both.
+FILLS_LOOKBACK = timedelta(minutes=5)
+FILLS_LOOKAHEAD = timedelta(seconds=10)
+FILLS_TIME_MAX_PAGES = 3
+# An activity id is `<17 digits>::<uuid>`; it becomes `fills.broker_fill_id` (64 chars) and a
+# `page_token` query value, so it is checked like an order id.
+_ACTIVITY_ID = re.compile(
+    r"[0-9]{17}::[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+)
 # An order id goes into a URL path: httpx normalises `/orders/../account`, and an empty id
 # would make `DELETE /orders` Alpaca's cancel-all (review M6). It also goes into log lines
 # (`alpaca.http`, `alpaca.ack_*`, the engine's) and the journal unredacted, so it must be
@@ -167,6 +195,11 @@ _MAPPED_STATUSES = frozenset(
 )
 
 
+class _Answered(BrokerError):
+    """A `BrokerError` whose message already names the request id; `_parsing` passes it
+    through by type, so the id is never appended twice."""
+
+
 def order_state(raw: str, filled_qty: Decimal, request_id: str | None = None) -> OrderState:
     """Alpaca order status -> ours (spec 3.4). Anything unlisted raises `UnknownOrderStatus`:
     we never place orders that should reach it, so fail closed rather than guess.
@@ -175,18 +208,19 @@ def order_state(raw: str, filled_qty: Decimal, request_id: str | None = None) ->
     itself before decoding `filled_qty` and raises with it filtered through `AlpacaHttp.diag`.
 
     For a mapped status, a negative `filled_qty`, or `filled` / `partially_filled` without a
-    positive one, contradicts itself and raises a plain `BrokerError`: the read failed, the row
+    positive one, contradicts itself and raises `_Answered` (a `BrokerError` that already names
+    the request id, so `_parsing` passes it through unchanged): the read failed, the row
     stays unsettled (Codex P2-2, PR #43). The message names only a mapped status. An unlisted
     status is checked first, so it always takes the bounded `unknown_status` path whatever its
     `filled_qty`."""
     if raw not in _MAPPED_STATUSES:
         raise UnknownOrderStatus(raw, request_id)
     if filled_qty < 0:
-        raise BrokerError(
+        raise _Answered(
             f"alpaca order reports a negative filled_qty (request {request_id})"
         ) from None
     if raw in ("filled", "partially_filled") and filled_qty == 0:
-        raise BrokerError(
+        raise _Answered(
             f"alpaca order status {raw!r} with no filled_qty (request {request_id})"
         ) from None
     if raw in ("pending_new", "accepted", "new", "pending_cancel"):
@@ -248,6 +282,8 @@ class AlpacaBroker:
             with _parsing("account", rid):
                 status = account.get("crypto_status")
                 tier = account.get("crypto_tier")
+                if type(tier) is not int:
+                    raise ValueError("crypto_tier is not an integer")
             if str(status).upper() != "ACTIVE":
                 raise BrokerError(
                     "crypto trading not active on this account: "
@@ -374,7 +410,7 @@ class AlpacaBroker:
             # UUID hex is case-insensitive: `_ORDER_ID` accepts an upper-case id (set by SQL)
             # and Alpaca answers in lower case (Fable review 2 nit).
             if _str(raw["id"]).lower() != order_id.lower():
-                raise ValueError("the response is another order")
+                raise _Answered(f"alpaca get_order: the response is another order (request {rid})")
             state, filled = self._state(raw, rid)
             avg = raw.get("filled_avg_price")
             return OrderStatus(
@@ -414,8 +450,120 @@ class AlpacaBroker:
                 created_at=_aware(raw["created_at"]),
             )
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
-        raise OrderMethodsUnavailable("AlpacaBroker.order_fills is not implemented until WP 1.6b")
+    async def order_fills(
+        self, order_id: str, *, since: datetime, filled_qty: Decimal
+    ) -> list[Fill]:
+        """The order's fills from `FILL` activities, sorted by `(ts, fill_id)`.
+
+        Read by order id first. If that sums to less than `filled_qty` (Alpaca documents the
+        filter for completely filled orders), the account's activities are read by time:
+        `after = since - FILLS_LOOKBACK`, `until = since + FILLS_LOOKBACK + FILLS_LOOKAHEAD`
+        (`until` carries the upper bound, probed 2026-12-05), ascending, at most
+        `FILLS_TIME_MAX_PAGES` pages. At the cap it returns what matched instead of raising,
+        so a long window leaves a shortfall for the engine's incident rather than a read that
+        fails every pass. Foreign activities are skipped before any validation; the matches
+        merge with the first read by activity id (spec 6.1)."""
+        _check_order_id(order_id)
+        fills = _merge(await self._fills_by_order(order_id))  # a duplicate must not count twice
+        if sum((f.qty for f in fills), Decimal(0)) < filled_qty:
+            fills = _merge(fills + await self._fills_by_time(order_id, since))
+        return fills
+
+    async def _fills_by_time(self, order_id: str, since: datetime) -> list[Fill]:
+        fills: list[Fill] = []
+        token: str | None = None
+        for _ in range(FILLS_TIME_MAX_PAGES):
+            params = {
+                "direction": "asc",
+                "page_size": str(FILLS_PAGE_SIZE),
+                "after": _rfc3339(since - FILLS_LOOKBACK),
+                "until": _rfc3339(since + FILLS_LOOKBACK + FILLS_LOOKAHEAD),
+            }
+            if token is not None:
+                params["page_token"] = token
+            result = await self._http.get(FILLS_PATH, FILLS_PATH, order_id=order_id, params=params)
+            rid = result.request_id
+            page = _body_or_empty(result, "order_fills")
+            for raw in page:
+                with _parsing("order_fills", rid):
+                    if not isinstance(raw, dict):
+                        raise TypeError("activity is not an object")
+                    other = raw.get("order_id")
+                    if not isinstance(other, str):
+                        raise TypeError("activity order_id is not a string")
+                    if other.lower() != order_id.lower():
+                        continue
+                fills.append(self._activity_fill(raw, order_id, rid))
+            if len(page) < FILLS_PAGE_SIZE:
+                break
+            with _parsing("order_fills", rid):
+                last = page[-1]["id"]
+                if not isinstance(last, str) or _ACTIVITY_ID.fullmatch(last) is None:
+                    raise ValueError("unexpected activity id")
+            token = last
+        return fills
+
+    async def _fills_by_order(self, order_id: str) -> list[Fill]:
+        fills: list[Fill] = []
+        token: str | None = None
+        # 10 data pages, then one more read when the 10th was full: empty means exactly 1,000.
+        for page_no in range(1, FILLS_MAX_PAGES + 2):
+            params = {
+                "order_id": order_id,
+                "direction": "asc",
+                "page_size": str(FILLS_PAGE_SIZE),
+            }
+            if token is not None:
+                params["page_token"] = token
+            result = await self._http.get(FILLS_PATH, FILLS_PATH, order_id=order_id, params=params)
+            rid = result.request_id
+            page = _body_or_empty(result, "order_fills")
+            if page_no > FILLS_MAX_PAGES:
+                if page:
+                    raise BrokerError(
+                        f"alpaca order_fills: more than {FILLS_PAGE_SIZE * FILLS_MAX_PAGES} "
+                        f"fills for one order (request {rid})"
+                    )
+                break
+            fills.extend(self._activity_fill(raw, order_id, rid) for raw in page)
+            if len(page) < FILLS_PAGE_SIZE:
+                break
+            token = page[-1]["id"]
+        return fills
+
+    def _activity_fill(self, raw: object, order_id: str, rid: str | None) -> Fill:
+        """One `FILL` activity of `order_id` as a `Fill`; anything off is a `BrokerError`.
+
+        `Fill.order_id` is the requested spelling (the ledger's identity check is case-
+        sensitive, the id compare here is not)."""
+        with _parsing("order_fills", rid):
+            if not isinstance(raw, dict):
+                raise TypeError("activity is not an object")
+            if raw["activity_type"] != "FILL":
+                raise ValueError("not a FILL activity")
+            if _str(raw["order_id"]).lower() != order_id.lower():
+                raise ValueError("the activity belongs to another order")
+            side = raw["side"]
+            if side not in ("buy", "sell"):
+                raise ValueError("unknown side")
+            qty = _positive(raw["qty"])
+            price = _positive(raw["price"])
+            fill_id = _str(raw["id"])
+            if len(fill_id) > 64 or _ACTIVITY_ID.fullmatch(fill_id) is None:
+                raise ValueError("unexpected activity id")
+            fee, fee_asset = estimate_fee(side, qty, price, self._fees)
+            return Fill(
+                fill_id=fill_id,
+                order_id=order_id,
+                symbol=_safe_symbol(_str(raw["symbol"])),
+                side=side,
+                qty=qty,
+                price=price,
+                fee=fee,
+                fee_asset=fee_asset,
+                ts=_aware(raw["transaction_time"]),
+                fee_estimated=True,
+            )
 
     def _writes_enabled(self) -> None:
         if not self._orders_enabled:
@@ -486,7 +634,7 @@ class AlpacaBroker:
                     fields=fields,
                     request_id=rid,
                 )
-                raise BrokerError(f"alpaca ack does not match the order (request {rid})")
+                raise _Answered(f"alpaca ack does not match the order (request {rid})")
             try:
                 status, _ = self._state(raw, rid)
             except UnknownOrderStatus as e:  # the order is live; the operator needs its id
@@ -513,6 +661,34 @@ def _body(result: HttpResult, what: str) -> Any:
     if 200 <= result.status < 300 and result.parsed:
         return result.body
     raise BrokerError(f"alpaca {what} returned {result.status} (request {result.request_id})")
+
+
+def _body_or_empty(result: HttpResult, what: str) -> list[Any]:
+    """The list body of a 2xx (an empty list is a valid page); anything else is a
+    `BrokerError` with the request id."""
+    if not (200 <= result.status < 300 and result.parsed):
+        raise BrokerError(f"alpaca {what} returned {result.status} (request {result.request_id})")
+    if not isinstance(result.body, list):
+        raise BrokerError(
+            f"unexpected alpaca {what} response: not a list (request {result.request_id})"
+        )
+    return result.body
+
+
+def _rfc3339(at: datetime) -> str:
+    """UTC with microseconds and a `Z`, the form Alpaca's `after`/`until` take."""
+    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _merge(fills: Iterable[Fill]) -> list[Fill]:
+    """Identical copies of one activity collapse; one id with different values is an error.
+    Sorted by `(ts, fill_id)`."""
+    seen: dict[str, Fill] = {}
+    for fill in fills:
+        known = seen.setdefault(fill.fill_id, fill)
+        if known != fill:
+            raise BrokerError(f"alpaca fill activity {fill.fill_id} differs between reads")
+    return sorted(seen.values(), key=lambda f: (f.ts, f.fill_id))
 
 
 def _view_symbol(raw: str) -> str:
@@ -596,14 +772,15 @@ def _aware(raw: object) -> datetime:
 def _parsing(what: str, request_id: str | None) -> Iterator[None]:
     """A response with missing, mistyped or non-numeric fields is a broker failure, not a
     crash. The message carries the cause's type name and the request id, never the cause's
-    text (it can quote response data). A nested `BrokerError` (`_slash_symbol`, an unsafe
-    ack id) gets the request id appended; one that already names it (`UnknownOrderStatus`,
-    `order_state`'s fill contradiction, the ack mismatch) passes unchanged. Every raise is
-    `from None`."""
+    text (it can quote response data). A nested plain `BrokerError` (`_slash_symbol`, an unsafe
+    ack id) gets the request id appended; any subclass passes unchanged, by type
+    (`_Answered`, which names the request id already: `order_state`'s fill contradictions,
+    the ack mismatch, the another-order error; `UnknownOrderStatus`, `OrderNotFound`). Every
+    raise is `from None`."""
     try:
         yield
     except BrokerError as e:
-        if "(request " in str(e):
+        if type(e) is not BrokerError:
             raise
         raise BrokerError(f"{e} (request {request_id})") from None
     except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError) as e:

@@ -37,7 +37,12 @@ from autotrader.core.types import Bar, Quote
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
-from autotrader.risk.engine import OrderResult, RiskEngine, read_order_by_client_id
+from autotrader.risk.engine import (
+    OrderResult,
+    RiskEngine,
+    read_order_by_client_id,
+    read_order_status,
+)
 from autotrader.risk.resolve import entry_client_id
 from autotrader.risk.types import ExitRequest, SyncResult
 from tests.health import seed_baseline
@@ -1063,3 +1068,36 @@ class HangingLookup(SimBroker):
 async def test_read_order_by_client_id_times_out() -> None:
     with pytest.raises(TimeoutError):
         await read_order_by_client_id(make_sim(HangingLookup), "at-00000000-c1-e", timeout_s=0.01)
+
+
+# --- read_order_status: the `repair fills-missing` broker read (spec 6.2) ------------------
+
+
+async def test_read_order_status_returns_the_brokers_status(r: Rig) -> None:
+    cid = entry_client_id(await jid_of(r.sessions), 9)
+    ack = await r.sim.submit_order(
+        BrokerOrder(symbol=BTC, side="buy", qty=D("0.01"), type="market", client_order_id=cid)
+    )
+    status = await read_order_status(r.sim, ack.order_id, timeout_s=5)
+    assert (status.order_id, status.status) == (ack.order_id, "new")
+
+
+class FailingStatus(SimBroker):
+    async def get_order(self, order_id: str) -> OrderStatus:
+        raise BrokerError("503")
+
+
+class HangingStatus(SimBroker):
+    async def get_order(self, order_id: str) -> OrderStatus:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+
+async def test_read_order_status_propagates_a_broker_error() -> None:
+    with pytest.raises(BrokerError, match="503"):
+        await read_order_status(make_sim(FailingStatus), "B-1", timeout_s=5)
+
+
+async def test_read_order_status_times_out() -> None:
+    with pytest.raises(TimeoutError):
+        await read_order_status(make_sim(HangingStatus), "B-1", timeout_s=0.01)

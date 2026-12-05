@@ -945,7 +945,7 @@ async def test_a_sell_beyond_open_qty_and_dust_is_an_oversell(
 def _sell_fill(fill_id: str) -> Fill:
     return Fill(
         fill_id=fill_id,
-        order_id="x",
+        order_id="sell-1",
         symbol=BTC,
         side="sell",
         qty=D("1"),
@@ -974,6 +974,7 @@ async def _sell_row(sessions: async_sessionmaker[AsyncSession], status: str = "n
             now=T0,
             exit_reason="flatten",
         )
+        await repo.update_order(s, row.id, status=status, now=T0, broker_order_id="sell-1")
         return row.id
 
 
@@ -1502,18 +1503,46 @@ async def test_an_order_settled_between_guard_and_check_skips_the_check(
     assert await check(ledger, await sim.get_account()) == "ok"
 
 
-async def test_the_tolerance_is_a_cent_per_fill(
-    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+@pytest.mark.parametrize(
+    ("extra_fills", "off", "result"),
+    [
+        (0, "0.019", "ok"),
+        (0, "0.021", "discrepancy"),
+        (2, "0.059", "ok"),  # three booked fills: 0.06 allowed
+        (2, "0.061", "discrepancy"),
+    ],
+)
+async def test_the_cash_tolerance_is_two_cents_per_fill(
+    sessions: async_sessionmaker[AsyncSession],
+    ledger: Ledger,
+    extra_fills: int,
+    off: str,
+    result: str,
 ) -> None:
     sim = make_sim()
     assert await check(ledger, await sim.get_account()) == "baseline"
     row, oid = await place(sessions, sim, "buy", "1")
     sim.process_bar(bar(1))
     assert await ledger.apply(await update(sim, row, oid)) == "applied"  # expected 899.75
+    async with sessions() as s:  # more booked fills after the baseline, 0.01 USD each
+        for i in range(extra_fills):
+            s.add(
+                m.Fill(
+                    order_id=row,
+                    broker_fill_id=f"extra-{i}",
+                    side="buy",
+                    qty=D("0.0001"),
+                    price=D("100"),
+                    fee=D(0),
+                    fee_asset="quote",
+                    ts=T0,
+                )
+            )
+        await s.commit()
+    expected = D("899.75") - extra_fills * D("0.01")
 
-    truncated = Account(equity=D("999.74"), cash=D("899.74"))  # one fill: 0.01 allowed
-    assert await check(ledger, truncated) == "ok"
-    assert await check(ledger, Account(equity=D("999.72"), cash=D("899.72"))) == "discrepancy"
+    broker = Account(equity=D(0), cash=expected - D(off))
+    assert await check(ledger, broker) == result
 
 
 async def test_a_baseline_at_the_same_timestamp_never_confirms_a_failed_cash_check(
@@ -1919,3 +1948,22 @@ async def test_failed_resolution_does_not_block_booking(
     assert errors[0]["exc_info"] is True
     assert (await order_row(sessions, row)).broker_order_id is None
     assert (await order_row(sessions, eth)).settled_at is not None
+
+
+async def test_a_fills_estimated_flag_is_persisted(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    sim = make_sim()
+    row, oid = await place(sessions, sim, "buy", "1")
+    sim.process_bar(bar(1))
+    assert await ledger.apply(await update(sim, row, oid)) == "applied"
+    (sim_fill,) = await fills(sessions)
+    assert sim_fill.fee_estimated is False
+
+    row2, oid2 = await place(sessions, sim, "buy", "1", symbol=ETH)
+    sim.process_bar(bar(2, symbol=ETH))
+    upd = await update(sim, row2, oid2)
+    flagged = tuple(f.model_copy(update={"fee_estimated": True}) for f in upd.fills)
+    assert await ledger.apply(upd.model_copy(update={"fills": flagged})) == "applied"
+    rows = await fills(sessions)
+    assert [f.fee_estimated for f in rows if f.id != sim_fill.id] == [True]

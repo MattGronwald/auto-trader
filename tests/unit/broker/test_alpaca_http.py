@@ -172,6 +172,15 @@ async def test_alpaca_message_text_is_sanitised() -> None:  # Codex P2-1
     assert len(line["message"]) <= 203
 
 
+@pytest.mark.parametrize("body", [{}, ["a list"], "text"])
+async def test_a_non_2xx_without_message_logs_no_message_field(body: Any) -> None:
+    h = http(lambda r: httpx.Response(500, json=body))
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+    (line,) = [x for x in logs if x["event"] == "alpaca.http"]
+    assert line["status"] == 500 and "message" not in line
+
+
 async def test_response_derived_diagnostics_are_filtered() -> None:  # Codex r2
     h = http(lambda r: httpx.Response(500, json={}, headers={"X-Request-ID": f"rid {SECRET}"}))
     with capture_logs() as logs:

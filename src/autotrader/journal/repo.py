@@ -484,6 +484,15 @@ async def unsettled_orders(session: AsyncSession) -> list[Order]:
     return list(rows)
 
 
+async def booked_fills(session: AsyncSession, order_row_id: int) -> dict[str, Decimal]:
+    """`broker_fill_id -> qty` of the order row's booked fills, in one query (WP 1.6b
+    spec 6.1: the engine's shortfall total)."""
+    rows = await session.execute(
+        select(Fill.broker_fill_id, Fill.qty).where(Fill.order_id == order_row_id)
+    )
+    return {fill_id: qty for fill_id, qty in rows}
+
+
 async def orders_by_id(session: AsyncSession, ids: Collection[int]) -> list[Order]:
     """The named order rows, settled or not, in id order (re-read, never cached)."""
     rows = await session.scalars(
@@ -516,7 +525,9 @@ async def symbol_dust_balances(session: AsyncSession) -> dict[str, Decimal]:
 async def external_sales_since(session: AsyncSession, since: datetime) -> list[dict[str, Any]]:
     """Settled `external` orders with `settled_at >= since`, in id order, each with the
     figures of its `ExternalHoldingSold` event (a zero-fill external order has none and is
-    left out). Decimal values are strings, as in the event payload."""
+    left out). Decimal values are strings, as in the event payload. `allowance_consumed` (the
+    part the carried fee-rounding allowance covered, WP 1.6b) is "0" for events written
+    before it existed."""
     orders = list(
         await session.scalars(
             select(Order.id)
@@ -539,6 +550,7 @@ async def external_sales_since(session: AsyncSession, since: datetime) -> list[d
             "symbol": payloads[order_id]["symbol"],
             "external_qty": str(payloads[order_id]["external_qty"]),
             "dust_consumed": str(payloads[order_id]["dust_consumed"]),
+            "allowance_consumed": str(payloads[order_id].get("allowance_consumed", "0")),
             "proceeds_usd": str(payloads[order_id]["proceeds_usd"]),
         }
         for order_id in orders
