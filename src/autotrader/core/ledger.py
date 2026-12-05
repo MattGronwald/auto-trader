@@ -305,13 +305,15 @@ def _split(amount: Decimal, qty: Decimal, external_qty: Decimal) -> tuple[Decima
 
 
 def _same(row: FillRow, fill: Fill) -> bool:
-    """The booked row equals the re-read fill. An estimated fee is ours and may change
-    with the fee tier after a restart, so it is left out of the comparison."""
-    if (row.side, row.fee_asset, row.qty, row.price) != (
+    """The booked row equals the re-read fill: side, fee asset, qty, price and execution
+    time are immutable. An estimated fee is ours and may change with the fee tier after a
+    restart, so it is left out of the comparison."""
+    if (row.side, row.fee_asset, row.qty, row.price, row.ts) != (
         fill.side,
         fill.fee_asset,
         fill.qty,
         fill.price,
+        fill.ts,
     ):
         return False
     return fill.fee_estimated or row.fee == fill.fee

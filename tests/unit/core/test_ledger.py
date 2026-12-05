@@ -536,6 +536,21 @@ async def test_a_known_fill_with_other_values_is_an_anomaly(
     assert order.filled_qty == D("0.5")
 
 
+async def test_a_known_fill_with_another_execution_time_is_an_anomaly(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    sim = make_sim()
+    sim.script(BTC, "buy", FillPlan((D("0.5"),)))
+    row, oid = await place(sessions, sim, "buy", "1")
+    sim.process_bar(bar(1))
+    first = await update(sim, row, oid)
+    assert await ledger.apply(first) == "applied"
+
+    moved = first.fills[0].model_copy(update={"ts": first.fills[0].ts + timedelta(days=1)})
+    assert await ledger.apply(first.model_copy(update={"fills": (moved,)})) == "anomaly"
+    assert anomaly_kind(await event_rows(sessions)) == "fill_mismatch"
+
+
 async def test_a_final_status_below_the_applied_qty_is_overfilled(
     sessions: async_sessionmaker[AsyncSession], ledger: Ledger
 ) -> None:

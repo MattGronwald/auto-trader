@@ -268,6 +268,9 @@ an estimated fee `_same` compares everything but the fee; the booked row keeps i
 **(builder call)**. Reconciling it with the posted `CFEE` is WP 3.1, so the flag is persisted
 too: `fills.fee_estimated` (bool, not null, default false, same migration; Fable 11).
 
+*Note 2026-12-05 (review follow-up):* `_same` also compares the execution time `ts` (immutable
+like side, fee asset, qty and price); a booked fill re-read with another `ts` is `fill_mismatch`.
+
 `AlpacaBroker.order_fills` already refuses malformed data (section 6), so these checks are the
 ledger's own line of defence, independent of the broker, and tested with SimBroker fills.
 
@@ -298,6 +301,11 @@ ledger's own line of defence, independent of the broker, and tested with SimBrok
 plus one overflow check**, not "at most 10 pages": a full 10th page reads one more page; an empty
 one returns the 1,000 fills, any entry raises `BrokerError` (`alpaca order_fills: more than 1000
 fills for one order`). Exactly 1,000 fills is therefore a valid order, not a failure.
+
+*Note 2026-12-05 (review follow-up):* the time read takes the last activity's `id` as the next
+`page_token` only when another page will actually be requested. On the final allowed page a
+missing or malformed id no longer raises, so the matches already found are returned as the
+"at the cap" rule below says. A full page before the cap with a bad id still fails closed.
 
 ### 6.1 Fills that don't show up (D23, owner 2026-12-04: option 1a)
 
