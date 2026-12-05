@@ -33,6 +33,12 @@ ruff clean, `risk/` 100 %; owner "go" on the three design recommendations, marke
   read and `apply`; it is kept and tested through `Ledger.apply` (Tasks 10, 11).
 - C: `ledger.fee_rounding` is logged after the unit commits, never for a rolled-back unit (Task 4).
 - The snippet and expectation fixes are folded into Tasks 1, 3, 4, 5, 7-12.
+**Revised 2026-12-05 after the owner's Codex review of PR #46** (four findings, owner "go" on
+all, option (a)+(b) for P2-3; marked "Codex"): the shortfall total counts booked qty plus new
+fills only (call 5, Task 7); exactly 1,000 fills read one more page before deciding (Task 5); an
+open `fills_missing` row is re-read only by the sync loop and after every other row (call 14,
+Task 8; departs from spec 6.1 for `check()`); the probe note's sell-fee figures corrected
+(`docs/alpaca-notes.md`).
 **Revised 2026-12-05 after a Fable review of this plan** (verdict "ready with fixes", no
 critical finding; owner "go" on all, marked "Fable"): `read_order_status` gets its own `risk/`
 tests in Task 9 (I1); the `after` + `until` + paging combination was probed read-only on paper
@@ -87,8 +93,11 @@ owner's rule is the exact trailer below in every dispatch.
 4. **`FILLS_LOOKBACK = timedelta(minutes=5)`** and `FILLS_LOOKAHEAD = timedelta(seconds=10)` live
    in `broker/alpaca.py` (the broker does not import `risk/`); a test pins
    `FILLS_LOOKBACK == risk.resolve.CREATED_AT_SKEW`.
-5. **Shortfall total:** `max(sum of distinct fills read, row.filled_qty)`; a final status above
-   it is a shortfall. This covers a read that omits an already booked fill.
+5. **Shortfall total** *(revised 2026-12-05, Codex review of PR #46 P2-1; was
+   `max(sum read, row.filled_qty)`, which undercounts when the journal holds fill A and the read
+   returns only new fill B)*: `row.filled_qty` plus the qty of the distinct fills read whose ids
+   are not booked yet (`repo.booked_fill_ids`, read only for a final status above
+   `row.filled_qty`); a final status above that total is a shortfall.
 6. **`risk.fills_pending`** is rate-limited per row to once per 60 s (the incident reminder's
    period).
 7. **Hold-back:** in `apply_all`, any row with an open incident holds its symbol for the rest of
@@ -112,6 +121,15 @@ owner's rule is the exact trailer below in every dispatch.
     is written one pass (2 s) later. In normal running an earlier pass has booked the final
     status long before the bound, so there is no delay. Dropping the clause would depart from
     spec 6.1's guard.
+14. *(Codex review of PR #46 P2-3, owner 2026-12-05: options (a)+(b); departs from spec 6.1
+    "Its reads fail: the row lands in `failed`" for `check()`)* An open `fills_missing` row is
+    re-read **only by the sync loop** (`sync_orders`), never by `check()`, and the sync loop reads
+    due incident rows **after** every other row. So a hanging incident read can use only what
+    is left of the sync loop's budget, and never an entry's. Consequence: a failing incident
+    re-read lands in the sync loop's `failed`, but no longer makes `check()` reject entries on
+    other symbols; its own symbol stays blocked (`read.incidents`) and
+    `risk.order_incident_open` keeps alerting. A hanging `order_fills` of an ordinary linked row
+    can still use an entry's budget, as a hanging `get_order` can today: a 1.6d item.
 
 ## Review Focus
 
@@ -521,8 +539,10 @@ async def test_an_exact_multiple_of_100_ends_on_an_empty_page(): ...
     # 100, then [] -> 100 fills, 2 requests
 
 
-async def test_more_than_ten_full_pages_is_a_broker_error(): ...
-    # 10 full pages -> BrokerError mentioning the request id; 10 requests, no 11th
+async def test_exactly_1000_fills_are_returned(): ...
+    # Codex PR #46 P2-2: 10 full pages, then an empty 11th -> 1000 fills, 11 requests
+async def test_more_than_1000_fills_is_a_broker_error(): ...
+    # 10 full pages, then an 11th with 1 entry -> BrokerError naming the request id, 11 requests
 
 
 async def test_fill_order_id_is_the_requested_spelling():  # Review Focus 2
@@ -549,9 +569,10 @@ async def test_a_slashless_symbol_is_normalised(): ...  # "BTCUSD" -> "BTC/USD"
 - [ ] **Step 2: Run** `uv run pytest tests/unit/broker/test_alpaca_fills.py -q` — FAIL.
 - [ ] **Step 3: Implement.** `_check_order_id(order_id)` first. Loop: `self._http.get(FILLS_PATH,
   FILLS_PATH, order_id=order_id, params={...})` with `page_token` from page 2 on; `_body` for the
-  status; the body must be a list, each entry a dict. Page ends: `len(page) < 100` stops; after
-  the 10th full page raise `BrokerError(f"alpaca order_fills: more than 1000 fills for one order
-  (request {rid})")`. `_activity_fill` checks inside `_parsing("order_fills", rid)`:
+  status; the body must be a list, each entry a dict. Page ends: `len(page) < 100` stops. *(Codex
+  PR #46 P2-2)* A full 10th page proves at least 1,000 fills, not more: read one more page; empty
+  -> return the 1,000; any entry -> raise `BrokerError(f"alpaca order_fills: more than 1000 fills
+  for one order (request {rid})")` without validating it. `_activity_fill` checks inside `_parsing("order_fills", rid)`:
   `activity_type == "FILL"`, `order_id.lower() == requested.lower()`, `side in ("buy", "sell")`,
   `qty`/`price` via `_positive`, `transaction_time` via `_aware`, `id` a str matching
   `_ACTIVITY_ID` with `len <= 64`, symbol via `_safe_symbol`; fee via
@@ -669,6 +690,13 @@ async def test_a_first_final_read_past_the_bound_raises_one_pass_later(): ...
 async def test_check_reads_but_never_raises_fills_missing(): ...
     # r.engine.check(...) at +120 s: rejected (BTC unsettled), row incident still None
 async def test_a_caught_up_row_is_no_candidate(): ...  # fills visible again before 80 s: settles
+async def test_a_read_that_omits_a_booked_fill_but_brings_the_rest_is_no_candidate(): ...
+    # Codex PR #46 P2-1: a GTC order (as in the non-final test) fills A, a pass books A; then
+    # it fills B and is canceled (final, A + B); the read returns only B (A hidden by id).
+    # Past the bound: no fills_missing resolution in the SyncResult, no OrderIncident event,
+    # B booked, row settled
+async def test_a_read_that_omits_a_booked_fill_and_a_new_one_is_a_candidate(): ...
+    # same, but the read returns nothing new while A + B is final -> shortfall, incident at 80 s
 async def test_a_non_final_shortfall_is_no_candidate(): ...
     # partially_filled with lag. Not via r.entry(): entries are IOC, so a partial fill ends
     # canceled (final). Submit a GTC limit buy on the sim and journal it linked (dry run).
@@ -681,9 +709,12 @@ row has no incident, is unsettled, has that broker id and a final status; each o
 violated (incl. a re-linked row with another broker id, and status `new`) writes nothing.
 
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement.** In `_read`, after a successful `_read_order`: if `update.status in
-  FINAL` and `max(sum of qty over distinct fill ids, row.filled_qty) < update.filled_qty`, append
-  the row to `read.shortfalls` and log `risk.fills_pending` (warning; `order_row`,
+- [ ] **Step 3: Implement.** Add `async def booked_fill_ids(session, order_row_id: int) ->
+  set[str]` to `journal/repo.py` (the `broker_fill_id`s of the row's fill rows). In `_read`,
+  after a successful `_read_order`: if `update.status in FINAL` and `update.filled_qty >
+  row.filled_qty`, read the row's booked ids (outside any `wait_for`, as every journal read) and
+  compute `seen = row.filled_qty + sum(qty of distinct fills read whose id is not booked)`
+  (plan call 5); if `seen < update.filled_qty`, append the row to `read.shortfalls` and log `risk.fills_pending` (warning; `order_row`,
   `broker_order_id`, `filled_qty`, `seen_qty`) at most once per 60 s per row on `self._monotonic`.
   In `_resolve`, for each shortfall row with `now >= row.submitted_at +
   self._resolution_timeout`, append the incident resolution and add it to `incidents`. In
@@ -733,6 +764,15 @@ async def test_its_fills_appearing_book_settle_and_clear_the_incident(): ...
     # OrderIncidentCleared event, log risk.order_incident_cleared; next pass books the later row
 async def test_a_buy_row_stays_open_with_nothing_booked_while_fills_stay_missing(): ...
     # five passes over 200 s and a restart (tr Rig.restart()): no fill, no position, unsettled
+async def test_check_never_reads_an_open_fills_missing_row(): ...
+    # plan call 14 (a): due row; r.engine.check(ETH intent): no get_order/order_fills call for
+    # its id, the ETH entry is approved; the BTC entry is rejected (incident blocks BTC)
+async def test_a_hanging_incident_reread_does_not_starve_a_healthy_order(): ...
+    # Codex PR #46 P2-3, two symbols: a due BTC fills_missing row whose order_fills hangs
+    # (`hanging`) and an unsettled ETH order with visible fills whose row id is higher than
+    # BTC's (so row order alone would read BTC first). Engine io_timeout_s=0.05 and a still
+    # te.Mono (as in Task 11). One sync_orders pass: the ETH update is in the result and books,
+    # the BTC row is in `failed`. (check() is covered by the test above: it never reads it.)
 async def test_its_failing_read_is_failed_and_never_a_type_b_candidate(): ...
     # get_order raises OrderNotFound for its id: in SyncResult.failed, no start_clock, no
     # get_order_by_client_id call, incident reason unchanged
@@ -751,12 +791,15 @@ accepts only `LINKABLE_INCIDENTS`, `not-submitted` only rows without a broker id
 
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.**
-  - `_read`: an incident row is added to `read.incidents` as today; a `fills_missing` row is also
-    read with `_read_order` when no attempt is recorded or `mono - last >= 30.0` (record the
-    attempt before reading). *(dry run)* `_resolve` records `mono` for the row when it emits
+  - `_read(deadline, *, reread_incidents: bool)`: `sync_orders` passes True, `_sync`
+    (`check()`) False (plan call 14). An incident row is added to `read.incidents` as today. With
+    `reread_incidents`, a due `fills_missing` row (no attempt recorded or `mono - last >= 30.0`)
+    is collected and read with `_read_order` **after the loop over every other row** (plan call
+    14 (b)); record the attempt before reading. `check()` never reads it. *(dry run)* `_resolve` records `mono` for the row when it emits
     the `fills_missing` incident: that pass already read it, so the next read is 30 s later.
     After a restart nothing is recorded, so the first pass reads it (Review Focus 3). Its failures (`OrderNotFound`, `UnknownOrderStatus`, any `Exception`)
-    go to `read.failed` only, never to `read.candidates`, never `_status_unknown`. Its successful
+    go to the sync loop's `read.failed` only (plan call 14: `check()` never sees them), never to
+    `read.candidates`, never `_status_unknown`. Its successful
     update goes to `read.updates`, not to `shortfalls`. Prune the dict to open `fills_missing` rows.
   - `apply_all`: after a row with `row.incident is not None` was applied (any outcome), add its
     symbol to `held` (plan call 7).
@@ -1018,11 +1061,12 @@ async def test_one_pass_settles_by_override_while_check_carries_real_fills(): ..
   the touched paragraphs.
 - [ ] **Step 2: Write:**
   - PLAN: 1.6 row (1.6b done, what it delivered), state line, D23 dated note with this plan's
-    calls 1-13 (read all of D23 and the 1.6 row for claims the calls change, not only the new
-    note), D20 (10) dated note (a `fills_missing` row books and clears itself), the 1.6d list
-    (partial-IOC and multi-fill paper tests, a deterministically failing `order_fills` under I1,
-    one `fills_missing` row in the request-rate measurement, the missing-buy-fills decision before
-    live).
+    calls 1-14 (read all of D23 and the 1.6 row for claims the calls change, not only the new
+    note; call 14 departs from spec 6.1 and gets a dated note in the spec's 6.1 too), D20 (10)
+    dated note (a `fills_missing` row books and clears itself), the 1.6d list (partial-IOC and
+    multi-fill paper tests, a deterministically failing `order_fills` under I1, one
+    `fills_missing` row in the request-rate measurement, a hanging `order_fills` of an ordinary
+    linked row using an entry's budget (call 14), the missing-buy-fills decision before live).
   - `docs/alpaca-notes.md`: fee rule as implemented, G10 consequence 3 now an upper-bound
     estimate, the two open questions of spec 8 still open.
   - `docs/runbook.md`: `invalid_fill`; `ledger.fee_rounding`; `risk.fills_pending`; "Resolving
