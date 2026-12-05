@@ -472,7 +472,7 @@ class AlpacaBroker:
     async def _fills_by_time(self, order_id: str, since: datetime) -> list[Fill]:
         fills: list[Fill] = []
         token: str | None = None
-        for _ in range(FILLS_TIME_MAX_PAGES):
+        for page_no in range(1, FILLS_TIME_MAX_PAGES + 1):
             params = {
                 "direction": "asc",
                 "page_size": str(FILLS_PAGE_SIZE),
@@ -494,8 +494,8 @@ class AlpacaBroker:
                     if other.lower() != order_id.lower():
                         continue
                 fills.append(self._activity_fill(raw, order_id, rid))
-            if len(page) < FILLS_PAGE_SIZE:
-                break
+            if len(page) < FILLS_PAGE_SIZE or page_no == FILLS_TIME_MAX_PAGES:
+                break  # the cap: no further page is requested, so the last id is not needed
             with _parsing("order_fills", rid):
                 last = page[-1]["id"]
                 if not isinstance(last, str) or _ACTIVITY_ID.fullmatch(last) is None:

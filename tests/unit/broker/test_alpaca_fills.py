@@ -307,6 +307,20 @@ async def test_the_time_read_stops_at_three_pages_and_returns_the_matches() -> N
     assert query(r, 3)["page_token"] == pages[1][-1]["id"]
 
 
+async def test_a_bad_last_id_on_the_final_allowed_page_keeps_the_matches() -> None:
+    """No further page is requested after the cap, so the last id is never used."""
+    pages = [[activity(p * 100 + n, order_id=OTHER_ID) for n in range(100)] for p in range(3)]
+    pages[1][10] = activity(1)
+    del pages[2][-1]["id"]
+    r = Router()
+    r.add("GET", PATH, 200, [])
+    for page in pages:
+        r.add("GET", PATH, 200, page)
+    fills = await read(r, filled_qty=BUY_QTY)
+    assert [f.fill_id for f in fills] == [activity(1)["id"]]
+    assert len(r.requests) == 4
+
+
 async def test_the_time_read_ends_on_a_short_page() -> None:
     r = Router()
     r.add("GET", PATH, 200, [])
