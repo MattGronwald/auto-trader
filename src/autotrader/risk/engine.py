@@ -50,9 +50,14 @@ an unsettled row: before the bound it reads it like any other, and it never read
 `fills_missing` row (plan call 14), which blocks only its own symbol. The sync loop re-reads an
 open one at most every `FILLS_MISSING_REREAD_S` (30 s, per process: after a restart the first
 pass reads it), after every other row and after the resolver, with what is left of its budget;
-a row the spent budget did not reach stays due. Its failures go to `failed` only (never a type
-(b) candidate, never `_status_unknown`), its update to the ledger, which books its fills and,
-when they settle the row, clears the incident.
+a row the spent budget did not reach stays due, and one without a broker id goes to `failed`
+with no broker call. Its failures go to `failed` only (never a type (b) candidate, never
+`_status_unknown`), its update to the ledger, which books its fills and, when they settle the
+row, clears the incident. A row flagged by `repair fills-missing` (`fills_override`, spec 6.2)
+is read the same way, except that a failing executions read (error or timeout) does not fail
+it: `risk.override_fills_unread`, and the status alone goes to the ledger, which settles the
+row with one synthetic fill priced from the status's `avg_fill_price`. Its failing status
+read still fails it.
 
 Unknown status (spec 3.4): a status read or lookup that meets an unmapped broker status
 (`UnknownOrderStatus`) means the order exists in a state we cannot book. A row whose direct read
@@ -736,8 +741,9 @@ class RiskEngine:
         the spent budget did not reach goes to `failed` unrecorded, so it stays due; a read
         that started is recorded first, so one that hangs waits 30 s. A failure (any
         exception, `OrderNotFound` and `UnknownOrderStatus` included) goes to `failed` only:
-        never a type (b) candidate, never `_status_unknown`. An update is never a shortfall:
-        the open incident already reports the row."""
+        never a type (b) candidate, never `_status_unknown`; so does a row without a broker
+        id, unread and unrecorded. An update is never a shortfall: the open incident already
+        reports the row."""
         updates = list(result.updates)
         failed = list(result.failed)
         min_qty: dict[str, Decimal] = {}
@@ -746,9 +752,14 @@ class RiskEngine:
                 log.error("risk.order_sync_failed", order_row=row.id, error="budget spent")
                 failed.append(row.id)
                 continue
+            broker_id = row.broker_order_id
+            if broker_id is None:  # fail closed: `fills_missing` is raised on read rows only
+                log.error("risk.order_sync_failed", order_row=row.id, error="no broker order id")
+                failed.append(row.id)
+                continue
             self._fills_missing_read_at[row.id] = self._monotonic()
             try:
-                update = await self._read_order(row, row.broker_order_id or "", min_qty, deadline)
+                update = await self._read_order(row, broker_id, min_qty, deadline)
             except Exception:
                 log.exception("risk.order_sync_failed", order_row=row.id)
                 failed.append(row.id)
@@ -849,7 +860,12 @@ class RiskEngine:
     ) -> OrderUpdate:
         """Status, the asset rules (once per symbol and pass), then (only if more filled
         than booked) executions: two reads, so the executions may be ahead of the status
-        (the ledger handles that)."""
+        (the ledger handles that). A failing `get_order` fails the read. For a row flagged by
+        `repair fills-missing` (`fills_override`, spec 6.2) a failing executions read, error
+        or timeout, does not: the operator authorised booking from the status, so it logs
+        `risk.override_fills_unread` and passes the status with no fills (the ledger books
+        the synthetic fill from `avg_fill_price`). The rules are read first so such a row
+        never lacks them."""
         status = await self._within(deadline, partial(self._broker.get_order, broker_id))
         symbol = row.symbol or ""
         if symbol not in min_qty:
@@ -857,19 +873,23 @@ class RiskEngine:
             min_qty[symbol] = rules.min_qty
         fills: list[Fill] = []
         if status.filled_qty > row.filled_qty:
-            fills = await self._within(
-                deadline,
-                partial(
-                    self._broker.order_fills,
-                    broker_id,
-                    since=row.submitted_at,
-                    filled_qty=status.filled_qty,
-                ),
+            read = partial(
+                self._broker.order_fills,
+                broker_id,
+                since=row.submitted_at,
+                filled_qty=status.filled_qty,
             )
+            try:
+                fills = await self._within(deadline, read)
+            except Exception as e:  # CancelledError is no Exception: it propagates
+                if not row.fills_override:
+                    raise
+                log.warning("risk.override_fills_unread", order_row=row.id, error=type(e).__name__)
         return OrderUpdate(
             order_row_id=row.id,
             status=status.status,
             filled_qty=status.filled_qty,
+            avg_fill_price=status.avg_fill_price,
             fills=tuple(fills),
             min_qty=min_qty[symbol],
             fees=self._broker.fee_schedule(),

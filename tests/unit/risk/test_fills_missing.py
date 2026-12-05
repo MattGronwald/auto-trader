@@ -3,7 +3,8 @@ detects a shortfall (`risk.fills_pending`), the sync loop's resolver raises `fil
 `submitted_at + order_resolution_timeout_s`, and the ledger writes it under its third guard.
 While it is open (Task 8, plan calls 7 and 14) only the sync loop re-reads it, at most every
 30 s and after every other row and the resolver; it holds its symbol, and its fills appearing
-book, settle and clear it.
+book, settle and clear it. A sell row flagged by `repair fills-missing` (Task 11, spec 6.2)
+settles from its status alone, also when its fills read fails or hangs.
 
 Reuses the order resolver rig (`tests/unit/risk/test_resolver.py`): SimBroker, a migrated
 SQLite journal, the engine `Clock`/`Mono`, and `ledger.apply_all(await engine.sync_orders())`
@@ -19,18 +20,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 import tests.unit.risk.test_engine as te
 import tests.unit.risk.test_resolver as tr
-from autotrader.broker.base import BrokerError, BrokerOrder, Fill
+from autotrader.broker.base import AssetRules, BrokerError, BrokerOrder, Fill, OrderStatus
 from autotrader.broker.sim import FillPlan, FillStep
 from autotrader.core.bus import EventBus
 from autotrader.core.kill import ControlGate
-from autotrader.core.repair import commit, prepare_oversell
+from autotrader.core.repair import commit, prepare_fills_missing, prepare_oversell
 from autotrader.journal import models as m
 from autotrader.journal import repo
+from autotrader.risk.engine import read_order_status
 from autotrader.risk.types import ExitRequest, OrderUpdate, SyncResult
 
 BTC, ETH, NOW, SEC = tr.BTC, tr.ETH, tr.NOW, tr.SEC
@@ -40,7 +43,8 @@ Rig = tr.Rig
 class Fills(tr.LookupSpy):
     """Hides, fails or hangs `order_fills` per broker order id; `hidden_fills` drops single
     executions by fill id from the read. Records every `get_order` (`reads`), client-id
-    lookup (`lookups`) and `order_fills` call (`fill_reads`)."""
+    lookup (`lookups`) and `order_fills` call (`fill_reads`), and the order of the asset
+    rules and fills reads (`trace`: `rules:<symbol>`, `fills:<order id>`)."""
 
     def __init__(self, **kw: Any) -> None:
         super().__init__(**kw)
@@ -49,16 +53,22 @@ class Fills(tr.LookupSpy):
         self.hanging: set[str] = set()
         self.hidden_fills: set[str] = set()
         self.fill_reads: list[str] = []
+        self.trace: list[str] = []
         # Runs inside `order_fills` after the read, before it returns (Codex round 2 P2).
         self.during_read: Callable[[], Awaitable[None]] | None = None
         # Runs when a hanging read is cancelled: a test moves its budget clock by the time
         # the hang spent (Task 8).
         self.after_hang: Callable[[], None] | None = None
 
+    async def asset_rules(self, symbol: str) -> AssetRules:
+        self.trace.append(f"rules:{symbol}")
+        return await super().asset_rules(symbol)
+
     async def order_fills(
         self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
     ) -> list[Fill]:
         self.fill_reads.append(order_id)
+        self.trace.append(f"fills:{order_id}")
         if order_id in self.hanging:
             try:
                 await asyncio.Event().wait()
@@ -491,7 +501,7 @@ async def test_a_buy_row_stays_open_with_nothing_booked_while_fills_stay_missing
         assert await tr.fills(r.sessions, row) == []
         async with r.sessions() as s_:
             assert await repo.open_position_symbols(s_) == set()
-    assert sim(r).reads == [oid] * 5  # every pass was due (the restart's at once)
+    assert sim(r).reads == [oid] * 5  # every pass was due
 
 
 async def test_check_never_reads_an_open_fills_missing_row(r: Rig) -> None:
@@ -633,3 +643,172 @@ async def test_a_fills_missing_sell_oversell_is_repaired_by_repair_oversell(r: R
     (external,) = await tr.events(r.sessions, "ExternalHoldingSold")
     assert external.payload["external_qty"] == "0.05"
     assert len(await tr.events(r.sessions, "OrderIncidentCleared")) == 1
+
+
+# --- a flagged row (Task 11, spec 6.2 "Reading a flagged row", plan call 14) -------------
+
+
+async def flagged_sell(r: Rig) -> tuple[int, str]:
+    """An exit whose fills stay hidden: `fills_missing` by the pass at 82 s, which also
+    records its read (so it is due again at 112 s), then flagged by `repair fills-missing`
+    (`prepare_fills_missing` + `commit`) reading the rig's broker."""
+    entry, _ = await tr.acked_entry(r)
+    r.sim.process_bar(tr.bar(31, BTC))
+    await at(r, 2)
+    assert (await tr.order(r.sessions, entry)).settled_at is not None
+    sold = await r.engine.exit(ExitRequest(symbol=BTC, reason="stop"))  # submitted at +2 s
+    assert sold.order_row_id is not None and sold.broker_order_id is not None
+    row, oid = sold.order_row_id, sold.broker_order_id
+    sim(r).hidden.add(oid)
+    r.sim.process_bar(tr.bar(32, BTC))
+    assert (await r.sim.get_order(oid)).status == "filled"
+    await at(r, 4)
+    await at(r, 82)
+    assert (await tr.order(r.sessions, row)).incident == "fills_missing"
+
+    async def read(broker_id: str) -> OrderStatus:
+        return await read_order_status(r.sim, broker_id, timeout_s=1.0)
+
+    plan = await prepare_fills_missing(r.sessions, row, read)
+    await commit(EventBus(r.sessions), plan, evidence="broker UI", operator="op", now=r.clock.now)
+    assert (await tr.order(r.sessions, row)).fills_override
+    return row, oid
+
+
+async def assert_settled_by_override(r: Rig, row: int, oid: str) -> None:
+    settled = await tr.order(r.sessions, row)
+    assert settled.settled_at is not None
+    assert (settled.incident, settled.incident_at) == (None, None)
+    (fill,) = await tr.fills(r.sessions, row)
+    assert fill.broker_fill_id == f"override:{oid}"
+    assert fill.qty == (await r.sim.get_order(oid)).filled_qty
+    assert await tr.events(r.sessions, "LedgerAnomaly") == []
+
+
+def unread(logs: list[MutableMapping[str, Any]]) -> list[MutableMapping[str, Any]]:
+    return [e for e in logs if e["event"] == "risk.override_fills_unread"]
+
+
+async def test_a_flagged_row_settles_from_the_status_alone(r: Rig) -> None:
+    row, oid = await flagged_sell(r)
+    with capture_logs() as logs:
+        early = await at(r, 111)  # read at 82 s: not due yet
+        assert row not in updated(early) and row not in early.failed
+        result = await at(r, 112)
+    (update_,) = [u for u in result.updates if u.order_row_id == row]
+    status = await r.sim.get_order(oid)
+    assert status.avg_fill_price is not None
+    assert (update_.status, update_.fills, update_.avg_fill_price) == (
+        "filled",
+        (),
+        status.avg_fill_price,
+    )
+    assert result.failed == ()
+    assert unread(logs) == []  # an empty read is no failure
+    await assert_settled_by_override(r, row, oid)
+
+
+async def test_a_flagged_row_settles_when_order_fills_raises(r: Rig) -> None:
+    row, oid = await flagged_sell(r)
+    sim(r).failing.add(oid)
+    sim(r).fill_reads.clear()
+    with capture_logs() as logs:
+        result = await at(r, 112)
+    assert result.failed == ()
+    assert sim(r).fill_reads == [oid]
+    (line,) = unread(logs)
+    assert (line["log_level"], line["order_row"], line["error"]) == (
+        "warning",
+        row,
+        "BrokerError",
+    )
+    await assert_settled_by_override(r, row, oid)
+
+
+async def test_a_flagged_row_settles_when_order_fills_hangs_to_the_deadline(r: Rig) -> None:
+    row, oid = await flagged_sell(r)
+    sim(r).hanging.add(oid)
+    sim(r).trace.clear()
+    r.clock.now = NOW + 84 * SEC
+    with capture_logs() as logs:
+        # a fresh engine: nothing recorded, so the row is due at once; its budget clock
+        # stays put, so `_within` gives the hang the whole 0.05 s
+        result = await lean(r, te.Mono())()
+    assert result.failed == ()
+    assert sim(r).trace == [f"rules:{BTC}", f"fills:{oid}"]  # rules before the fills read
+    (line,) = unread(logs)
+    assert (line["log_level"], line["order_row"], line["error"]) == (
+        "warning",
+        row,
+        "TimeoutError",
+    )
+    await assert_settled_by_override(r, row, oid)
+
+
+async def test_a_flagged_row_whose_get_order_fails_stays_failed(r: Rig) -> None:
+    row, oid = await flagged_sell(r)
+    r.sim.forget(oid)
+    sim(r).fill_reads.clear()
+    with capture_logs() as logs:
+        result = await at(r, 112)
+    assert result.failed == (row,)
+    assert oid not in sim(r).fill_reads
+    assert unread(logs) == []
+    kept = await tr.order(r.sessions, row)
+    assert (kept.incident, kept.settled_at, kept.fills_override) == ("fills_missing", None, True)
+    assert await tr.fills(r.sessions, row) == []
+
+
+async def test_a_settled_row_is_not_read_again(r: Rig) -> None:
+    row, oid = await flagged_sell(r)
+    await at(r, 112)
+    await assert_settled_by_override(r, row, oid)
+    sim(r).reads.clear()
+    sim(r).fill_reads.clear()
+    for s in (142, 172, 202):
+        result = await at(r, s)
+        assert row not in updated(result) and row not in result.failed
+    assert oid not in sim(r).reads and oid not in sim(r).fill_reads
+
+
+async def test_a_stale_real_fill_update_after_the_override_settled_is_ignored(r: Rig) -> None:
+    row, oid = await flagged_sell(r)
+    flagged = await tr.order(r.sessions, row)
+    sim(r).hidden.discard(oid)
+    captured = await r.engine._read_order(flagged, oid, {}, r.mono() + 10)
+    assert [f.fill_id for f in captured.fills] == [f"{oid}:1"]
+    sim(r).hidden.add(oid)
+    await at(r, 112)
+    await assert_settled_by_override(r, row, oid)
+    with capture_logs() as logs:
+        await r.ledger.apply_all(SyncResult(updates=(captured,)))  # (a) settled: skipped
+        assert [e for e in logs if e["event"] == "ledger.late_fill_after_override"] == []
+        assert await r.ledger.apply(captured) == "noop"  # (b) direct
+    (line,) = [e for e in logs if e["event"] == "ledger.late_fill_after_override"]
+    assert (line["log_level"], line["order_row"], line["fill_ids"]) == (
+        "warning",
+        row,
+        [f"{oid}:1"],
+    )
+    await assert_settled_by_override(r, row, oid)  # nothing booked, no anomaly (no pause)
+
+
+async def test_an_incident_row_without_a_broker_id_fails_without_a_broker_call(r: Rig) -> None:
+    row = await tr.insert_row(r.sessions, cid=None, status="filled")
+    async with r.sessions() as s:
+        await s.execute(
+            update(m.Order)
+            .where(m.Order.id == row)
+            .values(incident="fills_missing", incident_at=NOW)
+        )
+        await s.commit()
+    with capture_logs() as logs:
+        result = await at(r, 2)
+    assert result.failed == (row,)
+    assert sim(r).reads == [] and sim(r).fill_reads == []
+    (line,) = [e for e in logs if e["event"] == "risk.order_sync_failed"]
+    assert (line["log_level"], line["order_row"], line["error"]) == (
+        "error",
+        row,
+        "no broker order id",
+    )
