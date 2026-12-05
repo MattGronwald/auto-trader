@@ -11,8 +11,9 @@ Risk Engine (SPEC 0.1).
 Status and fills are separate broker reads, so the fills may be ahead of the status: fills
 are applied as seen, and an order settles only on a final status whose `filled_qty`
 equals the applied qty (spec 4.3). Only a contradiction against an authoritative bound is
-an anomaly: the update is rolled back and entries are paused until an operator resumes
-them (spec 4.5).
+an anomaly (`fill_mismatch`, `invalid_fill` for a fill that cannot belong to its order or
+is impossible in itself, `overfilled`, `fill_after_settle`, the sell kinds): the update is
+rolled back and entries are paused until an operator resumes them (spec 4.5).
 
 A sell marked `external` (1.5c decision 13, spec 4.4.1) of a broker holding the journal
 doesn't know is booked without a position: its fills (and so its cash effect) and its
@@ -80,11 +81,12 @@ _RANK = {"new": 1, "partially_filled": 2}  # pending / unknown: 0, final: 3
 _TYPE_A_STATUSES = ("pending", "unknown")
 _D0 = Decimal(0)
 CASH_CHECK_KEY = "cash_check"
-CENT = Decimal("0.01")
+CASH_TOLERANCE_PER_FILL = Decimal("0.02")  # Alpaca rounds up per fill (spec 5)
 CashResult = Literal["baseline", "ok", "discrepancy", "skipped"]
 
 AnomalyKind = Literal[
     "fill_mismatch",
+    "invalid_fill",
     "overfilled",
     "fill_after_settle",
     "sell_without_position",
@@ -258,13 +260,45 @@ def _split(amount: Decimal, qty: Decimal, external_qty: Decimal) -> tuple[Decima
 
 
 def _same(row: FillRow, fill: Fill) -> bool:
-    return (row.side, row.fee_asset, row.qty, row.price, row.fee) == (
+    """The booked row equals the re-read fill. An estimated fee is ours and may change
+    with the fee tier after a restart, so it is left out of the comparison."""
+    if (row.side, row.fee_asset, row.qty, row.price) != (
         fill.side,
         fill.fee_asset,
         fill.qty,
         fill.price,
-        fill.fee,
-    )
+    ):
+        return False
+    return fill.fee_estimated or row.fee == fill.fee
+
+
+def _check_fill(order: Order, fill: Fill) -> str | None:
+    """The first rule `fill` breaks against its order, as text; None when it holds."""
+    if fill.order_id != order.broker_order_id:
+        return f"fill {fill.fill_id}: order_id {fill.order_id} != {order.broker_order_id}"
+    if fill.symbol != order.symbol:
+        return f"fill {fill.fill_id}: symbol {fill.symbol} != {order.symbol}"
+    if fill.side != order.side:
+        return f"fill {fill.fill_id}: side {fill.side} != {order.side}"
+    if fill.qty <= 0:
+        return f"fill {fill.fill_id}: qty {fill.qty} <= 0"
+    if fill.price <= 0:
+        return f"fill {fill.fill_id}: price {fill.price} <= 0"
+    if fill.fee < 0:
+        return f"fill {fill.fill_id}: fee {fill.fee} < 0"
+    if fill.fee_asset == "base" and fill.fee > fill.qty:
+        return f"fill {fill.fill_id}: fee {fill.fee} > qty {fill.qty}"
+    return None
+
+
+def _dedupe(fills: Sequence[Fill]) -> list[Fill]:
+    """One entry per fill id: an identical copy collapses, a different one is a mismatch."""
+    seen: dict[str, Fill] = {}
+    for fill in fills:
+        first = seen.setdefault(fill.fill_id, fill)
+        if first != fill:
+            raise _Anomaly("fill_mismatch", f"fill {fill.fill_id} differs within one update")
+    return list(seen.values())
 
 
 async def verify_unit(session: AsyncSession, event: DomainEvent) -> bool:
@@ -531,19 +565,23 @@ class Ledger:
             # committed (check() and the sync loop overlap) must not book it. Only an
             # operator repair clears it (D20.10); deferring holds the symbol's later rows.
             raise _Deferred(f"order row {order.id} is an open incident ({order.incident})")
+        fills = _dedupe(u.fills)
+        for fill in fills:
+            if (broken := _check_fill(order, fill)) is not None:
+                raise _Anomaly("invalid_fill", broken)
         booked = {
             r.broker_fill_id: r
             for r in await session.scalars(select(FillRow).where(FillRow.order_id == order.id))
         }
         new: list[Fill] = []
-        for fill in sorted(u.fills, key=lambda f: (f.ts, f.fill_id)):
+        for fill in sorted(fills, key=lambda f: (f.ts, f.fill_id)):
             row = booked.get(fill.fill_id)
             if row is not None:
                 if not _same(row, fill):
                     raise _Anomaly(
                         "fill_mismatch", f"fill {fill.fill_id} differs from the booked one"
                     )
-            elif all(f.fill_id != fill.fill_id for f in new):
+            else:
                 new.append(fill)
         if order.settled_at is not None:
             if new:
@@ -785,7 +823,8 @@ class Ledger:
         )
 
     async def _reprice(self, session: AsyncSession, order: Order, position: Position) -> None:
-        """`entry_price` = gross VWAP of the entry's buy fills (Alpaca's convention)."""
+        """`entry_price` = gross VWAP of the entry's buy fills (Alpaca's convention). The booked
+        qty is positive: `_check_fill` rejects a fill with qty <= 0 before it is booked."""
         await session.flush()
         rows = list(await session.scalars(select(FillRow).where(FillRow.order_id == order.id)))
         qty = sum((r.qty for r in rows), _D0)
@@ -968,7 +1007,7 @@ class Ledger:
             )
             expected = Decimal(baseline["cash"]) + sum((_cash_effect(r) for r in rows), _D0)
             diff = account.cash - expected
-            if abs(diff) <= max(CENT, CENT * len(rows)):
+            if abs(diff) <= max(CASH_TOLERANCE_PER_FILL, CASH_TOLERANCE_PER_FILL * len(rows)):
                 unit.result = "ok"
                 return CashChecked(
                     ts=now, result="ok", expected=expected, actual=account.cash, n_fills=len(rows)
