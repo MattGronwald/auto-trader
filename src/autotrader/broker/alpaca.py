@@ -65,6 +65,7 @@ from autotrader.broker.alpaca_http import (
     wire_decimal,
 )
 from autotrader.broker.base import (
+    COIN_FEE_QUANTUM,
     Account,
     AssetRules,
     BrokerError,
@@ -86,7 +87,12 @@ from autotrader.core.config import Settings
 
 # 30-day-volume fee tiers (maker, taker in bps), docs verified 2026-10-11.
 FEE_TIERS: dict[int, FeeSchedule] = {
-    tier: FeeSchedule(maker_bps=Decimal(maker), taker_bps=Decimal(taker), buy_fee_asset="base")
+    tier: FeeSchedule(
+        maker_bps=Decimal(maker),
+        taker_bps=Decimal(taker),
+        buy_fee_asset="base",
+        coin_fee_quantum=COIN_FEE_QUANTUM,
+    )
     for tier, (maker, taker) in {
         1: (15, 25),
         2: (12, 22),
@@ -414,7 +420,9 @@ class AlpacaBroker:
                 created_at=_aware(raw["created_at"]),
             )
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
+    async def order_fills(
+        self, order_id: str, *, since: datetime, filled_qty: Decimal
+    ) -> list[Fill]:
         raise OrderMethodsUnavailable("AlpacaBroker.order_fills is not implemented until WP 1.6b")
 
     def _writes_enabled(self) -> None:

@@ -1105,6 +1105,18 @@ async def test_order_fills_lists_every_execution_of_one_order() -> None:
     assert [f.fill_id for f in await sim.order_fills(other.order_id)] == [f"{other.order_id}:1"]
 
 
+async def test_sim_order_fills_ignores_since_and_filled_qty() -> None:
+    sim = make_sim()
+    sim.process_bar(bar(0, 100.0))
+    ack = await sim.submit_order(market("buy", "1"))
+    sim.process_bar(bar(1, 100.0))
+    plain = await sim.order_fills(ack.order_id)
+    keyed = await sim.order_fills(
+        ack.order_id, since=datetime(2030, 1, 1, tzinfo=UTC), filled_qty=Decimal(99)
+    )
+    assert plain and keyed == plain
+
+
 async def test_order_fills_of_an_unknown_order_raises() -> None:
     with pytest.raises(OrderNotFound):
         await make_sim().order_fills("sim-404")

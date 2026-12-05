@@ -717,7 +717,15 @@ class RiskEngine:
         status = await self._within(deadline, partial(self._broker.get_order, broker_id))
         fills: list[Fill] = []
         if status.filled_qty > row.filled_qty:
-            fills = await self._within(deadline, partial(self._broker.order_fills, broker_id))
+            fills = await self._within(
+                deadline,
+                partial(
+                    self._broker.order_fills,
+                    broker_id,
+                    since=row.submitted_at,
+                    filled_qty=status.filled_qty,
+                ),
+            )
         symbol = row.symbol or ""
         if symbol not in min_qty:
             rules = await self._within(deadline, partial(self._broker.asset_rules, symbol))

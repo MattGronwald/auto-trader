@@ -1660,7 +1660,9 @@ async def test_a_partially_filled_entry_reserves_only_its_remainder(
 class HiddenFillsBroker(SimBroker):
     """Reports the order final but none of its executions yet (visibility lag)."""
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
+    async def order_fills(
+        self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
+    ) -> list[Fill]:
         return []
 
 
@@ -1812,7 +1814,9 @@ class OverfilledEthBroker(SimBroker):
             order_id=order_id, status="filled", filled_qty=D("2"), avg_fill_price=D("10")
         )
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
+    async def order_fills(
+        self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
+    ) -> list[Fill]:
         if order_id != "eth-1":
             return await super().order_fills(order_id)
         return [

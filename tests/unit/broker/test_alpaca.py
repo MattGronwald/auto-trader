@@ -8,7 +8,7 @@ import asyncio
 import io
 import json
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
 import httpx
@@ -35,6 +35,7 @@ from autotrader.broker.base import (
     OrderRejected,
     RequestNotSent,
     UnknownOrderStatus,
+    estimate_fee,
 )
 from autotrader.core.config import Settings
 from autotrader.core.logging import configure_logging
@@ -833,12 +834,34 @@ async def test_account_values_are_exact_decimals() -> None:
 async def test_fee_schedule_follows_account_crypto_tier() -> None:
     tier1 = await connect(account_router())
     assert tier1.fee_schedule() == FeeSchedule(
-        maker_bps=Decimal(15), taker_bps=Decimal(25), buy_fee_asset="base"
+        maker_bps=Decimal(15),
+        taker_bps=Decimal(25),
+        buy_fee_asset="base",
+        coin_fee_quantum=Decimal("1e-9"),
     )
     tier3 = await connect(account_router({**ACCOUNT, "crypto_tier": 3}))
     assert tier3.fee_schedule() == FEE_TIERS[3]
     await tier1.aclose()
     await tier3.aclose()
+
+
+def test_every_fee_tier_carries_the_coin_fee_quantum() -> None:
+    assert all(s.coin_fee_quantum == Decimal("1e-9") for s in FEE_TIERS.values())
+
+
+@pytest.mark.parametrize("tier", sorted(FEE_TIERS))
+def test_the_fee_follows_each_tiers_taker_rate(tier: int) -> None:
+    fees = FEE_TIERS[tier]
+    buy = (Decimal("0.01") * fees.taker_bps / 10_000).quantize(
+        Decimal("1e-9"), rounding=ROUND_CEILING
+    )
+    sell = (Decimal(500) * fees.taker_bps / 10_000).quantize(
+        Decimal("0.01"), rounding=ROUND_CEILING
+    )
+    assert estimate_fee("buy", Decimal("0.01"), Decimal(50000), fees) == (buy, "base")
+    assert estimate_fee("sell", Decimal("0.01"), Decimal(50000), fees) == (sell, "quote")
+    if tier == 8:
+        assert (buy, sell) == (Decimal("1E-5"), Decimal("0.50"))
 
 
 async def test_unknown_crypto_tier_refuses_to_guess_fees(recorded: list[AlpacaHttp]) -> None:
@@ -1313,7 +1336,7 @@ async def test_cancellation_is_not_swallowed() -> None:
 async def test_order_fills_is_not_implemented_until_wp_1_6b() -> None:
     b = await broker(Router())
     with pytest.raises(OrderMethodsUnavailable, match=r"until WP 1\.6b"):
-        await b.order_fills("any")
+        await b.order_fills("any", since=datetime(2026, 12, 1, tzinfo=UTC), filled_qty=Decimal(1))
 
 
 def test_broker_order_is_the_wire_order() -> None:
