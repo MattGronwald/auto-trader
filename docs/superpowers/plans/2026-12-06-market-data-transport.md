@@ -236,7 +236,7 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
       # client level (M6): monkeypatch the write resolver's `_thread_factory` (via
       # h._write._transport._pool._network_backend._resolver) to one whose start() raises for 4 calls;
       # 4 POSTs → RequestNotSent; restore; 5th POST to a localhost KeepAliveHttp → 200
-  async def test_hung_read_lookups_do_not_block_a_write()          # I2
+  async def test_hung_read_lookups_do_not_block_a_write()          # spec I2
       # getaddrinfo hangs when current thread name ends in "-read"; 2 hung GETs; POST to localhost KeepAliveHttp → 200
   async def test_a_refused_first_address_falls_through_to_the_second()     # spec I1, end to end
       # fake getaddrinfo → [("::1", port), ("127.0.0.1", port)] with KeepAliveHttp on 127.0.0.1:port:
@@ -374,7 +374,7 @@ Validation (§4.3), one helper per envelope:
   async def test_a_token_left_after_ten_pages_fails_without_bars()          # 2: 10 requests sent, BrokerError
   @pytest.mark.parametrize("body", [[], None, "text", {"bars": []}, {"bars": {}, "next_page_token": 5},
       {"bars": {"ETH/USD": []}, "next_page_token": None}, {"bars": {"BTC/USD": None}, "next_page_token": None},
-      {"bars": {"BTC/USD": 5}, ...}, {"bars": {"BTC/USD": {}}, ...}, {"bars": {"BTC/USD": "x"}, ...},   # I1
+      {"bars": {"BTC/USD": 5}, ...}, {"bars": {"BTC/USD": {}}, ...}, {"bars": {"BTC/USD": "x"}, ...},   # Fable I1
       {"bars": {"BTC/USD": [{"t": "2026-12-06T19:18:00Z"}]}, ...}, <"o": True>, <"o": "1.0">,
       <"t": "2026-12-06T19:18:00">, <"t": 5>, <"v": 10**400 as int → Bar ValidationError/OverflowError>])
   async def test_malformed_bars_are_broker_errors(body)                     # 1a, 3, Review Focus 2
