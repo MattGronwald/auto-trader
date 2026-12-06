@@ -13,7 +13,8 @@ lookup-stage exception is `ConnectError` (I4), and minor fixes. Marked "Fable". 
 after the owner's Codex review of PR #49 (2026-12-06, three P2 findings, owner go on all):
 sequential address iteration kept and justified (P2-1), daemon lookup threads instead of a
 `ThreadPoolExecutor` so a hung lookup cannot hold process exit (P2-2), the tick bound scoped
-to the REST waits (P2-3). Marked "Codex".
+to the REST waits (P2-3). Marked "Codex". Codex round 2 (same day, one P2, owner go): a slot
+is released by the caller when the lookup thread fails to start.
 
 ## 1. Scope and intent
 
@@ -151,9 +152,13 @@ trading transport gains a resolver:
   manage, snapshot and admission loops), so in a DNS brownout they could otherwise hold every
   slot and an exit's lookup would queue behind them and time out without ever running. The
   slot is taken (`asyncio.Semaphore`, awaited within the lookup's time bound) before the thread
-  starts and released by the thread's completion, not by the caller's timeout: a hung lookup
-  keeps its slot until it returns. The thread hands its result back with
-  `loop.call_soon_threadsafe` and ignores a closed loop. Each `make_transport` call builds its
+  starts. **If `Thread.start()` raises** (e.g. a transient OS thread limit), the caller
+  releases the slot itself and raises `ConnectError` (nothing sent); only after a successful
+  start does releasing pass to the thread (Codex round 2, P2). From then on the slot is
+  released by the thread's completion, not by the caller's timeout: a hung lookup keeps its
+  slot until it returns. `asyncio.Semaphore` is not thread-safe, so the thread never releases
+  it directly: it schedules both the result hand-back and the release on the event loop with
+  `loop.call_soon_threadsafe`, and ignores a closed loop (the process is shutting down). Each `make_transport` call builds its
   own backend and bound; `AlpacaHttp` owns both. An IP literal (`ipaddress.ip_address` parses it, a scoped
   `%zone` included) skips the lookup.
 - **Lookup stage.** The lookup is bounded by the `timeout` httpcore passes (the connect
@@ -326,7 +331,9 @@ Unit, against `httpx.MockTransport` or loopback servers, never the real API:
    dead (refused or blackholed), second live: connects within 3 s (I1); an IP literal is not
    looked up; after `aclose` (also when a client close raises) a lookup raises `ConnectError`
    without starting a thread; a lookup thread is a daemon thread; a timed-out lookup keeps its
-   slot until its thread returns. Every hung lookup is released before the test ends.
+   slot until its thread returns; four forced `Thread.start()` failures on the write client
+   each raise `RequestNotSent`, and a healthy lookup on the same client then still proceeds
+   (no slot lost; Codex round 2). Every hung lookup is released before the test ends.
 6c. Process exit (Codex P2-2): a subprocess that runs a trading call whose lookup blocks
    forever, lets it time out and returns from its main exits within about a second (well under
    the lookup's hang), measured from outside the subprocess.
