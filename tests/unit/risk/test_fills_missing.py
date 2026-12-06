@@ -454,8 +454,9 @@ async def test_an_open_fills_missing_row_is_read_at_most_every_30_s(r: Rig) -> N
 async def test_a_held_shortfall_is_read_every_30_s_and_never_named_an_incident(r: Rig) -> None:
     """A shortfall row behind an earlier incident row on its symbol: its update never books,
     so its journal status never turns final and the ledger never writes `fills_missing` on it.
-    It keeps the 30 s cadence (also in `check()`, which still blocks its symbol) and the
-    reminder names only the incident the journal holds."""
+    It keeps the 30 s cadence (also in `check()`, which still blocks its symbol), a failed
+    read does not restart it, the reminder names only the incident the journal holds, and once
+    nothing is ahead of it the next pass reads it."""
     first = await tr.insert_row(r.sessions, cid=None)  # no ownership proof: an incident at once
     row, oid = await gtc_row(r)
     sim(r).hidden.add(oid)
@@ -466,28 +467,66 @@ async def test_a_held_shortfall_is_read_every_30_s_and_never_named_an_incident(r
     held = await tr.order(r.sessions, first)
     assert held.incident is not None
     sim(r).reads.clear()
-    with capture_logs() as logs:
-        for s in range(80, 200, 2):
+
+    async def passes(seconds: range, reads: int) -> None:
+        for s in seconds:
             await at(r, s)
-        assert sim(r).reads.count(oid) == 4  # at 80, 110, 140 and 170 s
-        assert r.engine._fills_missing_read_at == {row: 170.0}  # kept across passes
-        r.mono.t, r.clock.now = 199, NOW + 199 * SEC  # inside the 30 s
+        assert sim(r).reads.count(oid) == reads
+
+    with capture_logs() as logs:
+        await passes(range(80, 110, 2), 1)  # read at 80 s only
+        r.engine._incident_logged_at = None  # the reminder is due on the 110 s read pass
+        await passes(range(110, 140, 2), 2)
+        assert r.engine._fills_missing_read_at == {row: 110.0}  # kept across passes
+        sim(r).failing.add(oid)
+        await passes(range(140, 142, 2), 3)  # a failed read records nothing
+        assert r.engine._fills_missing_read_at == {row: 110.0}
+        sim(r).failing.discard(oid)
+        await passes(range(142, 172, 2), 4)  # still due at 142 s, then 30 s again
+        r.mono.t, r.clock.now = 171, NOW + 171 * SEC  # inside the 30 s
         btc = await r.entry(BTC)
         assert not btc.decision.approved
         assert not btc.decision.reasons[0].startswith("state unavailable")
         assert sim(r).reads.count(oid) == 4  # check() did not read it either
-        r.mono.t, r.clock.now = 201, NOW + 201 * SEC  # due: check() reads it and records it
+        r.mono.t, r.clock.now = 173, NOW + 173 * SEC  # due: check() reads it and records it
         assert not (await r.entry(BTC)).decision.approved
         assert sim(r).reads.count(oid) == 5
-        assert r.engine._fills_missing_read_at == {row: 201.0}
-        await at(r, 202)
-        assert sim(r).reads.count(oid) == 5
+        assert r.engine._fills_missing_read_at == {row: 173.0}
+        await passes(range(174, 176, 2), 5)
     kept = await tr.order(r.sessions, row)
     assert (kept.status, kept.incident, kept.filled_qty) == ("new", None, D(0))
     reminders = [e for e in logs if e["event"] == "risk.order_incident_open"]
-    assert reminders and all(
+    assert len(reminders) >= 2 and all(
         e["order_rows"] == [{"order_row": first, "reason": held.incident}] for e in reminders
     )
+    async with r.sessions() as s_:  # the earlier row is resolved: nothing is ahead any more
+        await s_.execute(
+            update(m.Order).where(m.Order.id == first).values(settled_at=NOW + 175 * SEC)
+        )
+        await s_.commit()
+    await passes(range(176, 178, 2), 6)  # read on the very next pass
+    assert (await tr.order(r.sessions, row)).status == "filled"
+
+
+async def test_a_shortfall_whose_booking_raises_keeps_failing_check(r: Rig) -> None:
+    """Nothing is ahead of it, so it is not held: a past-bound shortfall whose booking raises
+    is read on every `check()` and keeps rejecting entries on every symbol (fail closed)."""
+    row, _ = await hidden_entry(r)
+    book = r.ledger.apply
+
+    async def apply(u: OrderUpdate) -> Any:
+        if u.order_row_id == row:
+            raise RuntimeError("journal fault")
+        return await book(u)
+
+    r.ledger.apply = apply  # type: ignore[method-assign, assignment]
+    await at(r, 80)  # first read past the bound: stamped; its booking raises
+    assert (await tr.order(r.sessions, row)).status != "filled"
+    for s in (82, 100):
+        r.mono.t, r.clock.now = s, NOW + s * SEC
+        eth = await r.entry(ETH)
+        assert not eth.decision.approved
+        assert eth.decision.reasons[0].startswith("state unavailable"), eth.decision.reasons
 
 
 async def test_it_holds_its_symbol_on_every_pass_also_on_a_noop(r: Rig) -> None:

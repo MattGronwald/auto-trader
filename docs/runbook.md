@@ -576,8 +576,9 @@ final in the journal, and its own update is held back. The earlier row's inciden
 what alerts; the shortfall row shows only as `risk.fills_pending`, is not named by the
 `risk.order_incident_open` reminder and not found by the query below. Its symbol stays blocked
 (it is an unsettled row). Past its bound it is read at most every 30 s, by the sync loop and by
-entry checks alike. Once the earlier row is resolved, its next read (within 30 s) books its final
-status, and if the fills are still missing it becomes `fills_missing` on the pass after.
+entry checks alike (a failed read is retried on the next pass). Once the earlier row settles,
+the next pass reads it and books its final status, and if the fills are still missing it
+becomes `fills_missing` on the pass after.
 
 **While it is open:**
 - Entries on its own symbol are rejected (as for any incident; a sell row also gives `unsettled

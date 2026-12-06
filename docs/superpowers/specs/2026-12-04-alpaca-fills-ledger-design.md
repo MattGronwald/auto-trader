@@ -395,9 +395,13 @@ unsettled order. So a shortfall gets a fallback read and, if it persists, a boun
   written one pass (2 s) later than the bound.
 - *Note 2026-12-05 (implementation review, a held shortfall):* a past-bound shortfall whose own
   update never books (an earlier row holds back its symbol, so its journal status never turns
-  final and the third guard never writes the incident) is read at most every 30 s too, by the
-  sync loop and by `check()` alike: a skipped read is no update, so the row still holds its
-  symbol and stays unsettled (fail closed). The `risk.order_incident_open` reminder names
+  final and the third guard never writes the incident) is read at most every 30 s after its
+  last successful read, by the sync loop and by `check()` alike: a skipped read is no update,
+  so the row still holds its symbol and stays unsettled (fail closed). "Held" is decided from
+  the pass's unsettled rows with the ledger's `_earlier_unsettled` rule (an earlier unsettled
+  row on the symbol); a shortfall with nothing ahead of it is read every pass, so one whose
+  booking raises keeps failing `check()`, and a row stops being held on the pass after the
+  earlier row settles. The `risk.order_incident_open` reminder names
   `fills_missing` only for a row whose journal row carries it or that the ledger writes on that
   pass (journal status final); it no longer names a row one pass before the ledger writes it
   (the plan call 13 case), since at that pass such a row cannot be told apart from a held one.

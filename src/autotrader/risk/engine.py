@@ -45,10 +45,13 @@ between). A final `filled_qty` above that total is a shortfall: `risk.fills_pend
 every 60 s per row) names it. Only the sync loop's resolver pass turns a shortfall into the
 incident `fills_missing`, once `submitted_at + order_resolution_timeout_s` has passed
 (anchored on the journal, so a restart neither delays nor resets it). A read that fails is
-`failed`, never a shortfall; a non-final status never is. A past-bound shortfall whose own
-update never books (an earlier row holds its symbol, so its journal status never turns final and
-the ledger never writes the incident) is read at most every `FILLS_MISSING_REREAD_S` by both
+`failed`, never a shortfall; a non-final status never is. A held past-bound shortfall (its read
+was stamped, it is not final in the journal, and an earlier unsettled row on its symbol, the
+ledger's `_earlier_unsettled` rule, holds its update back, so the ledger never writes the
+incident) is read at most every `FILLS_MISSING_REREAD_S` after its last successful read, by both
 paths; a skipped read leaves it without an update, so it holds its symbol and stays an open row.
+A shortfall with nothing ahead of it is read every pass (a booking that raises keeps failing
+`check()`), so a row stops being held on the pass after the earlier row settles.
 `check()` sees such a row only as an unsettled row: before the bound it reads it like any other,
 and it never reads an open `fills_missing` row (plan call 14), which blocks only its own
 symbol. The sync loop re-reads an
@@ -578,11 +581,13 @@ class RiskEngine:
         never raised: the caller decides, and `check()` then fails closed. No incident row is
         read here: each lands in `read.incidents` (its symbol stays held), and an open
         `fills_missing` row whose last read attempt is 30 s old (or unrecorded) is also due
-        (`read.due_incidents`), which only `sync_orders` reads, last. A past-bound shortfall
-        that is not final in the journal (its update was held back) keeps its stamp and is
-        read, in both paths, only once the stamp is 30 s old, then stamped again; a skipped
-        read is no update, so the ledger holds its symbol. A stamped row that is final in the
-        journal is read every pass, so its incident is written on the next one (plan call 13).
+        (`read.due_incidents`), which only `sync_orders` reads, last. A held past-bound
+        shortfall (stamped, not final in the journal, an earlier unsettled row on its symbol in
+        this snapshot) is read, in both paths, only once its stamp is 30 s old, and stamped
+        again only by a successful read (a failed one stays due); a skipped read is no update,
+        so the ledger holds its symbol. Any other stamped row is read every pass: one final in
+        the journal gets its incident on the next one (plan call 13), one whose booking raised
+        keeps failing `check()`.
         A successful read of a row with a type (b) clock clears exactly the clock it
         observed."""
         now = self._clock()
@@ -600,7 +605,12 @@ class RiskEngine:
         }
         read = _Read()
         min_qty: dict[str, Decimal] = {}
+        ahead: set[str] = set()  # symbols of the unsettled rows before this one (id order)
         for row in rows:
+            # The ledger's `_earlier_unsettled` rule, from this snapshot: an earlier unsettled
+            # row on the symbol is what holds a row's update back.
+            behind = (row.symbol or "") in ahead
+            ahead.add(row.symbol or "")
             if row.incident is not None:
                 read.incidents[row.id] = row.incident
                 last = self._fills_missing_read_at.get(row.id)
@@ -610,10 +620,12 @@ class RiskEngine:
                     read.due_incidents.append(row)
                 continue
             last = self._fills_missing_read_at.get(row.id)
-            if last is not None and row.status not in FINAL:  # a held past-bound shortfall
-                if self._monotonic() - last < FILLS_MISSING_REREAD_S:
-                    continue  # no update: the ledger holds its symbol, the row stays open
-                self._fills_missing_read_at[row.id] = self._monotonic()
+            # A held past-bound shortfall: stamped, not final in the journal, behind an earlier
+            # unsettled row on its symbol. Inside 30 s of its last successful read it is not
+            # read: no update, so the ledger holds its symbol and the row stays open.
+            held = last is not None and behind and row.status not in FINAL
+            if held and self._monotonic() - (last or 0.0) < FILLS_MISSING_REREAD_S:
+                continue
             broker_id = row.broker_order_id
             if broker_id is None:
                 if row.status in _LOCAL_FINAL:
@@ -639,6 +651,8 @@ class RiskEngine:
                 read.failed.append(row.id)
             else:
                 read.updates.append(update)
+                if held:  # recorded on success only: a failed read stays due
+                    self._fills_missing_read_at[row.id] = self._monotonic()
                 self._status_unknown.discard(row.id)  # readable again: the evidence is gone
                 if update.status in FINAL and update.filled_qty > row.filled_qty:
                     await self._check_shortfall(row, update, read)
@@ -731,7 +745,7 @@ class RiskEngine:
         # whose own update never books (an earlier row holds its symbol) never turns final in
         # the journal and gets no incident: the earlier row's failure or incident is what the
         # operator sees. This pass read the row, so its 30 s re-read cadence is recorded here
-        # either way: `_read` skips a held row until the stamp is 30 s old.
+        # either way; `_read` uses it only while the row is held (see its docstring).
         for row in read.shortfalls:
             if now >= row.submitted_at + self._resolution_timeout:
                 self._fills_missing_read_at[row.id] = self._monotonic()
