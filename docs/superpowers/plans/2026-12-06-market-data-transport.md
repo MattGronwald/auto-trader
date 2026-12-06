@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-market-data-transport-design.md` (PLAN D24). Section numbers below (§4.1 …) refer to it.
 
+**Revisions:** after a Fable review of PR #50 (2026-12-06, "approve with changes", owner go on all): I1 container-type validation, I2 no whole-minute filter, I3 resolver-close test asserts the wiring, M1–M12, and the conditions on the plan's four open calls. Marked "Fable" where a reason is not obvious; spec findings keep their spec labels ("spec I1", "spec M10").
+
 ## Global Constraints
 
 - Every market-data REST call ends within its total deadline: `latest` 6 s, verification `history` 8 s, backfill `history` 60 s; expiry → `BrokerError("alpaca data <call> exceeded <n> s")` from `None`.
@@ -28,7 +30,7 @@
 1. **A lookup thread finishing after its event loop closed** (shutdown mid-brownout) must not raise in the thread or print a traceback — Task 1 test `test_a_lookup_finishing_after_the_loop_closed_is_silent`.
 2. **A response that is a JSON array or `null` at the top level, or `bars` as a list** — must be `BrokerError`, never `AttributeError` — Task 4 parametrized validation test covers `[]`, `null`, `{"bars": []}`.
 3. **`latest` where the bar request succeeds and the quote request hangs** — the one 6 s deadline must cover both, and the log line must name the quote path — Task 5 test `test_latest_deadline_covers_both_requests`.
-4. **A bar whose `t` is not on a whole minute or lies outside `[start, end)`** — filtered out as today, not an error — Task 4 test `test_history_filters_to_the_window_and_sorts`.
+4. **A bar whose `t` lies outside `[start, end)`** — filtered out as today, not an error; nothing else is filtered in the client (no new alignment check: value checks stay in the feed, §4.3) — Task 4 test `test_history_filters_to_the_window_and_sorts`.
 5. **Back-off on one symbol must not block `latest` for another** — Task 5 test `test_latest_backs_off_per_symbol`.
 
 ---
@@ -105,7 +107,9 @@ async def resolve(self, host, port, timeout):
     return dedupe([info[4][0] for info in infos])
 ```
 
-`_lookup` (runs in the thread) calls `self._getaddrinfo(host, port, type=socket.SOCK_STREAM)`, catches `BaseException` into the outcome, then `loop.call_soon_threadsafe(self._finish, fut, outcome)` inside `try/except RuntimeError: pass` (closed loop). `_finish` (on the loop) always releases the slot, and sets the result/exception only if `not fut.done()`. Messages carry no host (the host is config, but keep the transport's "type names only" rule).
+`_lookup` (runs in the thread) calls `self._getaddrinfo(host, port, type=socket.SOCK_STREAM)`, catches `BaseException` into the outcome, then `loop.call_soon_threadsafe(self._finish, fut, outcome)` inside `try/except RuntimeError: pass` (closed loop). `_finish` (on the loop) always releases the slot, and sets the result/exception only if `not fut.done()`; an outcome that is a `BaseException` but not an `Exception` (`CancelledError`, `SystemExit`, …) is wrapped in `RuntimeError` before `set_exception`, so it maps to `ConnectError` instead of posing as a cancellation or escaping into the loop (Fable M4). A lookup raising `TimeoutError` (`socket.timeout is TimeoutError`) maps to `ConnectTimeout`; both are `RequestNotSent`. Messages carry no host (the host is config, but keep the transport's "type names only" rule).
+
+Slot-return timing (Fable M7): a slot comes back only after the released thread runs and the loop processes its callback, which takes real time, not one loop turn. Tests that check a slot returned do it by a follow-up `resolve` with a generous timeout (it waits in `acquire`), never by asserting the semaphore's count after `sleep(0)`.
 
 - [ ] **Step 1: Write the failing tests** in `tests/unit/broker/test_alpaca_dns.py`. Helpers: a `Gate` fake `getaddrinfo` that records `threading.current_thread()`, and blocks on a `threading.Event` per call when told to; every test sets all events in a `finally` (spec: "every hung lookup is released before the test ends").
 
@@ -118,26 +122,31 @@ async def resolve(self, host, port, timeout):
       # resolve(..., timeout=0.1) raises httpcore.ConnectTimeout within 1 s; __cause__ None, __suppress_context__ True
   async def test_none_timeout_is_capped(monkeypatch)
       # monkeypatch alpaca_dns.LOOKUP_CAP_S = 0.1; resolve(timeout=None) → ConnectTimeout
-  @pytest.mark.parametrize("error", [socket.gaierror(8, "x"), UnicodeError("idna"), RuntimeError("odd"), OSError("y")])
+  @pytest.mark.parametrize("error", [socket.gaierror(8, "x"), UnicodeError("idna"), RuntimeError("odd"), OSError("y"),
+                                     asyncio.CancelledError(), SystemExit(3)])
   async def test_every_lookup_exception_is_connect_error(error)
-      # ConnectError, from None, message without "x"/"idna"/"odd"
+      # ConnectError, from None, message without "x"/"idna"/"odd"; the CancelledError/SystemExit cases
+      # do not cancel the caller and do not escape into the loop (M4)
+  async def test_a_lookup_raising_timeout_error_is_connect_timeout()      # socket.timeout is TimeoutError
   async def test_after_close_resolve_raises_without_starting_a_thread()
       # thread_factory spy: zero threads created; close() twice is fine
   async def test_a_timed_out_lookup_keeps_its_slot_until_its_thread_returns()
       # max_in_flight=1: hang #1 (timeout 0.1 → ConnectTimeout); #2 → ConnectTimeout without a thread started;
-      # release #1, await one loop turn; #3 succeeds
+      # release #1; #3 with timeout=2.0 succeeds (it waits in acquire for the slot; M7)
   async def test_failed_thread_starts_lose_no_slot()
       # max_in_flight=4, thread_factory whose start() raises RuntimeError for the first 4 calls:
       # 4 resolves → ConnectError each; 5th (real thread) succeeds
   async def test_cancel_propagates_and_the_late_result_is_dropped()
-      # hang, cancel the task → CancelledError; release; slot returns (next resolve on max_in_flight=1 succeeds)
-  async def test_a_lookup_finishing_after_the_loop_closed_is_silent()
-      # run resolve in a fresh asyncio.new_event_loop() with timeout 0.05, close that loop, release the gate,
-      # join the thread (from the recorded thread object); assert no exception escaped the thread
-      # (threading.excepthook spy via monkeypatch) — Review Focus 1
+      # hang, cancel the task → CancelledError; release; slot returns (next resolve on max_in_flight=1 with
+      # timeout=2.0 succeeds; M7)
+  def test_a_lookup_finishing_after_the_loop_closed_is_silent(monkeypatch)   # sync: a second loop cannot
+      # run inside the test's running loop (M2). loop = asyncio.new_event_loop();
+      # loop.run_until_complete(resolve(..., timeout=0.05)) → ConnectTimeout; loop.close(); release the gate;
+      # join the recorded thread; assert no exception escaped it (threading.excepthook spy) — Review Focus 1
   def test_a_hung_lookup_does_not_hold_process_exit(tmp_path)          # spec test 6c
       # subprocess.run([sys.executable, "-c", SCRIPT], timeout=15) where SCRIPT builds a ThreadResolver whose
-      # getaddrinfo is threading.Event().wait (forever), awaits resolve(timeout=0.2) expecting ConnectTimeout,
+      # getaddrinfo is `lambda *a, **k: threading.Event().wait()` (forever; Event().wait alone would raise
+      # TypeError on the `type=` keyword — M3), awaits resolve(timeout=0.2) expecting ConnectTimeout,
       # prints "done" and returns from main. Assert returncode 0, "done" in stdout, elapsed < 10 s.
   ```
 
@@ -189,6 +198,8 @@ if _is_ip_literal(host):            # ipaddress.ip_address(host) parses (scoped 
     addresses = [host]
 else:
     addresses = await self._resolver.resolve(host, port, budget)
+if not addresses:                   # Fable M5: an empty answer is not a timeout
+    raise httpcore.ConnectError("no address") from None
 all_timed_out = True                # stays True if no attempt ran (budget spent on the lookup)
 for k, ip in enumerate(addresses):
     remaining = deadline - loop.time()
@@ -219,20 +230,33 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
   async def test_a_failed_lookup_is_request_not_sent(failure)
       # timeout=httpx.Timeout(5.0, connect=0.2); hang → RequestNotSent match "ConnectTimeout"; others "ConnectError"
   async def test_with_all_write_lookups_hung_a_further_write_is_request_not_sent_in_time()
-      # 4 hung writes (tasks), 5th write raises RequestNotSent within connect timeout + 0.5 s
+      # 4 hung writes (tasks), 5th write raises RequestNotSent within connect timeout + 0.5 s;
+      # getaddrinfo was called exactly 4 times (the 5th started no thread; M12)
+  async def test_failed_thread_starts_on_the_write_client_lose_no_slot(monkeypatch)   # spec 6a, Codex r2
+      # client level (M6): monkeypatch the write resolver's `_thread_factory` (via
+      # h._write._transport._pool._network_backend._resolver) to one whose start() raises for 4 calls;
+      # 4 POSTs → RequestNotSent; restore; 5th POST to a localhost KeepAliveHttp → 200
   async def test_hung_read_lookups_do_not_block_a_write()          # I2
       # getaddrinfo hangs when current thread name ends in "-read"; 2 hung GETs; POST to localhost KeepAliveHttp → 200
-  @pytest.mark.parametrize("first", ["refused", "blackholed"])
-  async def test_a_dead_first_address_falls_through_to_the_second(first)   # I1
-      # ClosingBackend level (one port cannot be dead on one address and live on another portably):
-      # resolver fake → ["192.0.2.1", "127.0.0.1"]; backend._inner replaced by a wrapper whose connect_tcp
-      # raises httpcore.ConnectError ("refused") or sleeps past its timeout and raises ConnectTimeout
-      # ("blackholed") for 192.0.2.1, and delegates to the real AnyIOBackend for 127.0.0.1 (KeepAliveHttp).
-      # Assert a stream comes back within 3 s and the first attempt's timeout == approx(3.0 / 2, abs=0.1)
+  async def test_a_refused_first_address_falls_through_to_the_second()     # spec I1, end to end
+      # fake getaddrinfo → [("::1", port), ("127.0.0.1", port)] with KeepAliveHttp on 127.0.0.1:port:
+      # ::1 is refused (ConnectError in ms through the real anyio backend; an OSError on a host
+      # without IPv6, still ConnectError); POST to http://localhost:{port} → 200
+  async def test_a_blackholed_first_address_gets_only_its_share()          # spec I1, backend level
+      # ClosingBackend with a resolver fake → ["192.0.2.1", "127.0.0.1"] and backend._inner wrapped:
+      # for 192.0.2.1 it sleeps its timeout then raises ConnectTimeout, 127.0.0.1 delegates to the real
+      # AnyIOBackend (KeepAliveHttp). connect_tcp(..., timeout=0.4): a stream comes back, total < 0.4 s
+      # + slack, first attempt's timeout == approx(0.2, abs=0.05)
   async def test_every_address_timing_out_is_connect_timeout()
   async def test_a_refused_and_a_timed_out_address_is_connect_error()
-  async def test_after_aclose_a_lookup_starts_no_thread()
-      # also with the read client's aclose monkeypatched to raise: resolvers still closed
+  async def test_an_empty_address_list_is_connect_error()                  # M5
+  @pytest.mark.parametrize("close_fails", [False, True])
+  async def test_aclose_closes_both_resolvers(close_fails, monkeypatch)   # Fable I3
+      # `_send` rejects a closed client before any I/O, so a post after aclose never reaches the
+      # resolver: assert the wiring directly. With the read client's aclose monkeypatched to raise
+      # when close_fails (aclose then raises too): both pool._network_backend._resolver.closed are True,
+      # and backend.connect_tcp("localhost", port, timeout=1.0) raises httpcore.ConnectError with zero
+      # getaddrinfo calls
   async def test_trading_log_lines_carry_api_trading()
       # extend test_one_log_line_per_call_without_secrets: every line has api == "trading"
   ```
@@ -246,11 +270,11 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
 
 - [ ] **Step 4: Run, verify they pass** — `uv run pytest tests/unit/broker -q && uv run mypy && uv run ruff check`; expected: all pass.
 
-- [ ] **Step 5: Docs (falsified claims first).** In `alpaca_http.py`: module docstring (`RequestNotSent` conditions: our backend now raises `ConnectError`/`ConnectTimeout` for the lookup stage), `ClosingBackend` docstring (drop "Resolves nothing itself…"; describe resolver, iteration, Happy Eyeballs replaced). In `docs/alpaca-notes.md` → "Why a connect failure proves 'not sent'": fact 1's "raised only by the exception maps in `httpcore/_backends/anyio.py`" / "no other raise site" → add `ClosingBackend`/`ThreadResolver` as raise sites, both before any socket exists; the condition "the anyio backend: `ClosingBackend` delegates" → delegates TCP/TLS per resolved address; extend the re-check list with `alpaca_dns.py`. "Trading transport": "no retries and no threads" → resolver threads; add the `api` log field. Do **not** touch dated sections.
+- [ ] **Step 5: Docs (falsified claims first).** In `alpaca_http.py`: module docstring (`RequestNotSent` conditions: our backend now raises `ConnectError`/`ConnectTimeout` for the lookup stage), `ClosingBackend` docstring (drop "Resolves nothing itself…"; describe resolver, iteration, Happy Eyeballs replaced). In `docs/alpaca-notes.md` → "Why a connect failure proves 'not sent'": fact 1's "raised only by the exception maps in `httpcore/_backends/anyio.py`" / "no other raise site" → add `ClosingBackend`/`ThreadResolver` as raise sites, both before any socket exists; the condition "the anyio backend: `ClosingBackend` delegates" → delegates TCP/TLS per resolved address; extend the re-check list with `alpaca_dns.py`. "Trading transport": "no retries and no threads" → resolver threads; add the `api` log field; add the caveat (Fable M1) that a **scoped** IPv6 address (`fe80::…%zone`) still goes through `loop.getaddrinfo` inside asyncio (`_ipaddr_info` returns `None` for any host containing `%`), so the "exit path does not depend on the default executor" claim holds for Alpaca's public addresses, not for link-local ones. `src/autotrader/broker/alpaca.py` module docstring: "no worker threads" becomes false in this task → state the resolver threads (moved here from Task 4, M9). Do **not** touch dated sections.
 
 - [ ] **Step 6: Commit**
   ```bash
-  git add src/autotrader/broker/alpaca_http.py tests/unit/broker/test_alpaca_http.py docs/alpaca-notes.md
+  git add src/autotrader/broker/alpaca_http.py src/autotrader/broker/alpaca.py tests/unit/broker/test_alpaca_http.py docs/alpaca-notes.md
   git commit -m "feat: trading transport resolves DNS on its own threads, off the default executor"
   ```
 
@@ -311,7 +335,7 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
 - Modify: `src/autotrader/broker/alpaca_data.py`
 - Rewrite REST tests in: `tests/unit/broker/test_alpaca_data.py` (stream tests and `FakeStream` stay)
 - Create: `tests/unit/broker/fixtures/alpaca_data/bars_page.json`, `latest_bars.json`, `latest_quotes.json` (bodies shaped exactly like §3's probe; values made up, the quote `t` with 9 fractional digits)
-- Modify: `src/autotrader/broker/alpaca.py` (module docstring "no worker threads"), `docs/alpaca-notes.md` (new dated entry)
+- Modify: `docs/alpaca-notes.md` (new dated entry; "Trading transport" line on alpaca-py)
 
 **Interfaces:**
 - Consumes: `AlpacaDataHttp`, `HttpResult`, `REQUEST_ID_RE` (Task 3).
@@ -321,6 +345,9 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
   class AlpacaBarSource:
       def __init__(self, symbols: Sequence[str], *, data: AlpacaDataHttp, stream: _Stream,
                    monotonic: Callable[[], float] = time.monotonic, page_limit: int = PAGE_LIMIT) -> None
+      @classmethod
+      def from_settings(cls, settings: Settings, symbols: Sequence[str], *,
+                        page_limit: int = PAGE_LIMIT) -> "AlpacaBarSource"   # page_limit for the smoke test (M11)
       async def history(self, symbols, start, end) -> list[Bar]    # Task 5 adds `*, deadline`
       async def latest(self, symbol: str) -> Latest
       async def stop(self) -> None     # stream.stop_ws(), then data.aclose() in finally
@@ -330,7 +357,8 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
 Validation (§4.3), one helper per envelope:
 - non-2xx → `BrokerError(f"alpaca data {call} failed: HTTP {status} (request {rid})")`.
 - body not a `dict`, envelope key (`bars`/`quotes`) not a `dict`, bars `next_page_token` not `str | None` → `BrokerError(f"alpaca data {call}: malformed response (request {rid})")`.
-- unrequested symbol key; a requested symbol mapped to `None`; a row not a `dict` or missing a required key (bars `t o h l c v`; quotes `t bp ap`); a number field whose `type()` is not `int`/`float`; `t` not a `str`, not parseable by `fromisoformat` after `Z`→`+00:00`, or naive → same message. The offending field name/value goes to a `log.warning("alpaca.data_malformed", call=..., request_id=rid, reason=<fixed reason code>, value=data.diag(v, FIELD_RE))`, never into the exception.
+- a per-symbol value of the wrong container type (Fable I1): `history` needs a `list` of rows, `latest` a `dict` (one row) → same message.
+- unrequested symbol key (logged through `diag` like any value); a requested symbol mapped to `None`; a row not a `dict` or missing a required key (bars `t o h l c v`; quotes `t bp ap`); a number field whose `type()` is not `int`/`float`; `t` not a `str`, not parseable by `fromisoformat` after `Z`→`+00:00`, or naive → same message. The offending field name/value goes to a `log.warning("alpaca.data_malformed", call=..., request_id=rid, reason=<fixed reason code>, value=data.diag(v, FIELD_RE))`, never into the exception. Reason codes are fixed strings (`not_object`, `bad_envelope`, `bad_token`, `bad_container`, `unrequested_symbol`, `null_symbol`, `missing_key`, `bad_number`, `bad_timestamp`, `invalid_row`).
 - `pydantic.ValidationError` (and `ValueError`/`OverflowError`) from `_bar`/`_quote` → same `BrokerError` from `None`.
 - History bars filtered `start <= ts < end`, sorted `(ts, symbol)` as today; a missing symbol in `latest` → `None`.
 
@@ -346,12 +374,14 @@ Validation (§4.3), one helper per envelope:
   async def test_a_token_left_after_ten_pages_fails_without_bars()          # 2: 10 requests sent, BrokerError
   @pytest.mark.parametrize("body", [[], None, "text", {"bars": []}, {"bars": {}, "next_page_token": 5},
       {"bars": {"ETH/USD": []}, "next_page_token": None}, {"bars": {"BTC/USD": None}, "next_page_token": None},
+      {"bars": {"BTC/USD": 5}, ...}, {"bars": {"BTC/USD": {}}, ...}, {"bars": {"BTC/USD": "x"}, ...},   # I1
       {"bars": {"BTC/USD": [{"t": "2026-12-06T19:18:00Z"}]}, ...}, <"o": True>, <"o": "1.0">,
       <"t": "2026-12-06T19:18:00">, <"t": 5>, <"v": 10**400 as int → Bar ValidationError/OverflowError>])
   async def test_malformed_bars_are_broker_errors(body)                     # 1a, 3, Review Focus 2
       # BrokerError; KEY, SECRET and every distinctive response value absent from str(exc);
       # exc.__cause__ is None and exc.__suppress_context__
-  @pytest.mark.parametrize(... same idea for quotes, incl. {"quotes": {"BTC/USD": None}})
+  @pytest.mark.parametrize(... same idea for quotes, incl. {"quotes": {"BTC/USD": None}},
+      {"quotes": {"BTC/USD": []}}, {"quotes": {"BTC/USD": 5}}; and for latest bars {"bars": {"BTC/USD": [...]}})
   async def test_malformed_quotes_are_broker_errors(body)
   async def test_a_non_2xx_is_a_broker_error_with_status_and_request_id()
   async def test_unknown_symbol_gives_no_quote()                            # 4: {"quotes": {}} → Latest(quote=None)
@@ -365,9 +395,9 @@ Validation (§4.3), one helper per envelope:
 
 - [ ] **Step 4: Run, verify** — `uv run pytest tests/unit/broker -q && uv run mypy && uv run ruff check`; all pass.
 
-- [ ] **Step 5: Docs.** `alpaca_data.py` module docstring: REST is our own client (`AlpacaDataHttp`), alpaca-py only for the stream; drop "REST (`raw_data=True`)". `alpaca.py` module docstring: "no worker threads" → state the resolver threads. `docs/alpaca-notes.md`: add a new dated section "Market data (2026-12-06, v1beta3 probe)" after the 2026-10-11 one with §3's facts (endpoints, ns quote times, `limit` across symbols, empty maps for unknown symbols/empty windows, `X-RateLimit-Limit: 200`, shared budget with trading **not verified, 1.6d gate**). Leave the 2026-10-11 section untouched.
+- [ ] **Step 5: Docs.** `alpaca_data.py` module docstring: REST is our own client (`AlpacaDataHttp`), alpaca-py only for the stream; drop "REST (`raw_data=True`)". `docs/alpaca-notes.md` "Trading transport": "alpaca-py stays for market data only (until WP 1.6c)" → alpaca-py stays for the market-data stream only (M9). `docs/alpaca-notes.md`: add a new dated section "Market data (2026-12-06, v1beta3 probe)" after the 2026-10-11 one with §3's facts (endpoints, ns quote times, `limit` across symbols, empty maps for unknown symbols/empty windows, `X-RateLimit-Limit: 200`, shared budget with trading **not verified, 1.6d gate**). Leave the 2026-10-11 section untouched.
 
-- [ ] **Step 6: Commit** — `git add src/autotrader/broker/alpaca_data.py src/autotrader/broker/alpaca.py tests/unit/broker/test_alpaca_data.py tests/unit/broker/fixtures docs/alpaca-notes.md` / `git commit -m "feat: market-data REST on our own client with structural validation and a page cap"`
+- [ ] **Step 6: Commit** — `git add src/autotrader/broker/alpaca_data.py tests/unit/broker/test_alpaca_data.py tests/unit/broker/fixtures docs/alpaca-notes.md` / `git commit -m "feat: market-data REST on our own client with structural validation and a page cap"`
 
 ---
 
@@ -392,23 +422,24 @@ Validation (§4.3), one helper per envelope:
   LATEST_DEADLINE_S = 6.0
   DATA_BACKOFF_S = 5.0
   ```
-  Back-off keys: `"history"` and `f"latest:{symbol}"`. **Plan decision:** the backfill is told apart by its deadline — a `history` call with `deadline > HISTORY_DEADLINE_S` neither checks nor sets the back-off (the backfill is the only such caller; docstring says so). This keeps the protocol change to the one keyword the spec allows.
+  Back-off keys: `"history"` and `f"latest:{symbol}"`. **Plan decision (accepted by the Fable review with conditions):** the backfill is told apart by its deadline — a `history` call with `deadline > HISTORY_DEADLINE_S` neither checks nor sets the back-off (the backfill is the only such caller). This keeps the protocol change to the one keyword the spec allows. It is documented on `BarSource.history` in `core/feed.py` (not only in the adapter), and a test pins that `deadline=8.0` and smaller are not exempt.
 
 Per call:
 ```python
 key = ...
-if key in self._backoff_until (and not backfill):
-    if now < until: (log alpaca.data_backoff info once per period, call=..., symbol=..., remaining_s)
-                    raise BrokerError(f"alpaca data {call} backing off")
-start = monotonic(); current_template = None
+exempt = call == "history" and deadline > HISTORY_DEADLINE_S
+if not exempt and now < self._backoff_until.get(key, -inf):
+    (log alpaca.data_backoff info once per period, call=..., symbol=..., remaining_s)
+    raise BrokerError(f"alpaca data {call} backing off")       # outside the try: does not extend it
+start = monotonic(); current_template = <the call's first template>   # never None (M8)
 try:
     async with asyncio.timeout(deadline):
         ... each request sets current_template before awaiting data.get ...
 except TimeoutError:
-    data.log_deadline(current_template, deadline, ms); set back-off
+    data.log_deadline(current_template, deadline, ms); if not exempt: set back-off
     raise BrokerError(f"alpaca data {call} exceeded {deadline:g} s") from None
-except BrokerError: set back-off; raise
-else: clear back-off (and its logged flag)
+except BrokerError: if not exempt: set back-off; raise
+else: if not exempt: clear back-off (and its logged flag)
 ```
 `call` is `"history"` or `"latest"`. The "logged once" flag resets when a new back-off period starts.
 
@@ -428,6 +459,8 @@ else: clear back-off (and its logged flag)
   async def test_a_success_clears_the_back_off()
   async def test_latest_backs_off_per_symbol()                                # Review Focus 5: BTC failing, SOL still requested
   async def test_the_backfill_call_is_exempt()                                # deadline=60 within back-off still sends; its failure sets none
+  @pytest.mark.parametrize("deadline", [8.0, 1.0])
+  async def test_default_and_shorter_deadlines_are_not_exempt(deadline)       # pins the boundary
   async def test_backoff_is_logged_once_per_period()
   # test_feed.py
   async def test_backfill_passes_the_backfill_deadline_and_tick_the_default()   # test 9: fake records the deadline kwarg
@@ -459,27 +492,37 @@ else: clear back-off (and its logged flag)
   ```python
   async def test_hung_market_data_and_a_full_default_executor_do_not_delay_a_trading_write()
       loop = asyncio.get_running_loop()
-      loop.set_default_executor(ThreadPoolExecutor(max_workers=2))       # pin the size (M10)
+      loop.set_default_executor(ThreadPoolExecutor(max_workers=2))       # pin the size (spec M10)
       block = threading.Event()
       fillers = [loop.run_in_executor(None, block.wait) for _ in range(2)]
+      seen: list[str] = []
+      def spy(host, port, **kw):                    # records the thread; fixed answer (Fable M1): ::1 is
+          seen.append(threading.current_thread().name)   # refused fast, then 127.0.0.1 — unconditional
+          return [(AF_INET6, SOCK_STREAM, 6, "", ("::1", port, 0, 0)),
+                  (AF_INET, SOCK_STREAM, 6, "", ("127.0.0.1", port))]   # fall-through on every OS
       async with SilentTls() as data_srv, KeepAliveHttp() as trade_srv:
           source = AlpacaBarSource(["BTC/USD"], data=AlpacaDataHttp(key_id=KEY, secret_key=SECRET,
                                    base_url=f"http://127.0.0.1:{data_srv.port}/v1beta3"), stream=FakeStream())
-          hung = [asyncio.create_task(source.history(["BTC/USD"], T0, T1, deadline=60)) for _ in range(3)]  # > pool of 2
-          seen = []   # getaddrinfo spy: records thread name + returns real socket.getaddrinfo results
           h = AlpacaHttp(base_url=f"http://localhost:{trade_srv.port}/v2", key_id=KEY, secret_key=SECRET,
                          getaddrinfo=spy)
-          t0 = loop.time()
-          result = await h.post("/orders", "/orders", {})
-          assert result.status == 200 and loop.time() - t0 < 3.0
-          assert seen and all(n == "alpaca-trading-dns-write" for n in seen)
-          # macOS: localhost may resolve ::1 first; KeepAliveHttp binds 127.0.0.1 → fallthrough (assert
-          # 127.0.0.1 is in the spy's returned list after another address, or skip that assert on Linux)
-      finally: cancel hung tasks, block.set(), await fillers, h.aclose(), source.stop(), restore executor
+          hung = [asyncio.create_task(source.history(["BTC/USD"], T0, T1, deadline=60)) for _ in range(3)]  # > pool of 2
+          try:
+              async with asyncio.timeout(5):                 # both pool connections are held (Fable M10)
+                  while data_srv.connections < 2: await asyncio.sleep(0.01)
+              t0 = loop.time()
+              result = await h.post("/orders", "/orders", {})
+              assert result.status == 200 and loop.time() - t0 < 3.0
+              assert seen == ["alpaca-trading-dns-write"]
+          finally:
+              for t in hung: t.cancel()
+              await asyncio.gather(*hung, return_exceptions=True)
+              block.set(); await asyncio.gather(*fillers)
+              await h.aclose(); await source.stop()
+      # no executor "restore": the fillers are released and the loop's teardown shuts the executor down
   ```
-  Note: `getaddrinfo=spy` still uses the production `make_transport` path (only the lookup function is wrapped), which is what M10 asks.
+  Note: `getaddrinfo=spy` still uses the production `make_transport` path (only the lookup function is replaced), which is what spec M10 asks. Count `data_srv.connections` via `_Server.connections` (already in `loopback.py`).
 
-- [ ] **Step 2: Show it fails against today's transport (once, not committed):** temporarily construct `AlpacaHttp`'s write client with `make_transport(WRITE_LIMITS)` (no resolver) and drop the spy assertion; run `uv run pytest <test> -q`; expected: FAIL (the POST waits on the blocked default executor; `RequestNotSent ConnectTimeout` or > 3 s). Revert. Paste the failing output into the PR description.
+- [ ] **Step 2: Show it fails against today's transport (once, not committed):** temporarily construct `AlpacaHttp`'s write client with `make_transport(WRITE_LIMITS)` (no resolver) and drop the spy assertion (the hostname then goes through anyio → `loop.getaddrinfo` on the blocked default executor); run `uv run pytest <test> -q`; expected: FAIL (the POST waits on the blocked default executor; `RequestNotSent ConnectTimeout` or > 3 s). Revert. Paste the failing output into the PR description.
 
 - [ ] **Step 3: Run it passing** — `uv run pytest tests/unit/broker -q`; expected: PASS, no `ResourceWarning`.
 
@@ -492,7 +535,7 @@ else: clear back-off (and its logged flag)
 **Files:**
 - Modify: `tests/smoke/test_alpaca_data.py`, `PLAN.md`, any file the sweep finds
 
-- [ ] **Step 1: Smoke.** Turn `source` into an async yield fixture that calls `await source.stop()` after the test (M6). Add `test_history_follows_pages`: a source built with `page_limit=50` (via `from_settings` then a new `AlpacaBarSource(..., data=..., page_limit=50)` or a `from_settings(..., page_limit=)` keyword — pick the keyword on `from_settings`, default `PAGE_LIMIT`), reading 2 h of BTC/USD; asserts > 50 bars, sorted, no duplicates of `ts`.
+- [ ] **Step 1: Smoke.** Turn `source` into an async yield fixture that calls `await source.stop()` after the test (M6). Add `test_history_follows_pages`: a source from `from_settings(settings, ["BTC/USD"], page_limit=10)` (keyword added in Task 4), reading 2 h of BTC/USD; asserts `len(bars) > 10` (more than one page even in quiet hours; Fable M11), sorted, no duplicate `ts`.
 
 - [ ] **Step 2: Run smoke** (owner's keys in `.env`): `uv run pytest -m smoke tests/smoke/test_alpaca_data.py -q`; expected: pass. If no keys in this environment, say so in the PR and leave it to the owner.
 
