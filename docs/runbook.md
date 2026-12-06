@@ -571,13 +571,14 @@ incident is written one pass (2 s) later. A read that fails is never a shortfall
 `risk.order_sync_failed`.
 
 A shortfall row behind an earlier row on its symbol that holds back its bookings (an open
-incident, or a row whose read failed) never becomes `fills_missing`: the incident needs the row
+incident, a row whose read failed, a pending row without a broker id, or another such held row)
+never becomes `fills_missing`: the incident needs the row
 final in the journal, and its own update is held back. The earlier row's incident or failure is
 what alerts; the shortfall row shows only as `risk.fills_pending`, is not named by the
 `risk.order_incident_open` reminder and not found by the query below. Its symbol stays blocked
 (it is an unsettled row). Past its bound it is read at most every 30 s, by the sync loop and by
-entry checks alike (a failed read is retried on the next pass). Once the earlier row settles,
-the next pass reads it and books its final status, and if the fills are still missing it
+entry checks alike (a failed read is retried on the next pass). Once the earlier row settles or
+reads again, the next pass reads it and books its final status, and if the fills are still missing it
 becomes `fills_missing` on the pass after.
 
 **While it is open:**

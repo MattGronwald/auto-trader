@@ -397,11 +397,12 @@ unsettled order. So a shortfall gets a fallback read and, if it persists, a boun
   update never books (an earlier row holds back its symbol, so its journal status never turns
   final and the third guard never writes the incident) is read at most every 30 s after its
   last successful read, by the sync loop and by `check()` alike: a skipped read is no update,
-  so the row still holds its symbol and stays unsettled (fail closed). "Held" is decided from
-  the pass's unsettled rows with the ledger's `_earlier_unsettled` rule (an earlier unsettled
-  row on the symbol); a shortfall with nothing ahead of it is read every pass, so one whose
-  booking raises keeps failing `check()`, and a row stops being held on the pass after the
-  earlier row settles. The `risk.order_incident_open` reminder names
+  so the row still holds its symbol and stays unsettled (fail closed). "Held" means an earlier
+  row on the symbol that this pass already leaves held (an open incident, a failed read, a
+  candidate without a broker id, or a held row); a shortfall with no such row ahead of it is
+  read every pass (also one behind a row that books normally), so one whose booking raises
+  keeps failing `check()`, and a row stops being held on the pass after the earlier row
+  settles or gets an update. The `risk.order_incident_open` reminder names
   `fills_missing` only for a row whose journal row carries it or that the ledger writes on that
   pass (journal status final); it no longer names a row one pass before the ledger writes it
   (the plan call 13 case), since at that pass such a row cannot be told apart from a held one.

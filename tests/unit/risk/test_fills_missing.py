@@ -529,6 +529,51 @@ async def test_a_shortfall_whose_booking_raises_keeps_failing_check(r: Rig) -> N
         assert eth.decision.reasons[0].startswith("state unavailable"), eth.decision.reasons
 
 
+async def test_a_shortfall_behind_a_row_that_books_is_not_held(r: Rig) -> None:
+    """An earlier unsettled row on the symbol that gets an update (a resting GTC buy, a noop
+    every pass) holds nothing in the ledger, so the shortfall behind it is not held: read every
+    pass, its raising booking keeps rejecting entries on every symbol (fail closed)."""
+    ack = await r.sim.submit_order(
+        BrokerOrder(
+            symbol=BTC,
+            side="buy",
+            qty=D("0.5"),
+            type="limit",
+            limit_price=D("10"),  # far below the market: it rests
+            time_in_force="gtc",
+        )
+    )
+    first = await tr.insert_row(
+        r.sessions,
+        cid=None,
+        status="new",
+        type_="limit",
+        limit_price=D("10"),
+        broker_order_id=ack.order_id,
+    )
+    row, oid = await gtc_row(r)
+    sim(r).hidden.add(oid)
+    r.sim.process_bar(tr.bar(32, BTC))
+    assert (await r.sim.get_order(ack.order_id)).status == "new"
+    assert (await r.sim.get_order(oid)).status == "filled"
+    book = r.ledger.apply
+
+    async def apply(u: OrderUpdate) -> Any:
+        if u.order_row_id == row:
+            raise RuntimeError("journal fault")
+        return await book(u)
+
+    r.ledger.apply = apply  # type: ignore[method-assign, assignment]
+    await at(r, 80)  # first read past the bound: stamped; its booking raises
+    assert (await tr.order(r.sessions, first)).incident is None
+    assert row in r.engine._fills_missing_read_at
+    for s in (82, 84, 100, 111):
+        r.mono.t, r.clock.now = s, NOW + s * SEC
+        eth = await r.entry(ETH)
+        assert not eth.decision.approved, s
+        assert eth.decision.reasons[0].startswith("state unavailable"), eth.decision.reasons
+
+
 async def test_it_holds_its_symbol_on_every_pass_also_on_a_noop(r: Rig) -> None:
     row, _ = await open_incident(r)
     # A later BTC buy (journaled, fills visible): unlike a sell, nothing else defers it.

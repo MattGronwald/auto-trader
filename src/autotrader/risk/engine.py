@@ -46,12 +46,13 @@ every 60 s per row) names it. Only the sync loop's resolver pass turns a shortfa
 incident `fills_missing`, once `submitted_at + order_resolution_timeout_s` has passed
 (anchored on the journal, so a restart neither delays nor resets it). A read that fails is
 `failed`, never a shortfall; a non-final status never is. A held past-bound shortfall (its read
-was stamped, it is not final in the journal, and an earlier unsettled row on its symbol, the
-ledger's `_earlier_unsettled` rule, holds its update back, so the ledger never writes the
-incident) is read at most every `FILLS_MISSING_REREAD_S` after its last successful read, by both
-paths; a skipped read leaves it without an update, so it holds its symbol and stays an open row.
-A shortfall with nothing ahead of it is read every pass (a booking that raises keeps failing
-`check()`), so a row stops being held on the pass after the earlier row settles.
+was stamped, it is not final in the journal, and an earlier row on its symbol that this pass
+already leaves held, an open incident, a failed read, a candidate without a broker id or a held
+row, holds its update back, so the ledger never writes the incident) is read at most every
+`FILLS_MISSING_REREAD_S` after its last successful read, by both paths; a skipped read leaves it
+without an update, so it holds its symbol and stays an open row. A shortfall with no such row
+ahead of it is read every pass (a booking that raises keeps failing `check()`), so a row stops
+being held on the pass after the earlier row settles or gets an update.
 `check()` sees such a row only as an unsettled row: before the bound it reads it like any other,
 and it never reads an open `fills_missing` row (plan call 14), which blocks only its own
 symbol. The sync loop re-reads an
@@ -582,14 +583,13 @@ class RiskEngine:
         read here: each lands in `read.incidents` (its symbol stays held), and an open
         `fills_missing` row whose last read attempt is 30 s old (or unrecorded) is also due
         (`read.due_incidents`), which only `sync_orders` reads, last. A held past-bound
-        shortfall (stamped, not final in the journal, an earlier unsettled row on its symbol in
-        this snapshot) is read, in both paths, only once its stamp is 30 s old, and stamped
-        again only by a successful read (a failed one stays due); a skipped read is no update,
-        so the ledger holds its symbol. Any other stamped row is read every pass: one final in
-        the journal gets its incident on the next one (plan call 13), one whose booking raised
-        keeps failing `check()`.
-        A successful read of a row with a type (b) clock clears exactly the clock it
-        observed."""
+        shortfall (stamped, not final in the journal, behind an earlier row on its symbol that
+        this pass already leaves held) is read, in both paths, only once its stamp is 30 s
+        old, and stamped again only by a successful read (a failed one stays due); a skipped
+        read is no update, so the ledger holds its symbol. Any other stamped row is read every
+        pass: one final in the journal gets its incident on the next one (plan call 13), one
+        whose booking raised keeps failing `check()`. A successful read of a row with a type
+        (b) clock clears exactly the clock it observed."""
         now = self._clock()
         async with self._sessions() as session:
             rows = await repo.unsettled_orders(session)
@@ -605,13 +605,17 @@ class RiskEngine:
         }
         read = _Read()
         min_qty: dict[str, Decimal] = {}
-        ahead: set[str] = set()  # symbols of the unsettled rows before this one (id order)
+        # Symbols this pass already leaves held in the ledger (`apply_all`, id order): an
+        # earlier row on it is an open incident, got no update (a failed read, a type (a)
+        # candidate, a held row skipped here). A row that gets an update holds nothing here;
+        # one the ledger then defers, rejects or fails to book can't be known yet, so the rows
+        # behind it are read every pass (the safe side).
+        ahead: set[str] = set()
         for row in rows:
-            # The ledger's `_earlier_unsettled` rule, from this snapshot: an earlier unsettled
-            # row on the symbol is what holds a row's update back.
-            behind = (row.symbol or "") in ahead
-            ahead.add(row.symbol or "")
+            sym = row.symbol or ""
+            behind = sym in ahead
             if row.incident is not None:
+                ahead.add(sym)
                 read.incidents[row.id] = row.incident
                 last = self._fills_missing_read_at.get(row.id)
                 if row.id in open_missing and (
@@ -621,10 +625,11 @@ class RiskEngine:
                 continue
             last = self._fills_missing_read_at.get(row.id)
             # A held past-bound shortfall: stamped, not final in the journal, behind an earlier
-            # unsettled row on its symbol. Inside 30 s of its last successful read it is not
-            # read: no update, so the ledger holds its symbol and the row stays open.
+            # row this pass leaves held (`ahead`). Inside 30 s of its last successful read it is
+            # not read: no update, so the ledger holds its symbol and the row stays open.
             held = last is not None and behind and row.status not in FINAL
             if held and self._monotonic() - (last or 0.0) < FILLS_MISSING_REREAD_S:
+                ahead.add(sym)
                 continue
             broker_id = row.broker_order_id
             if broker_id is None:
@@ -633,21 +638,25 @@ class RiskEngine:
                         OrderUpdate(order_row_id=row.id, status=row.status, filled_qty=Decimal(0))
                     )
                 else:  # not locally final, no id (in practice pending / unknown): type (a)
+                    ahead.add(sym)
                     read.candidates.append((row, "a"))
                 continue
             try:
                 update = await self._read_order(row, broker_id, min_qty, deadline)
             except OrderNotFound:  # the broker no longer knows the id: type (b)
                 log.exception("risk.order_sync_failed", order_row=row.id)
+                ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
                 self._status_unknown.add(row.id)
+                ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
             except Exception:  # the order is known, the read failed: not resolution
                 log.exception("risk.order_sync_failed", order_row=row.id)
+                ahead.add(sym)
                 read.failed.append(row.id)
             else:
                 read.updates.append(update)

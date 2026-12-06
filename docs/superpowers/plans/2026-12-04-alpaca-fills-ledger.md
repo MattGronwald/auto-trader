@@ -755,8 +755,9 @@ violated (incl. a re-linked row with another broker id, and status `new`) writes
   *Note 2026-12-05 (implementation review, supersedes the two side effects above):* the
   reminder names `fills_missing` only for a row that is final in the journal (the ledger writes
   it on that pass), so it no longer names a row one pass early; and a past-bound shortfall's
-  stamp is kept while the row has no incident, so a held row (an earlier unsettled row on its
-  symbol) is read at most every 30 s after its last successful read (by `check()` too) instead
+  stamp is kept while the row has no incident, so a held row (behind an earlier row on its
+  symbol that the pass already leaves held: an open incident, a failed read, a candidate
+  without a broker id, or a held row) is read at most every 30 s after its last successful read (by `check()` too) instead
   of on every pass; an unheld one is read every pass (spec 6.1 note).
 - [ ] **Step 4: Run** `uv run pytest -q` plus the `risk/` coverage command — PASS, 100 %.
 - [ ] **Step 5: Commit** `feat(risk): fills_missing incident for final orders whose fills stay missing`.
