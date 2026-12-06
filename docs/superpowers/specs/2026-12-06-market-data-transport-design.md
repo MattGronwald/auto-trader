@@ -5,7 +5,11 @@ market-data transport and 1.6c-2 entry validation, 1.6c-1 first; approach A, our
 REST client; after the builder check, option (a): the trading transport resolves DNS on its
 own executor, revising D22 (6)), to be recorded as PLAN D24 in this spec's PR; this written
 spec is in review. Revised before review after a cold builder check (tick budget under
-`FEED_STALL_S`, the stream's DNS lookups, the isolation test's hostname).
+`FEED_STALL_S`, the stream's DNS lookups, the isolation test's hostname). Revised after a
+Fable review of PR #49 (2026-12-06, "approve with changes", owner go on all fixes): address
+iteration with a per-address share (I1), separate read and write resolver executors (I2), a
+5 s back-off after a failed data call and the shared rate budget as a 1.6d gate (I3), every
+lookup-stage exception is `ConnectError` (I4), and minor fixes. Marked "Fable".
 
 ## 1. Scope and intent
 
@@ -88,12 +92,20 @@ Read-only probe against `https://data.alpaca.markets/v1beta3` with the paper key
   truncates to microseconds (checked); a test pins that.
 - `limit` counts bars across all symbols of the request, not per symbol (a `limit=3` request
   for two symbols returned three BTC bars and a token). alpaca-py pages with `limit=10000`.
-- An unknown symbol is not an error: `{"quotes": {}}` with 200.
+- An unknown symbol is not an error: `{"quotes": {}}` / `{"bars": {}}` with 200. An empty
+  bars window (a future window, or an unknown symbol) is `{"bars": {}, "next_page_token":
+  null}` (second probe, 2026-12-06; Fable M3). A per-symbol `null` was never observed.
 - Every response carries `X-Request-ID` and `X-RateLimit-Limit: 200`. Whether the data API's
-  200/min is a budget separate from the trading API's is **not verified**; our market-data rate
-  is a few requests per minute (one verification per 5 m window, a refresh per stale symbol at
-  most once per `stale_alert_s`), so 1.6d's request-rate measurement records it as an
-  observation only.
+  200/min is a budget separate from the trading API's is **not verified**. In normal operation
+  the market-data rate is a few requests per minute (one verification per 5 m window, a
+  refresh per stale symbol at most once per `stale_alert_s`). **While the data API fails** the
+  feed retries the verification on every 1 s tick for up to `unverified_after` (60 s,
+  `feed.py` `_finalize_due`); alpaca-py's 3 x 3 s retry sleeps used to slow that down. The
+  back-off of 4.2 caps it at about 12 verification requests a minute plus at most one
+  `latest` per stale symbol every `stale_alert_s` (Fable I3). Whether the two APIs share one
+  200/min budget is a **1.6d gate**: answered (paper evidence or Alpaca's docs) before writes go
+  on, because a shared budget lets a failing data API push `POST /orders` into 429, which is
+  `unknown` under D22 (2).
 
 ## 4. Design
 
@@ -106,8 +118,10 @@ both use it):
 - Base URL `https://data.alpaca.markets/v1beta3`, `APCA-API-KEY-ID`/`APCA-API-SECRET-KEY`
   headers, GET only.
 - Its **own** `httpx.AsyncClient` and connection pool, never shared with the trading clients:
-  keep-alive, 2 connections (the feed issues at most one REST call at a time per caller; two
-  covers a refresh overlapping a verification).
+  2 connections. (The feed issues its REST calls one at a time from `feed.tick`, and the
+  backfill runs before the loops, so one would do; two leaves room for a test or a later
+  caller. Idle connections expire after httpx's 5 s keep-alive, so in practice every call
+  does DNS, TCP and TLS afresh; Fable nit.)
 - The same settings as trading: `TIMEOUT` (connect 3 / write 5 / read 5 / pool 2 s),
   `retries=0`, no redirects, `trust_env=False`, TLS verification on, no cookies, HTTP/1.1.
 - The same exception contract (`RequestNotSent` / `BrokerError`, type names only, `from
@@ -115,26 +129,54 @@ both use it):
   lines get `api="trading"`), so the two are told apart and 1.6d can count each.
 - The same `make_transport` / `ClosingBackend` as trading, but **without** the dedicated
   resolver below: its DNS lookups use the default executor, like the stream's.
+- **Logging a deadline expiry (Fable M1).** `_send` writes no line for a call cancelled in
+  flight. The data client therefore logs the expiry of its own deadline (4.2) itself:
+  `alpaca.http` at `warning` with `api="data"`, the path template, `error="DeadlineExceeded"`,
+  the deadline and the elapsed ms. A fast-failed call during the back-off (4.2) logs
+  `alpaca.data_backoff` at `info` once per back-off period and call, not per call.
 
 **Trading DNS on its own executor (option (a), revises D22 (6)).** `ClosingBackend` in the
 trading transport gains a resolver:
 
 - `connect_tcp(host, port, timeout, ...)` resolves `host` with `socket.getaddrinfo(host, port,
-  type=SOCK_STREAM)` on a dedicated `ThreadPoolExecutor` (4 workers, matching the write
-  client's 4 connections; thread name prefix `alpaca-trading-dns`), owned by `AlpacaHttp` and
-  shared by its read and write clients. An IP literal skips the lookup.
-- The lookup and the TCP connect together stay within the `timeout` httpcore passes (the
-  connect timeout, 3 s): a lookup that does not return in time, or fails, raises
-  `httpcore.ConnectTimeout` / `httpcore.ConnectError`, so the existing mapping makes it
-  `RequestNotSent`. That is correct: nothing was written. The hung lookup thread keeps
-  running; it can block at most these 4 threads, and then further lookups wait for a free one
-  and time out the same way (fail closed, nothing sent).
-- It then connects to the resolved addresses in the resolver's order through httpcore's
-  anyio backend, within what is left of `timeout`, and wraps the stream in `_ClosingStream`
-  as today. httpcore passes the origin host as `server_hostname` to `start_tls`, so SNI and
-  certificate verification still use the hostname.
-- `AlpacaHttp.aclose` shuts the executor down without waiting (`cancel_futures=True`) after
-  closing both clients.
+  type=SOCK_STREAM)` on a dedicated `ThreadPoolExecutor`. **The read and the write client each
+  have their own** (Fable I2): read 2 workers (`alpaca-trading-dns-read`), write 4 workers
+  (`alpaca-trading-dns-write`, matching its 4 connections). The read client's loops reconnect
+  constantly (5 s keep-alive, the sync, manage, snapshot and admission loops), so in a DNS
+  brownout they could otherwise hold every thread and an exit's lookup would queue behind them
+  and time out without ever running. Each `make_transport` call builds its own backend and
+  executor; `AlpacaHttp` owns both. An IP literal (`ipaddress.ip_address` parses it, a scoped
+  `%zone` included) skips the lookup.
+- **Lookup stage.** The lookup is bounded by the `timeout` httpcore passes (the connect
+  timeout, 3 s); with `timeout=None` it is bounded by 3 s all the same (`LOOKUP_CAP_S`).
+  **Every** exception from the lookup stage (`socket.gaierror`, `UnicodeError`, a
+  `RuntimeError` from submitting to an executor that a concurrent `aclose` shut down,
+  anything else) is raised as `httpcore.ConnectError`, a timeout as `httpcore.ConnectTimeout`,
+  each `from None` (Fable I4). httpx maps only httpcore's exception types, and an unmapped one
+  would land in `_send`'s generic branch as `BrokerError`, which for a submit means `unknown`.
+  `ConnectError`/`ConnectTimeout` make it `RequestNotSent`, which is correct: no socket
+  exists yet. `asyncio.CancelledError` propagates unchanged; the pending executor future is
+  cancelled with it. A hung lookup thread keeps running; it blocks at most its own client's
+  threads, after which further lookups wait for a free one and time out the same way (fail
+  closed, nothing sent).
+- **Address iteration (Fable I1).** The resolved addresses are de-duplicated and tried in the
+  resolver's order (`getaddrinfo` with `AF_UNSPEC` returns them sorted per RFC 6724). Address
+  *k* of *n* gets `remaining / (n - k)` seconds, so a blackholed first address (typically an
+  unreachable AAAA) cannot use up the whole budget. Each attempt goes through httpcore's anyio
+  backend `connect_tcp(ip, port, timeout=share)`; a `ConnectError` or `ConnectTimeout` moves on
+  to the next address, and only the last failure is raised (`ConnectTimeout` if every attempt
+  timed out, else `ConnectError`). The connected stream is wrapped in `_ClosingStream` as
+  today. This replaces anyio's Happy Eyeballs (staggered parallel attempts, 250 ms apart) for
+  the trading clients with a sequential version: slower to fall through than Happy Eyeballs,
+  but bounded and simple. httpcore passes the origin host as `server_hostname` to
+  `start_tls`, so SNI and certificate verification still use the hostname.
+- `AlpacaHttp.aclose` shuts both executors down without waiting (`cancel_futures=True`) in its
+  `finally` chain after closing the clients, so a failing client close still shuts them down.
+  **Process exit (Fable M2):** `ThreadPoolExecutor` workers are not daemon threads and are
+  joined at interpreter exit, so a lookup still hung at shutdown holds the process until the
+  shutdown watchdog ends it (`os._exit(70)`, `core/shutdown.py`). This is no worse than today
+  (the default executor's workers behave the same) and is accepted; the runbook's exit-code
+  entry names it. Tests that hang lookups must release them before the test ends.
 - The 1.6a `RequestNotSent` argument (docs/alpaca-notes.md, "Why a connect failure proves
   'not sent'") is re-checked for the new connect path and the doc section updated; the
   version pin test stays.
@@ -143,7 +185,7 @@ trading transport gains a resolver:
 
 Each public call runs under one total deadline (`asyncio.timeout`). On expiry the in-flight
 request is cancelled (httpx closes its connection) and the call raises
-`BrokerError("alpaca data <call> exceeded <n> s")` from `None`:
+`BrokerError("alpaca data <call> exceeded <n> s")` from `None` (logged as in 4.1):
 
 | Call | Deadline | Caller |
 |---|---|---|
@@ -158,13 +200,33 @@ and one tick can run the verification and then a refresh per symbol in turn (all
 stale together when the stream is quiet and REST hangs). The worst tick is therefore
 `8 + n x 6` s: 26 s for the three profile symbols, under `FEED_STALL_S` (30 s). A universe
 of four or more symbols breaks this bound; `check-config` does not enforce it, so the PLAN
-records it as a constraint to revisit when the universe grows (builder check, my call: lower
-deadlines rather than a budget around the refresh pass, which would change feed logic).
+records it as a constraint to revisit when the universe grows (builder check, author's
+call: lower deadlines rather than a budget around the refresh pass, which would change feed
+logic). **Margin (Fable M9):** the heartbeat age also includes the supervisor's up-to-1 s
+interval pause and the tick's own journal commits and publishes, so the real worst case is
+about 27 s plus DB time against 30 s. `FEED_STALL_S` only logs (`feed.tick.stalled`), so what
+the bound protects is a false stall warning, not a restart.
+
+**Back-off after a failure (Fable I3).** After a `history` or `latest` call fails (any
+`BrokerError`, the deadline included), further calls of the same kind (`history`; `latest`
+per symbol) fail fast with `BrokerError("alpaca data <call> backing off")` for 5 s
+(`DATA_BACKOFF_S`, on an injected monotonic clock) without sending a request. A success
+clears it. The backfill call is exempt (one call at startup). The feed is unchanged: its
+per-tick verification retry now meets the fast failure on 4 of every 5 ticks. The fast
+failure takes no time, so the tick budget below is unaffected.
 
 **Page cap.** `history` follows `next_page_token` with `limit=10000` per page and fails with
 `BrokerError` if a token remains after 10 pages; it never returns a partial history. The
 backfill window (G5: 50 × 4 h + one bucket, about 8.5 days) is at most about 36,700 bars for
 the three profile symbols, 4 pages.
+
+**Startup is less tolerant (Fable M8, behaviour change).** alpaca-py retried a 429/504 during
+the backfill; now a single one fails it, and the runtime then keeps admission closed until a
+restart (`runtime.py`, backfill failure path), as any backfill failure does today. Accepted
+under "no retries"; the runbook entry for a failed backfill says to restart. The page cap
+(100,000 bars) and the 60 s deadline are sized for the profile: about nine symbols, or a 1d
+trend timeframe, would exceed them and fail every backfill. The PLAN records this next to the
+`n <= 3` tick bound.
 
 `latest` issues its two requests one after the other inside the one deadline (as today); a
 failure of either fails the call, which the feed already handles (`feed.rest_refresh_failed`).
@@ -178,16 +240,22 @@ Structural checks in the client, value checks stay in the feed:
   call and request id.
 - A symbol key that was not requested: `BrokerError` (a bar under a wrong symbol would be
   persisted under it). A requested symbol missing from the map is fine (no data; `latest`
-  returns `None` for it, as today).
+  returns `None` for it, as today). A requested symbol mapped to `null` (never observed; today
+  `latest` treats any falsy value as "no data") is a `BrokerError` (Fable M3, author's call:
+  an unobserved shape fails closed).
 - A row that is not an object or lacks a required key (`t`, `o`, `h`, `l`, `c`, `v` for bars;
   `t`, `bp`, `ap` for quotes): `BrokerError`. Numbers must be JSON numbers (`int` or `float`,
-  never `bool` or string); `t` must be a string that parses as RFC 3339 with a UTC offset.
+  never `bool` or string); `t` must be a string that parses as RFC 3339 **and carries an
+  offset** (checked before `_ts`, which would read a naive string as local time; Fable M5).
   Finite, positive, `high >= low` and bid/ask order are **not** checked here: the feed's
   `_valid_bar` and `_accept_quote` already drop and log those (`feed.bar_rejected`,
   `feed.quote_rejected`), and a single bad bar must not fail a whole verification window.
 - A non-2xx: `BrokerError` with the status and request id; Alpaca's `message` only in the log
   line, sanitized (as for trading).
 - Messages never contain response values; offending values are logged only through `diag`.
+- Mapping a validated row to `Bar`/`Quote` can still raise `pydantic.ValidationError` (e.g.
+  an integer too large for a float); it is caught and raised as `BrokerError` from `None` too
+  (Fable M4), so goal 3 holds for every malformed body.
 
 Bars and quotes stay floats: they are indicator and liveness input, not money (`core/types.py`).
 
@@ -208,6 +276,9 @@ Unit, against `httpx.MockTransport` or loopback servers, never the real API:
 
 1. Shapes: the probe bodies of section 3 recorded as fixtures map to the same `Bar`/`Quote`
    values alpaca-py produced; a nanosecond quote timestamp parses (truncated to microseconds).
+1a. An empty window (`{"bars": {}, "next_page_token": null}`) gives `[]`; `{sym: null}`
+   raises `BrokerError`; a naive `t` raises `BrokerError`; a value that fails `Bar`
+   construction raises `BrokerError`.
 2. Pagination: tokens followed in order with `limit=10000`; a token left after 10 pages raises
    `BrokerError` and returns nothing.
 3. Validation: each case of 4.3 raises `BrokerError`; the message holds neither the key, the
@@ -220,32 +291,68 @@ Unit, against `httpx.MockTransport` or loopback servers, never the real API:
    (every worker blocked), a trading `AlpacaHttp.post` to a separate loopback server
    **addressed by hostname** (`localhost`: anyio skips `getaddrinfo` for an IP, so an IP
    would prove nothing) connects within the 3 s connect timeout and completes; its lookup
-   ran on an `alpaca-trading-dns` thread. The same test against today's transport fails
-   (shown once while writing the test).
+   ran on an `alpaca-trading-dns-write` thread. The same test against today's transport fails
+   (shown once while writing the test). Traps (Fable M10): the test uses the production
+   `make_transport` (the `transport=` hook would bypass the resolver); it pins the default
+   executor's size with `loop.set_default_executor` before filling it; on macOS `localhost`
+   can resolve to `::1` or `fe80::1%lo0` first while the loopback server binds `127.0.0.1`,
+   so the test relies on the address fallthrough of 4.1 (and asserts it), or stubs the
+   resolver's result to a fixed address list ending in `127.0.0.1`.
 6a. Trading resolver: a lookup that hangs past the connect timeout, and one that fails, each
-   raise `RequestNotSent`; with all 4 resolver threads hung, a further write also ends in
-   `RequestNotSent` within the connect timeout; an IP literal is not looked up; `aclose`
-   shuts the executor down.
-7. Logging: one `alpaca.http` line per data request with `api="data"`, none containing the
-   keys; trading lines carry `api="trading"`.
+   raise `RequestNotSent`; a lookup that raises `UnicodeError` and one submitted after the
+   executor was shut down each raise `RequestNotSent` (I4); with all write resolver threads
+   hung, a further write also ends in `RequestNotSent` within the connect timeout; with all
+   **read** resolver threads hung, a write still resolves and connects (I2); first address
+   dead (refused or blackholed), second live: connects within 3 s (I1); an IP literal is not
+   looked up; `aclose` shuts both executors down, also when a client close raises. Every hung
+   lookup is released before the test ends.
+6b. Back-off: after a failed `history`, the next calls within 5 s fail without a request and
+   one call after 5 s sends again; a success clears it; `latest` backs off per symbol; the
+   backfill call is exempt; `alpaca.data_backoff` is logged once per period.
+7. Logging: one `alpaca.http` line per data request with `api="data"`, including a
+   deadline expiry (M1), none containing the keys; trading lines carry `api="trading"`.
 8. `stop()` closes the data client even when the stream stop raises.
 9. The feed's backfill passes the 60 s deadline; its other calls use the default.
 
-Smoke (`-m smoke`, opt-in): the existing `tests/smoke/test_alpaca_data.py` runs unchanged
-against the new client; add one multi-page history read (small `limit` override in the test).
+Existing tests: `tests/unit/broker/test_alpaca_data.py` builds the source with a fake
+alpaca-py historical client; it is rewritten against the new constructor (Fable M7). The
+`BarSource` fakes in `tests/unit/core/test_feed.py`, `tests/unit/core/test_runtime.py` and
+`tests/integration/test_scanner_feed.py` gain the `history` keyword.
+
+Smoke (`-m smoke`, opt-in): `tests/smoke/test_alpaca_data.py` keeps its assertions, but its
+fixture yields the source and calls `stop()` afterwards: an unclosed client fails the run
+under `filterwarnings = error` (Fable M6). Add one multi-page history read (small `limit`
+override in the test).
 
 ## 6. Docs aligned in the implementation PR
 
-- `docs/alpaca-notes.md`: "Why a connect failure proves 'not sent'" (the new connect path),
-  "Trading transport" (says alpaca-py stays for market data until
-  1.6c), "Market data" (REST shapes, the v1beta3 endpoints, nanosecond quote times, the
-  limit-across-symbols and empty-map facts, rate-limit header), the `api` log field.
-- `broker/alpaca_data.py` module docstring and the `_call` docstring's claims;
-  `broker/alpaca_http.py` docstring ("trading-API transport" becomes both; `ClosingBackend`'s
-  "Resolves nothing itself: DNS and TCP stay with `httpcore.AnyIOBackend`" is falsified).
+- `docs/alpaca-notes.md`:
+  - "Why a connect failure proves 'not sent'": the new connect path; fact 1 (`ConnectError` /
+    `ConnectTimeout` "raised only by the exception maps in `httpcore/_backends/anyio.py`", "no
+    other raise site": our backend now raises them too), the condition "the anyio backend:
+    `ClosingBackend` delegates", and the re-check list.
+  - "Trading transport": "alpaca-py stays for market data only (until WP 1.6c)" and "no
+    retries and no threads" (it now has resolver threads); the `api` log field.
+  - "Market data (2026-10-11)" is a dated section: add a new dated entry (2026-12-06: the
+    v1beta3 endpoints, nanosecond quote times, limit across symbols, empty maps, rate-limit
+    header, the unverified shared budget) instead of rewriting it.
+- `broker/alpaca_data.py`: module docstring ("REST (`raw_data=True`)", alpaca-py for REST) and
+  `_call`'s docstring.
+- `broker/alpaca_http.py`: module docstring ("trading-API transport" becomes both; the
+  conditions list of the `RequestNotSent` argument), `ClosingBackend`'s "Resolves nothing
+  itself: DNS and TCP stay with `httpcore.AnyIOBackend`", `connect_unix_socket`'s "the trading
+  API is reached over TCP only", `AlpacaHttp`'s "The two trading-API clients".
+- `broker/alpaca.py` module docstring: "no worker threads".
+- `tests/unit/broker/test_alpaca_http.py`: the version pin test's message on raise sites.
+- `docs/runbook.md`: the `alpaca.http` section ("Every trading-API call ... writes one
+  `alpaca.http` line") gains the `api` field, the data lines, the deadline-expiry line and
+  `alpaca.data_backoff`; the backfill-failure entry notes that one 429/504 now fails it (M8);
+  the exit-code entry names a hung lookup at shutdown (M2).
 - `core/feed.py` docstring if it names the REST client.
 - PLAN: 1.6 row (1.6c split into 1.6c-1 and 1.6c-2; the 1.6d precondition now names 1.6c-1;
-  the universe-size bound of 4.2), D24 (it supersedes D22 (6); D22 itself is not rewritten),
+  the universe-size bound of 4.2 and the backfill's profile bound; the shared-budget gate for
+  1.6d), D24 (it supersedes D22 (6) and D22 (9)'s "resolves nothing"; D22 itself is not
+  rewritten),
   state line. CLAUDE.md only if a command or rule changes (none expected).
 - `rg` the touched concepts for stale absolutes: `alpaca-py`, `to_thread`, `default executor`,
   `market data`, `1.6c`, `getaddrinfo`, `DNS`.
@@ -258,11 +365,14 @@ pattern in its transport tests).
 
 ## 8. Calls made in this spec (for the owner's review)
 
-1. Trading resolver details (4.1): 4 threads, lookup inside the 3 s connect timeout, a
-   lookup failure or timeout is `RequestNotSent`. (The decision itself, option (a), is the
-   owner's.)
+1. Trading resolver details (4.1): read 2 / write 4 threads, lookup inside the 3 s connect
+   timeout (3 s cap without one), every lookup-stage exception is `RequestNotSent`, sequential
+   address iteration with an equal share per remaining address. (Option (a) and the Fable
+   fixes I1, I2, I4 are the owner's go.)
 2. Deadlines 8 s (verification) and 6 s (`latest`) in-loop, sized so a worst-case tick fits
    under `FEED_STALL_S`, and 60 s for the backfill; page cap 10 × 10,000 bars (4.2).
 3. Structural validation in the client, value validation left to the feed (4.3), so one bad
    bar still drops alone instead of failing a verification window.
 4. 2 data connections; `api` field on every `alpaca.http` line.
+5. Back-off 5 s after a failed data call (I3, owner's go), backfill exempt.
+6. A per-symbol `null` fails closed (M3); a shutdown held by a hung lookup is accepted (M2).
