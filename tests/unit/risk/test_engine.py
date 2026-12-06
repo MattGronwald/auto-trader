@@ -1660,7 +1660,9 @@ async def test_a_partially_filled_entry_reserves_only_its_remainder(
 class HiddenFillsBroker(SimBroker):
     """Reports the order final but none of its executions yet (visibility lag)."""
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
+    async def order_fills(
+        self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
+    ) -> list[Fill]:
         return []
 
 
@@ -1812,7 +1814,9 @@ class OverfilledEthBroker(SimBroker):
             order_id=order_id, status="filled", filled_qty=D("2"), avg_fill_price=D("10")
         )
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
+    async def order_fills(
+        self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
+    ) -> list[Fill]:
         if order_id != "eth-1":
             return await super().order_fills(order_id)
         return [
@@ -1919,6 +1923,37 @@ async def test_sync_orders_reads_every_unsettled_row_once(
     second = await engine.sync_orders()
     filled = {u.order_row_id: u for u in second.updates}
     assert len(filled[1].fills) == 1 and len(filled[same_symbol].fills) == 1
+
+
+async def test_sync_updates_carry_the_fee_schedule(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    engine = make_engine_(sim, sessions, gate)
+    await engine.check(intent(cycle_id))  # row 1: acked "new"
+    async with sessions() as s:
+        never = await repo.insert_order(
+            s,
+            cycle_id=None,
+            client_order_id=None,
+            symbol=BTC,
+            mode="paper",
+            type_="market",
+            side="buy",
+            qty=D("0.01"),
+            limit_price=None,
+            stop_price=None,
+            tp_price=None,
+            status="not_submitted",
+            now=NOW,
+        )
+    sim.process_bar(five(30))  # row 1 fills: its update carries fills too
+
+    result = await engine.sync_orders()
+
+    by_row = {u.order_row_id: u for u in result.updates}
+    assert len(by_row[1].fills) == 1
+    assert by_row[1].fees == sim.fee_schedule()
+    assert by_row[never.id].fees is None  # a local final: no broker read
 
 
 class DustBroker(SimBroker):

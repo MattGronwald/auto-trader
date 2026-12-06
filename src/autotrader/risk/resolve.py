@@ -19,6 +19,7 @@ IncidentReason = Literal[
     "lookup_failed",
     "lookup_inconsistent",
     "unknown_status",
+    "fills_missing",  # a final order whose fills stay missing (WP 1.6b spec 6.1)
 ]
 
 # The broker's creation time may trail our submit stamp by clock skew; older than this

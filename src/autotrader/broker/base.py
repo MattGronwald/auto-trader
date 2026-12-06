@@ -6,7 +6,8 @@ Only the Risk Engine holds a `Broker` (SPEC §0.1). All money and quantities are
 client-side by the Position Manager.
 """
 
-from decimal import Decimal
+from datetime import datetime
+from decimal import ROUND_CEILING, Decimal
 from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
@@ -18,6 +19,11 @@ TimeInForce = Literal["gtc", "ioc"]
 # order can end canceled or rejected with filled_qty > 0 (PLAN 3.2 item 3).
 OrderState = Literal["new", "partially_filled", "filled", "canceled", "rejected"]
 Mode = Literal["paper", "live"]
+FeeAsset = Literal["base", "quote"]
+
+# Alpaca posts a coin fee to 9 decimals (probe 2026-12); the base-fee rounding step.
+COIN_FEE_QUANTUM = Decimal("1e-9")
+_USD_FEE_QUANTUM = Decimal("0.01")
 
 
 class _Frozen(BaseModel):
@@ -84,8 +90,10 @@ class Fill(_Frozen):
     qty: Dec
     price: Dec
     fee: Dec
-    fee_asset: Literal["base", "quote"]
+    fee_asset: FeeAsset
     ts: AwareDatetime
+    # True when the fee is our estimate (`estimate_fee`), not a posted broker figure.
+    fee_estimated: bool = False
 
 
 class Position(_Frozen):
@@ -128,7 +136,29 @@ class FeeSchedule(_Frozen):
     # coin received, so the position is smaller than the fill. "quote": charged in USD on
     # top of the fill value. SimBroker models both (WP 1.R2). Sells always pay in the quote
     # currency. Sizing and expectancy (D16) use the matching cash-flow equation.
-    buy_fee_asset: Literal["base", "quote"]
+    buy_fee_asset: FeeAsset
+    # Step the broker posts a coin fee in (Alpaca: 1e-9); None when the venue has none (sim).
+    coin_fee_quantum: Dec | None = Field(default=None, gt=0)
+
+
+def estimate_fee(
+    side: Side, qty: Decimal, price: Decimal, fees: FeeSchedule
+) -> tuple[Decimal, FeeAsset]:
+    """Our estimate of one fill's fee: always the taker rate, rounded up (ROUND_CEILING).
+
+    A buy with `buy_fee_asset == "base"` pays `qty * taker_bps / 10_000` in the coin,
+    rounded up to `COIN_FEE_QUANTUM`; every other case pays
+    `qty * price * taker_bps / 10_000` in USD, rounded up to a cent. Rounding per fill
+    bounds the per-order fee: per_order <= sum(per_fill) < per_order + n_fills * quantum
+    (spec 3.2). A base fee rounds to the constant `COIN_FEE_QUANTUM`, not
+    `fees.coin_fee_quantum`: only Alpaca's schedule and the synthetic sell call this, and
+    Alpaca's quantum is that constant.
+    """
+    if side == "buy" and fees.buy_fee_asset == "base":
+        fee = qty * fees.taker_bps / 10_000
+        return fee.quantize(COIN_FEE_QUANTUM, rounding=ROUND_CEILING), "base"
+    fee = qty * price * fees.taker_bps / 10_000
+    return fee.quantize(_USD_FEE_QUANTUM, rounding=ROUND_CEILING), "quote"
 
 
 class AssetRules(_Frozen):
@@ -145,8 +175,7 @@ class BrokerError(Exception):
 
 
 class OrderMethodsUnavailable(BrokerError):
-    """The adapter refuses order writes (Alpaca until WP 1.6d) or cannot serve the call
-    yet (`order_fills` until WP 1.6b).
+    """The adapter refuses order writes (Alpaca until WP 1.6d).
 
     Nothing was sent, so callers record `not_submitted` (D18 decision 10)."""
 
@@ -196,7 +225,9 @@ class Broker(Protocol):
     async def cancel_order(self, order_id: str) -> None: ...
     async def get_order(self, order_id: str) -> OrderStatus: ...
     async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrderView | None: ...
-    async def order_fills(self, order_id: str) -> list[Fill]: ...
+    async def order_fills(
+        self, order_id: str, *, since: datetime, filled_qty: Decimal
+    ) -> list[Fill]: ...
     def can_place_orders(self) -> bool: ...
     def mode(self) -> Mode: ...
     def fee_schedule(self) -> FeeSchedule: ...

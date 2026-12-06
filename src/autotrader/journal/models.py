@@ -149,6 +149,10 @@ class Order(Base):
     incident_at: Mapped[datetime | None]
     resolve_since: Mapped[datetime | None]
     excess_external: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # WP 1.6b (spec 2026-12-04-alpaca-fills-ledger-design.md 6.2): an operator
+    # (`repair fills-missing`) authorised booking the sell's missing fills from its order
+    # status; the ledger books one synthetic fill for the shortfall.
+    fills_override: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class Fill(Base):
@@ -173,6 +177,8 @@ class Fill(Base):
     # WP 1.5d-2: the part of a sell fill that came from a broker holding without a journal
     # position (excess_external orders); 0 for every other fill.
     external_qty: Mapped[Decimal] = mapped_column(default=Decimal(0), server_default="0")
+    # WP 1.6b: the fee was estimated (rounded-up fee rule), not reported by the broker.
+    fee_estimated: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class Position(Base):
@@ -210,6 +216,8 @@ class Position(Base):
     trail_stop: Mapped[Decimal | None]
     exit_trigger: Mapped[str | None] = mapped_column(String(16))
     exit_triggered_at: Mapped[datetime | None]
+    # WP 1.6b: the sell excess this position's own coin-fee rounding allowance absorbed.
+    fee_rounding_qty: Mapped[Decimal] = mapped_column(default=Decimal(0), server_default="0")
 
 
 class SymbolDust(Base):
@@ -221,6 +229,8 @@ class SymbolDust(Base):
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
     qty: Mapped[Decimal]
     updated_at: Mapped[datetime]
+    # WP 1.6b: rounding allowance carried with the dust (see Position.fee_rounding_qty).
+    rounding_allowance: Mapped[Decimal] = mapped_column(default=Decimal(0), server_default="0")
 
 
 class BarRow(Base):

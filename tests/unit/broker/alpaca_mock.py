@@ -17,6 +17,7 @@ import httpx
 
 from autotrader.broker.base import BrokerOrder
 
+FILLS_PROBE = Path(__file__).parents[2] / "fixtures" / "alpaca" / "fills_probe_20261204.json"
 KEY, SECRET = "KEYID-not-a-real-key-7", "SECRET-not-a-real-secret-9"
 PROBES = Path(__file__).parents[2] / "fixtures" / "alpaca" / "order_probes_20261112.json"
 _LOG: dict[str, list[dict[str, Any]]] = {
@@ -37,6 +38,12 @@ ACCOUNT: dict[str, Any] = {
 def probe(step: str, *, run: str = "round1", n: int = 0) -> dict[str, Any]:
     """The n-th logged entry for `step` in probe run `run`."""
     return [entry for entry in _LOG[run] if entry["step"] == step][n]
+
+
+def fills_probe() -> dict[str, Any]:
+    """The WP 1.6b read-only probe (paper, 2026-12-04): FILL activities by order id etc."""
+    data: dict[str, Any] = json.loads(FILLS_PROBE.read_text())
+    return data
 
 
 def order_from(body: dict[str, str]) -> BrokerOrder:

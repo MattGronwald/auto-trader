@@ -290,8 +290,15 @@ class SimBroker:
             reason=o.reason,
         )
 
-    async def order_fills(self, order_id: str) -> list[Fill]:
+    async def order_fills(
+        self,
+        order_id: str,
+        *,
+        since: datetime | None = None,
+        filled_qty: Decimal | None = None,
+    ) -> list[Fill]:
         """Every execution of `order_id` so far, oldest first (the WP 1.5b pull path).
+        `since` and `filled_qty` are the Alpaca read's hints; the sim ignores both.
         Unknown ids raise `OrderNotFound`, like `get_order`."""
         self._get(order_id)
         return [f for f in self._fill_log.values() if f.order_id == order_id]

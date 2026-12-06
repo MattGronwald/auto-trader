@@ -7,18 +7,35 @@ Requirements live in `SPEC.md`, delivery status in `PLAN.md`.
 The examples assume the default `config.yaml` (journal `data/autotrader.db`, SQLite). Run SQL with
 `sqlite3 data/autotrader.db`. Never delete journal rows; change only the columns a procedure names.
 
-## Current limits (WP 1.6a)
+## Current limits (WP 1.6b)
 
 - `run core` connects `AlpacaBroker`, which cannot place orders until WP 1.6d: its order writes
   (submit, cancel) raise `OrderMethodsUnavailable` and `can_place_orders()` is false. Single-order
-  reads and the client-id lookup work since WP 1.6a; `order_fills` waits for 1.6b. Until then
-  a linked or read order with a fill the row has not booked yet cannot settle: the sync pass
-  reads executions whenever the broker reports more filled than the row has booked, so such a
-  row fails every pass (`risk.order_sync_failed`, `OrderMethodsUnavailable`) and stays unsettled
-  (see "Resolving an order incident", step 3). The Position Manager still
+  reads and the client-id lookup work since WP 1.6a, and since WP 1.6b `order_fills` reads an
+  order's executions from Alpaca's `FILL` activities, so a linked order with fills books and
+  settles like a SimBroker order. The Position Manager still
   evaluates and latches triggers (`positions.exit_triggered`) and logs
   `positions.broker_cannot_trade` once, but sends no exits and no cancels. A flatten stays pending
   with `reason: "broker cannot place orders"`.
+- An Alpaca fill carries no fee, so its fee is our estimate from the account's fee tier (read at
+  `connect()`), always the taker rate, rounded **up** per fill: a buy's coin fee to 1e-9 BTC, a
+  sell's USD fee to a cent (`fills.fee_estimated` true). The estimate is never below Alpaca's
+  charge, so the broker may hold slightly more coins than the journal (at most 1e-9 per booked
+  buy fill); a sell of that residue is booked as coin-fee rounding (`ledger.fee_rounding`, see
+  "Log lines to act on"). Reconciling estimates with the posted `CFEE` activities is WP 3.1. A
+  fee-tier change during a run (30-day volume, a fee change) is outside that bound: a lower real
+  rate shows as an `oversell` anomaly, a higher one as `holdings short` (both fail closed).
+  Restart the core so later fills use the new tier (`crypto_tier` is read only at `connect()`),
+  then handle the symptom as its section says.
+- Fills that Alpaca does not show for a final order become the self-clearing incident
+  `fills_missing` after 80 s (see "Missing fills (`fills_missing`)"). A sell row whose fills
+  never appear is settled from the order status with `autotrader repair fills-missing`; a buy
+  row has no repair (see "A buy order whose fills are missing").
+- A linked row whose `order_fills` fails deterministically (a malformed activity of our own
+  order, more than 1,000 fills) fails every sync pass like a malformed `get_order` (see "A linked
+  order whose read keeps failing"); a bounded path is a precondition of WP 1.6d. A hanging
+  `order_fills` of an ordinary linked row can still use up an entry's I/O budget (10 s), as a
+  hanging `get_order` can (WP 1.6d item).
 - With `SimBroker` the Cycle Runner places entries once admission opens; with `AlpacaBroker`
   admission stays disabled until WP 1.6d (`cycle.admission_disabled`, reason `broker cannot place
   orders`), so `run core` places no entries there. The rejection reasons in "Entries rejected"
@@ -53,7 +70,8 @@ loop, `admission.ready` (every second), opens admission, once and for good, when
 3. A Position Manager step that started after that observation evaluated every open position
    (`evaluated` or `latched`; none open also counts).
 4. The holdings check passed: for every symbol with an open journal position or a dust balance,
-   journal qty + dust is at most the broker's total qty. A larger broker holding is fine.
+   journal qty + dust is at most the broker's total qty. A larger broker holding is fine (with
+   Alpaca the broker normally holds up to 1e-9 per booked buy fill more, the coin-fee rounding).
    It runs only until admission opens; the cash check keeps running every 60 s regardless.
 
 Open admission logs `cycle.admission_open` (info). If it is still closed 3 x the snapshot interval
@@ -93,7 +111,8 @@ exit. Check `mode` against `ALPACA_PAPER` in `.env`; nothing runs until they agr
   generation moved. The line then names `unsettled order rows` instead of a holdings cause. A
   discard on a moved generation with nothing left unsettled (an order settled during the check)
   carries the same label for one tick. A row that settles clears it on the next tick. A resolver incident stays until `autotrader repair` settles it (see "Resolving an
-  order incident"; stop the core, repair, restart).
+  order incident"; stop the core, repair, restart), except `fills_missing`, which settles and
+  clears itself once Alpaca shows the fills (see "Missing fills (`fills_missing`)").
 - **`positions not evaluated`** (`positions` lists each position with `no_bid` or `failed`):
   - `no_bid`: no trusted bid for a held symbol. If the feed is down or stale, wait for it to
     return. A symbol outside the profile's universe is never quoted; `admission.unquoted_holdings`
@@ -174,6 +193,14 @@ The snapshot step of `run core` runs the ledger cash check against the Alpaca pa
 60 s. A discrepancy commits the manual pause and a `CashDiscrepancy` event, and re-baselines in
 the same unit, so the next check compares from the new level.
 
+The check tolerates `max(0.02, 0.02 x n_fills)` USD (WP 1.6b, was 1 cent per fill), `n_fills`
+being the fills booked since the baseline: one cent per fill for Alpaca rounding each leg's
+amount to cents, one for our sell fee estimate, rounded up per fill while Alpaca may charge one
+rounded fee per order. A larger difference is a discrepancy. One case is expected: after `repair
+fills-missing` the synthetic sell fill's estimated fee can differ from what Alpaca charged on
+the real fills by a few cents, so one `CashDiscrepancy` right after the row settles is possible
+(see "A sell order whose fills are missing").
+
 1. Read the event: `SELECT ts, payload FROM events WHERE type = 'CashDiscrepancy' ORDER BY id;`
    (`expected`, `actual`, `diff`, `n_fills`, `baseline_ts`).
 2. Explain the change (a manual transfer or trade, a fee posted outside the fills, a missed fill)
@@ -190,9 +217,42 @@ the same unit, so the next check compares from the new level.
   repeats at the 13th failure and every 10th after (23rd, 33rd, ...) while the cancel keeps failing.
 - `ledger.cash_check_failed`: a stage of the cash step raised (`stage` field); entries stay
   rejected with `cash reconciliation failed` until a check completes.
+- `ledger.fee_rounding` (info: `position_id`, `own`, `carried`, `bound`): a sell fill went beyond
+  the position's open qty and its carried dust, and the excess was booked as Alpaca coin-fee
+  rounding instead of an `oversell`. `own` is what the position's own allowance absorbed
+  (persisted in `positions.fee_rounding_qty`), `carried` what came from the symbol's carried
+  allowance (`symbol_dust.rounding_allowance`), `bound` the position's whole own allowance
+  (1e-9 x its booked buy fills with a coin fee). Expected whenever Alpaca charged a buy's coin
+  fee below our per-fill estimate (e.g. one rounding for a multi-fill order); nothing to do. A sell beyond dust and both allowances is still `oversell` (see "Manual coins in a traded
+  symbol").
+- `risk.fills_pending` (warning, at most every 60 s per row: `order_row`, `broker_order_id`,
+  `filled_qty`, `seen_qty`): a final order reports more filled (`filled_qty`) than the fills
+  Alpaca returned plus those already booked (`seen_qty`). A short visibility lag clears on a
+  later read by itself. 80 s after the row's `submitted_at` the sync loop turns it into the
+  incident `fills_missing` (see "Missing fills (`fills_missing`)").
 - `core.watchdog_late_start` (stderr JSON): the shutdown watchdog was armed without having been
   started up front, so it started its thread inside the stop path (signal-safety risk). It still
   guards the stop; report it as a bug.
+
+### Ledger anomaly `invalid_fill`
+
+`ledger.anomaly` with kind `invalid_fill` (WP 1.6b): the broker reported a fill that cannot
+belong to its order row or is impossible in itself. The ledger checks every fill of an update
+before booking any: its `order_id` must equal the row's `broker_order_id` exactly, its symbol
+and side the row's, `qty > 0`, `price > 0`, `fee >= 0`, and a coin fee at most the fill's qty.
+The `detail` names the fill id and the rule (e.g. `fill <id>: side buy != sell`); for a row
+flagged by `repair fills-missing` it can also name the synthetic fill (`override:<broker id>`,
+e.g. a non-positive price from Alpaca's `avg_fill_price`). Nothing of the update is booked, the
+manual pause is set and the row stays unsettled; every later pass re-checks it and re-pauses
+after a resume while it persists.
+
+1. Read the event: `SELECT ts, payload FROM events WHERE type = 'LedgerAnomaly' ORDER BY id;`.
+2. Look the order and its activities up at Alpaca (dashboard, or the `alpaca.http` request id).
+   If the row's `broker_order_id` was set by hand (SQL) and names the wrong order, stop the core
+   and correct it as in "Resolving an order incident", step 5.
+3. Otherwise it is a broker data contradiction: there is no repair command. Keep the pause and
+   escalate (owner; Alpaca support with the request id). Do not edit fills or the row by SQL to
+   get past it.
 
 ## Resuming after a pause
 
@@ -314,8 +374,7 @@ A row without a client id of this journal becomes a `no_ownership_proof` inciden
 lookup, no bound). Otherwise it looks the order up by client id. For (a), a match on symbol, side,
 qty, order type, limit price, time in force (the one our own submits use for that type) and
 creation time (no earlier than 5 minutes before `submitted_at`) links the row (`risk.order_resolved`, `OrderResolved`
-event; the next read books its fills and settles it; on `AlpacaBroker` before WP 1.6b only
-when there is no unbooked fill, see "Current limits"). For (b), a match links nothing: the row
+event; the next read books its fills and settles it). For (b), a match links nothing: the row
 keeps its clock and becomes `lookup_inconsistent` at the bound. A zero match or a failed lookup
 waits: the bound is 80 s from `submitted_at`
 for (a), or from the first `OrderNotFound` / `UnknownOrderStatus` (persisted as `resolve_since`, restart-safe) for (b).
@@ -333,6 +392,11 @@ check completes (see "Entries rejected"). Symptoms you may also see:
 The resolver never sets `not_submitted`: a lookup that finds nothing is no proof that an order
 can never be accepted or become visible (PLAN.md section 3.2 item 4).
 
+The same resolver pass also raises a third kind of incident, `fills_missing` (WP 1.6b): a linked
+order the broker reports final with more filled than Alpaca shows fills for, 80 s after
+`submitted_at`. Unlike the others it needs no lookup and clears itself; see "Missing fills
+(`fills_missing`)".
+
 | Incident reason | Meaning | Repair |
 |---|---|---|
 | `no_ownership_proof` | The row has no client id of this journal (NULL or legacy form), so no lookup was made. A (b) row (it has a broker id, e.g. an exit sent without a client id) gets this reason on its first `OrderNotFound` or unmapped-status read, without the 80 s window; `risk.order_status_unknown` before it shows that an unmapped status was the cause (a known gap until WP 1.6d, PLAN 1.6 row). | Manual procedure below. If the cause was an unmapped status, bring the order to a final state at the broker first: the hand-written link only holds once the status is mapped, otherwise the next read raises the incident again. |
@@ -340,6 +404,7 @@ can never be accepted or become visible (PLAN.md section 3.2 item 4).
 | `not_found` | Zero match until the bound. The order may still exist. | Investigate at the broker, then `repair link` (found) or `repair not-submitted` (authoritative evidence). |
 | `lookup_failed` | The lookups raised until the bound (or the budget ran out), so nothing was learned. | Same as `not_found`. |
 | `lookup_inconsistent` | (b) only: `get_order` says not found while the client-id lookup finds the order, until the bound. | `repair link` with the broker id the lookup reports. |
+| `fills_missing` | A final order whose fills Alpaca does not show (WP 1.6b), 80 s after `submitted_at`. The order exists and is linked. | None needed if the fills appear: the row books and clears itself. Sell: `repair fills-missing` once the order and its activities are checked. Buy: no repair, see "A buy order whose fills are missing". `repair link` and `repair not-submitted` refuse it; `repair oversell` accepts it after an `oversell` anomaly. |
 | `unknown_status` | (a) or (b): the broker reported an order status we do not map (`held`, `suspended`, `replaced`, ...; the log line `risk.order_status_unknown` names the status): the order exists but we cannot book it. (a): a client-id lookup met the status during the resolution window; this happens e.g. when the submit ack itself carried the status (`alpaca.ack_status_unknown` names the broker order id). (b): a direct read met it. Either way the evidence is kept in memory for the window, and any inconclusive outcome at the bound (`not_found`, `lookup_failed`, `lookup_inconsistent`) of such a row is recorded as this reason. `no_ownership_proof` and `client_id_mismatch` still win. | Recovery below: bring the order to a final state at the broker, then `repair link`. Never `repair not-submitted` (it refuses this reason). |
 
 The reason is not always the result of a final lookup. A row past its bound whose lookup the
@@ -351,8 +416,10 @@ was none (e.g. the first pass after a restart). So with many unsettled rows or a
 
 An open incident keeps the row's reservation and blocks flat. The ledger books nothing on the
 incident row itself, even fills the broker reported before the incident was written
-(`ledger.exit_deferred` names the row), and it holds back every later booking on its symbol
-until repaired, the fills of a later exit included: the broker may have
+(`ledger.exit_deferred` names the row), except on a `fills_missing` row, which books the fills
+its re-reads bring and clears itself when they settle it. Every open incident, `fills_missing`
+included, holds back every later booking on its symbol until repaired (or, for `fills_missing`,
+until the pass after it cleared), the fills of a later exit included: the broker may have
 sold while the journal position stays open and the cash check reports `skipped`. This is
 deliberate (booking a later exit before an unresolved earlier order gives anomalies or a wrong
 P&L). It books nothing wrong.
@@ -366,12 +433,15 @@ running` (exit 1) otherwise.
 uv run autotrader repair link <order_row> <broker_order_id> --evidence "..."
 uv run autotrader repair not-submitted <order_row> --evidence "..."
 uv run autotrader repair oversell <order_row> --evidence "..."
+uv run autotrader repair fills-missing <order_row> --evidence "..."
 ```
 
 All take `--evidence TEXT` (required: what you checked and when), `--yes` (skip the confirmation)
 and `--config/-c`. Each prints the row before and after, asks to confirm, then writes the row
 change and an `OperatorRepair` event (`action`, `order_row_id`, `before`, `after`, `evidence`,
-`operator`, and for `link` `broker_view`: the broker order that proved the match) in one unit.
+`operator`, and `broker_view`: for `link` the broker order that proved the match, for
+`fills-missing` the order status it read, `order_id`, `status`, `filled_qty`, `avg_fill_price`)
+in one unit.
 Exit 0 done, 1 refused (reason printed), 2 usage. A repair never resumes the manual pause and
 never migrates: it refuses a journal path that does not exist (`no journal at <path>`, check
 `--config`) and a journal whose schema is not at head (run `autotrader db upgrade` first).
@@ -401,14 +471,9 @@ never migrates: it refuses a journal path that does not exist (`no journal at <p
    `broker order is not final: <status>` otherwise (see "Recovering an `unknown_status` incident"). It refuses lookup misses, mismatches (the
    differences are printed) and rows without ownership proof; there is no `--force`. It writes
    `broker_order_id` and clears the incident fields. On `AlpacaBroker` it works since WP 1.6a
-   (reads only; no order is written). **Until WP 1.6b, linking settles only orders with no fill
-   left to book:** the next sync pass reads the order's executions whenever the broker reports
-   more filled than the row has booked, and `AlpacaBroker.order_fills` raises until 1.6b. So a
-   linked order that filled, or a partially filled order that ended `canceled`, fails every sync
-   pass (`risk.order_sync_failed`) and stays unsettled, holding back its symbol and flatten. In 1.6a
-   only a final order with nothing filled beyond the row's booked qty (e.g. `canceled` or
-   `rejected` with zero fill) settles after the link. Keep the manual pause in place until 1.6b
-   can reconcile the fills (the link still records the broker id and your evidence).
+   (reads only; no order is written). The next sync pass reads the order and its fills (WP 1.6b)
+   and settles the row. If Alpaca shows fewer fills than the order's `filled_qty`, the row
+   becomes `fills_missing` 80 s after `submitted_at` (see "Missing fills (`fills_missing`)").
 4. **Not found, with authoritative evidence:** `repair not-submitted <row>`, only for an unsettled
    `pending`/`unknown` row without a broker id. It refuses an `unknown_status` or a
    `client_id_mismatch` incident: each reason is positive evidence the order exists (see
@@ -437,8 +502,7 @@ never migrates: it refuses a journal path that does not exist (`no journal at <p
    evidence (broker order id, what matched, who, when) in your ticket or operator notes.
    (`not_submitted` for such a row is `repair not-submitted`, same evidence rule as step 4.)
 6. Start the core again. Confirm the row settles (`settled_at` set) and the incident reminders
-   stop. On `AlpacaBroker` before WP 1.6b a linked row with an unbooked fill does not settle
-   (step 3): it fails every sync pass instead; keep the pause until 1.6b. A row left unrepaired keeps reminding every 60 s and holding back its symbol; that is
+   stop. A row left unrepaired keeps reminding every 60 s and holding back its symbol; that is
    expected. Resume the manual pause only after this (see "Resuming after a pause").
 
 Undoing `repair not-submitted` is manual and only safe with the core stopped, when the mark was
@@ -481,14 +545,156 @@ non-final order:
    row the id the broker shows for its client order id). It refuses while the order is not final
    (`broker order is not final: <status>`). Do not use it to get past that; the check keeps a row
    from being linked while the order can still move.
-5. Start the core: the ledger books the row's fills from the final state on the next pass. On
-   `AlpacaBroker` before WP 1.6b that holds only for an order with no fill left to book (e.g.
-   `canceled` with zero fill); a filled or partially filled one fails every sync pass and stays
-   unsettled until 1.6b can read its fills ("Resolving an order incident", step 3). Keep the
-   manual pause in place until then.
+5. Start the core: the ledger books the row's fills from the final state on the next pass
+   (fills Alpaca does not show: "Missing fills (`fills_missing`)").
 
 While Alpaca keeps the order in the unmapped state (`held`, `suspended`, ...), escalate to Alpaca
 support; the row stays an incident and keeps reminding every 60 s.
+
+### Missing fills (`fills_missing`)
+
+Since WP 1.6b the sync reads a linked order's fills from Alpaca's `FILL` activities by order id.
+Alpaca documents that filter for "completely filled" orders, so an IOC entry that filled partly
+and then cancelled may not return its fills (not yet observed, a WP 1.6d paper test). When the
+order-id read sums to less than the order's `filled_qty`, the adapter also reads the account's
+`FILL` activities by time (from 5 min before `submitted_at` to 5 min 10 s after it, at most 3
+pages of 100) and keeps those of this order.
+
+**Trigger.** A final order (`filled`, `canceled`, `rejected`) whose `filled_qty` is above the
+qty of its booked fills plus the new fills read is a shortfall: `risk.fills_pending` (see "Log
+lines to act on"). Once `submitted_at` is 80 s past, the sync loop's resolver pass (never
+`check()`) makes the row the incident `fills_missing`: `risk.order_incident` (error, `reason:
+fills_missing`), an `OrderIncident` event and the `risk.order_incident_open` reminder every 60 s.
+The bound counts from `submitted_at` in the journal, so a restart neither delays nor resets it;
+when the first read that sees the order final is already past it (a restart after downtime), the
+incident is written one pass (2 s) later. A read that fails is never a shortfall: that is
+`risk.order_sync_failed`.
+
+A shortfall row behind an earlier row on its symbol that holds back its bookings (an open
+incident, a row whose read failed, a pending row without a broker id, or another such held row)
+never becomes `fills_missing`: the incident needs the row
+final in the journal, and its own update is held back. The earlier row's incident or failure is
+what alerts; the shortfall row shows only as `risk.fills_pending`, is not named by the
+`risk.order_incident_open` reminder and not found by the query below. Its symbol stays blocked
+(it is an unsettled row). Past its bound it is read at most every 30 s, by the sync loop and by
+entry checks alike (a failed read is retried on the next pass). Once the earlier row settles or
+reads again, the next pass reads it and books its final status, and if the fills are still missing it
+becomes `fills_missing` on the pass after.
+
+**While it is open:**
+- Entries on its own symbol are rejected (as for any incident; a sell row also gives `unsettled
+  sell on <SYM>`); entries on other symbols go on while the core runs. After a restart the cash
+  check is `skipped` while the row is unsettled, so `cash reconciliation failed` rejects entries
+  on every symbol and admission stays closed until it settles ("Entries rejected").
+- Every later booking on its symbol is held back on every pass, also on one where its own read
+  booked nothing; flatten does not complete (`unresolved: true` in `remaining.orders`), and a
+  sell row logs `positions.exit_unresolved`.
+- The sync loop alone re-reads it (`get_order`, then `order_fills`), at most every 30 s (on the
+  first pass after a restart at once), after every other row and the resolver, with what is
+  left of the 10 s pass budget. `check()` never reads it, so its failures never reject entries
+  on other symbols. A failing re-read logs `risk.order_sync_failed` and is retried 30 s later;
+  a re-read the spent budget did not reach is retried on the next pass.
+
+**It clears itself.** When Alpaca shows the fills, the next re-read books them; the unit that
+settles the row also clears `incident` and `incident_at`, publishes `OrderIncidentCleared`
+(`order_row_id`, `reason`, `broker_order_id`) and logs `risk.order_incident_cleared` (info). The
+symbol's later rows book on the pass after. Nothing to do.
+
+If those late fills sell more than the position's open qty plus carried dust and the coin-fee
+rounding allowances, the booking is an `oversell` anomaly (manual pause) and the incident stays.
+Recover it with `repair oversell` ("Manual coins in a traded symbol"), which accepts a
+`fills_missing` row; the row then settles and the incident clears.
+
+Find open ones with:
+```sql
+SELECT id, symbol, side, qty, filled_qty, status, submitted_at, broker_order_id, fills_override
+FROM orders WHERE incident = 'fills_missing' AND settled_at IS NULL;
+```
+
+`repair link` and `repair not-submitted` refuse a `fills_missing` row (the order is linked and
+exists). If the fills never appear, the row stays unsettled for good: a partly filled sell is
+never retried by the Position Manager, a buy's coins get no stop, take-profit or time exit when
+none of its fills were booked, and flatten never completes. Then follow the section for its side
+below.
+
+### A sell order whose fills are missing
+
+`repair fills-missing` settles a sell row from the order status instead of its fills (sell rows
+only: a sell's fee is USD, which the cash check bounds).
+
+1. Stop the core (Ctrl-C).
+2. Look the order up at Alpaca by the row's `broker_order_id`: its status must be final, with a
+   `filled_qty` and a `filled_avg_price`. Look for its fills in the account's `FILL` activities
+   (by order id, and by time around `submitted_at`). If they are there now, do not repair:
+   start the core, and the next re-read books them and clears the incident.
+3. Run
+   ```
+   uv run autotrader repair fills-missing <order_row> --evidence "..."
+   ```
+   It checks the row first (refusals: `order row <n> needs a broker id and a fills_missing
+   incident (...)`, `order row <n> is already settled`; a buy row is refused with a pointer to
+   "A buy order whose fills are missing"), then connects the broker (10 s total; `broker lookup
+   failed: ...` otherwise) and reads the order fresh. It refuses `broker read failed: ...`,
+   `broker order is not final: <status>`, `broker order has no filled quantity: nothing to
+   book` and `broker order has no average fill price: cannot book a fill`. It shows the status
+   it read, asks to confirm, then sets `orders.fills_override` and writes the `OperatorRepair`
+   event (that status in `broker_view`). It books no fill itself.
+4. Start the core. The sync loop re-reads the row on its first pass. The ledger books any real
+   fills the read brings, then adds **one synthetic fill** for the rest: id
+   `override:<broker order id>`, qty = the order's `filled_qty` minus everything booked, priced
+   so all of the row's fills total `filled_qty x filled_avg_price` (to 1e-12), at the row's
+   `submitted_at`, with the estimated taker fee. The row settles and the incident clears
+   (`risk.order_incident_cleared`). If the real fills appeared meanwhile, no synthetic fill is
+   added.
+   - `risk.override_fills_unread` (warning: `order_row`, `error`, the exception type): the fills
+     read failed or timed out on a flagged row. Expected if Alpaca's activities read is the
+     problem; the status alone is booked as above. A failing status read (`get_order`) still
+     fails the row (`risk.order_sync_failed`): the status is the evidence.
+   - `ledger.override_price_fallback` (warning: `order_row`, `price`, `avg_fill_price`): the
+     price that makes the total come out was not positive (Alpaca's rounded average on a small
+     remainder), so the fill is booked at `filled_avg_price` itself. The row's P&L is off by
+     that rounding; note it for WP 3.1's reconciliation.
+   - `ledger.override_without_price` (warning: `order_row`): the status read carried no average
+     price, so nothing is booked and the row stays unsettled. Check the order at Alpaca; the row
+     books once a status read carries `filled_avg_price`. If Alpaca never reports one, escalate
+     (owner; Alpaca support).
+   - An `oversell` anomaly: the synthetic fill sold more than the position, carried dust and
+     allowances; recover with `repair oversell` as above.
+5. Expect at most one `CashDiscrepancy` after the row settles: the synthetic fill's fee is one
+   rounded-up estimate, Alpaca charged per real fill. Compare it with Alpaca's account
+   activities ("Cash discrepancy"), record it and resume.
+6. Late real fills are not booked: a settled row is never read again, so the synthetic fill
+   stands and nothing double counts; differences surface only in WP 3.1's activity
+   reconciliation. `ledger.late_fill_after_override` (warning: `order_row`, `fill_ids`) means an
+   update with real fills reached the row after the synthetic fill settled it (a narrow race);
+   it is dropped. Record the fill ids for WP 3.1; nothing else to do.
+
+The repair never resumes the manual pause; resume it (see "Resuming after a pause") only after
+the row settled and you recorded the broker-side facts.
+
+### A buy order whose fills are missing
+
+There is **no repair** for a buy row (`repair fills-missing` refuses it). Its coin fee cannot be
+known without its fills (Alpaca's coin `CFEE` carries no order id), and a wrong one would leave
+the journal above the broker and admission closed for good.
+
+- **Resolution:** only the fills becoming visible. The running core re-reads the row every 30 s;
+  once Alpaca's activities return them, the ledger books them and the incident clears itself.
+  There is no other way out in WP 1.6b.
+- **Stop condition:** without the fills from Alpaca's API, write nothing to the journal: no
+  SQL, no repair command.
+- **Containment:** the symbol is already blocked for entries and `risk.order_incident_open` keeps
+  alerting. If none of the buy's fills were booked, the coins are unmanaged: no stop,
+  take-profit or time exit, and flatten does not complete. If some were booked, a journal
+  position exists and the Position Manager can exit it, selling the broker's whole
+  `qty_available`, unbooked coins included; that sell row is then held behind the incident row
+  on every pass and stays unsettled (the symbol blocked, flatten incomplete, admission closed
+  after a restart) until the buy's fills appear. Do **not** sell them by hand: once the fills are booked the journal would hold a
+  position the broker no longer has, which nothing in WP 1.6b resolves. If the risk forces a
+  sale anyway, that is an escalated manual reconciliation, not a procedure here.
+- **Escalation:** ask Alpaca support to make the order's fills visible (or to confirm them),
+  with the request ids from the `alpaca.http` lines, and record the case for the owner: if this
+  happens in paper, a buy recovery path is decided before live (PLAN 1.6 row).
 
 ### Alpaca request log
 
@@ -523,6 +729,14 @@ refuses as malformed: a status contradicted by `filled_qty` (`alpaca order statu
 no filled_qty`, `alpaca order reports a negative filled_qty`), a value out of range or not a
 plain decimal string, another order's id, or a missing field (`unexpected alpaca get_order
 response: <type> (request ...)`), or an id that is not a UUID (`refusing an unsafe order id`).
+Since WP 1.6b the same holds for the fills read (`order_fills`, run when the broker reports more
+filled than the row has booked): one of the order's own `FILL` activities is malformed
+(`unexpected alpaca order_fills response: <type> (request ...)`) or the order has more than 1,000
+fills (`alpaca order_fills: more than 1000 fills for one order (request ...)`). In the time read
+an activity of another order is skipped unvalidated; only an entry that is not an object, a
+non-string `order_id`, or an off-pattern id on the last entry of a full page fails it. A row flagged by `repair
+fills-missing` is the exception: its fills read may fail (see "A sell order whose fills are
+missing").
 A transient failure (5xx, timeout) looks the same but stops on its own; this one does not. Unlike
 `OrderNotFound` or an unmapped status, it starts no resolution clock and never becomes an
 incident, so `repair link` and `repair not-submitted` both refuse the row (it has a broker id and
@@ -583,8 +797,10 @@ Flatten and kill-flatten sell broker holdings that have no journal position (for
 bought by hand). The ledger books the sell's fills, cash effect and settlement on an order with
 `orders.external = true`, but writes no position and no P&L: the journal has no cost basis for
 those coins. It publishes `ExternalHoldingSold` (`order_row_id`, `symbol`, `qty`,
-`dust_consumed`, `external_qty`, `proceeds_usd` gross, `fees_usd`), logs `positions.external_sold`,
-and lists the sale in `flatten_result.external_sales`.
+`dust_consumed`, `external_qty`, `proceeds_usd` gross, `fees_usd`, `allowance_consumed`: the
+part the symbol's carried coin-fee rounding allowance covered, so `qty = dust_consumed +
+allowance_consumed + external_qty`), logs `positions.external_sold`, and lists the sale in
+`flatten_result.external_sales` (with `allowance_consumed`, "0" for sales booked before WP 1.6b).
 
 Account for it by hand: take the qty and proceeds from `flatten_result.external_sales` or from
 the event, and the cost basis from your own records of the purchase.
@@ -598,7 +814,9 @@ SELECT ts, payload FROM events WHERE type = 'ExternalHoldingSold' ORDER BY id;
 **Prevention rule: never hold manual coins in a symbol the bot trades.**
 
 A normal exit sells the whole free (`qty_available`) broker-reported holding, so it also sells
-manual coins in that symbol. The ledger then sees a sell beyond the position's open qty: the `oversell` anomaly rolls
+manual coins in that symbol. The ledger then sees a sell beyond the position's open qty, its
+carried dust and, with Alpaca, the coin-fee rounding allowances (the position's own and the
+symbol's carried one; see `ledger.fee_rounding` in "Log lines to act on"): the `oversell` anomaly rolls
 the booking back, sets the manual pause (one `LedgerAnomaly` event, `ledger.anomaly` error log) and
 re-checks the row on every sync pass; while the pause stays set, the repeats write nothing. Resuming
 alone does not recover: the next pass pauses again and writes another `LedgerAnomaly` event with the
@@ -610,10 +828,12 @@ Recover with `repair oversell` (stop the core first):
 uv run autotrader repair oversell <order_row> --evidence "..."
 ```
 
-It needs a sell row that is unsettled and whose latest `LedgerAnomaly` is `oversell`. It sets
+It needs a sell row that is unsettled and whose latest `LedgerAnomaly` is `oversell` (a
+`fills_missing` incident row is accepted too). It sets
 `orders.excess_external` and writes an `OperatorRepair` event; no balance is edited. On the next
 core run the ledger books each fill of that row to the position up to what it can still absorb
-(open qty plus carried dust), and the rest as external: the split is stored per fill
+(open qty plus carried dust plus the coin-fee rounding allowances, own and carried), and the rest
+as external (for a `fills_missing` row on the sync loop's next re-read, at most 30 s later): the split is stored per fill
 (`fills.external_qty`). The position closes, the external part is published as
 `ExternalHoldingSold` (account for it by hand, see above), and no new anomaly is raised. The
 manual pause stays set: resume it (see "Resuming after a pause") only after the row settled and

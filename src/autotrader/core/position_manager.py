@@ -644,8 +644,10 @@ class PositionManager:
                 )
 
     def _alert_unsettled(self, key: Key, sells: Sequence[Order], now: datetime) -> None:
-        # An incident row (WP 1.5d-2) is unresolved whatever its broker id: it waits for the
-        # operator, not for the sync loop, so it is never reported as in flight.
+        # An incident row (WP 1.5d-2) is unresolved whatever its broker id, so it is never
+        # reported as in flight: most reasons wait for the operator, and a `fills_missing` row
+        # (WP 1.6b spec 6.1) waits for fills that may never show up; the sync loop books and
+        # clears it if they do.
         unresolved = [
             r.id
             for r in sells

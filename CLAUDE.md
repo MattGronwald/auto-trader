@@ -40,7 +40,7 @@ uv run autotrader db upgrade    # apply migrations to config.yaml's database.url
 uv run autotrader run core       # market feed + scanner + kill detection + order sync + Position Manager + 60 s equity snapshot and cash check (pauses on a discrepancy) against Alpaca paper (no orders until WP 1.6d); Cycle Runner subscribed with admission closed, opened by the `admission.ready` loop once the journal matches the broker (disabled with Alpaca until 1.6d); single-writer journal lock; Ctrl-C stops (twice = hard stop, exit 130)
 uv run autotrader kill [--reason ...] / kill --clear  # kill-switch (fallback: touch data/control/KILL)
 uv run autotrader flatten [--reason ...] / flatten --cancel   # reduce-only flatten via the running core; sets the manual pause (docs/runbook.md)
-uv run autotrader repair link|not-submitted|oversell <row> --evidence "..."  # journal repair with core stopped (docs/runbook.md)
+uv run autotrader repair link|not-submitted|oversell|fills-missing <row> --evidence "..."  # journal repair with core stopped (docs/runbook.md); fills-missing: sell rows only
 uv run alembic revision --autogenerate -m "..."  # new migration after editing journal/models.py
 ```
 CI (`.github/workflows/ci.yml`) runs the same checks plus `pip-audit` on the exported lock file.

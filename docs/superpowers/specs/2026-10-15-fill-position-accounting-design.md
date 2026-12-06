@@ -66,7 +66,7 @@ SPEC §7 gets a dated note listing these additions.
 
 ### 4.1 Broker interface
 
-- `Broker.order_fills(order_id: str) -> list[Fill]`: every execution of one order seen so far, in any order. SimBroker serves it from `_fill_log`. `AlpacaBroker` raises "not yet" until 1.6 (like its other order methods).
+- `Broker.order_fills(order_id: str) -> list[Fill]`: every execution of one order seen so far, in any order. SimBroker serves it from `_fill_log`. `AlpacaBroker` raises "not yet" until 1.6 (like its other order methods). *Note 2026-12-05 (WP 1.6b):* now `order_fills(order_id, *, since, filled_qty)` (SimBroker ignores both), implemented for Alpaca from the `FILL` activities.
 - `DustRemainder(OrderRejected)` in `broker/base.py` with `qty` and `min_qty` attributes. SimBroker's `close_position` raises it instead of the message-text rejection. Because it subclasses `OrderRejected`, existing handlers stay correct.
 - `Fill.fill_id` already exists (WP 1.R2) and maps to `fills.broker_fill_id`.
 
@@ -119,6 +119,7 @@ Events: the unit commits one or more events atomically. `publish_tx`'s `build` m
 - Invariant: Σ open positions' qty + `symbol_dust.qty` = broker holdings, per symbol (exact on SimBroker).
 - `strategy_trade_stats()` is unchanged: closed rows carry `realized_pnl`; a dust-only close is a losing trade.
 - 1.6 note: Alpaca's coin fee and rounding must be known exactly (or a bounded allowance defined) before this invariant and `oversell` are applied to Alpaca fills (G10).
+- *Note 2026-12-05 (WP 1.6b, D23, spec `2026-12-04-alpaca-fills-ledger-design.md` sections 3-5):* the bounded allowance is defined and implemented. Alpaca fill fees are estimated and rounded up per fill (coin fee to 1e-9), so for Alpaca the invariant above becomes one-sided: Σ open positions' qty + `symbol_dust.qty` <= broker holdings, the broker holding at most 1e-9 per booked coin-fee buy fill more (SimBroker stays exact). A sell's excess consumes, in order, the carried dust, the position's own rounding allowance (`positions.fee_rounding_qty`), the symbol's carried allowance (`symbol_dust.rounding_allowance`, never reset), then `excess_external`; only what is left is `oversell` (section 4.5). Fills are also checked against their order row before booking (new anomaly `invalid_fill`, section 4.5), and the cash tolerance is 2 cents per fill (section 4.6).
 
 ### 4.5 Anomalies
 
@@ -129,6 +130,8 @@ Each of these logs an error, rolls back the update, leaves the order unsettled, 
 - `sell_without_position`: a sell fill with no open journal position for its symbol, when no earlier unsettled order on that symbol exists (otherwise the update is deferred, section 4.3);
 - `oversell`: a sell beyond the open qty plus the available `symbol_dust`, established only once every earlier order on the symbol is settled (otherwise deferred, section 4.3).
 
+*Note 2026-12-05 (WP 1.6b):* `oversell` now also lies beyond the coin-fee rounding allowances (note in section 4.4), and a new kind `invalid_fill` covers a fill whose `order_id`, symbol or side differs from the order row, or with `qty <= 0`, `price <= 0`, `fee < 0` or a coin fee above its qty; two copies of one `fill_id` with different values inside one update are `fill_mismatch` (spec `2026-12-04-alpaca-fills-ledger-design.md` section 5).
+
 **2026-10-29 (WP 1.5c final review):** since 1.5c the `ledger.sync` loop re-books every unsettled row every 2 s, so a persisting anomaly would write a `LedgerAnomaly` and an error log per pass. Now only the first occurrence per order row, kind and detail logs `ledger.anomaly` (error) and publishes the event. A repeat re-asserts `paused = true` without an event: `ledger.anomaly_repaused` (warning) when the pause had been lifted, otherwise `ledger.anomaly_persists` (debug). A different kind or detail on the same row is a new anomaly.
 
 ### 4.6 Cash check: `Ledger.cash_guard()` and `Ledger.check_cash(account, guard)` (decision 1)
@@ -137,7 +140,7 @@ Each of these logs an error, rolls back the update, leaves the order unsettled, 
 - **Generation guard.** `cash_guard()` returns `Guard(generation=(max orders.id, max fills.id), unsettled=any unsettled order)`. The caller reads it **before** the account read and passes it in. `check_cash` runs as one `publish_tx` unit and re-reads the guard **inside that transaction**; it compares (or writes the first baseline) only if the generation is unchanged and neither read saw an unsettled order. Otherwise it returns `skipped` and keeps the baseline.
 - Why this is enough: an order that is submitted, filled and settled between the two reads still inserts an order row (its `pending` row precedes the submit), so `max orders.id` changes; a fill applied in between changes `max fills.id`. Ledger units after the second read can't interleave, because the bus lock serialises them with this unit; an order row inserted after the second read was created after the account read, so its fills are above the watermark and are not in the account's cash.
 - Expected cash = baseline cash + Σ cash effects of fills with `id > fill_watermark`: buy `−notional` (and `−fee` if `fee_asset="quote"`), sell `+notional − fee`. Coin fees don't move cash.
-- Tolerance `max(0.01, 0.01 × n_fills)` USD (Alpaca truncates cash to cents per fill; SimBroker is exact).
+- Tolerance `max(0.01, 0.01 × n_fills)` USD (Alpaca truncates cash to cents per fill; SimBroker is exact). *Note 2026-12-05 (WP 1.6b, D23 (3)):* now `max(0.02, 0.02 × n_fills)`: one cent per fill for Alpaca's cent rounding, one for the rounded-up per-fill sell fee estimate.
 - Within tolerance: re-baseline to the actual cash and the current fill watermark (rounding doesn't accumulate).
 - Outside: in the same transaction set `paused = true`, publish `CashDiscrepancy {expected, actual, diff, n_fills, baseline_ts}`, and re-baseline. The alert fires once per incident; the pause holds until an operator clears it.
 - Not modelled: deposits/withdrawals (they also pause, correct until 3.5) and posted `CFEE` activities (the sell `CFEE` is already netted in the post-sell cash; 3.1).
