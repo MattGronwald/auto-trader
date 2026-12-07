@@ -1,6 +1,8 @@
-"""Alpaca trading-API transport (WP 1.6a spec 3.1, 3.2; PLAN D22 (1), (5), (9)).
+"""Alpaca REST transport, trading and market data (WP 1.6a spec 3.1, 3.2; WP 1.6c-1 spec 4.1;
+PLAN D22 (1), (5), (9)).
 
-Two `httpx.AsyncClient`s: GETs use a keep-alive read client, `POST /orders` and
+`_AlpacaClient` holds the send, log and sanitize path both clients share. `AlpacaHttp`
+(trading) has two `httpx.AsyncClient`s: GETs use a keep-alive read client, `POST /orders` and
 `DELETE /orders/{id}` a write client that opens a fresh connection every time (no
 keep-alive), so a silently dropped pooled connection can never swallow a write.
 
@@ -28,13 +30,15 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   never on asyncio's default executor, then tries the addresses one after another (this
   replaces anyio's Happy Eyeballs). Scoped IPv6 addresses (`%zone`) are never tried: asyncio
   would look them up again on the default executor. `aclose` closes both resolvers.
-- One `alpaca.http` log line per call that returns or raises: `api="trading"`, method, path
-  template, order id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's
+- `AlpacaDataHttp` (market data) is one keep-alive client (`DATA_LIMITS`) on the same
+  `make_transport` without a resolver: its DNS stays with anyio on the default executor.
+- One `alpaca.http` log line per call that returns or raises: `api` (`trading` or `data`), method,
+  path template, order id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's
   `message` for a non-2xx whose body carries one.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
   the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN 1.6 row).
 - Response-derived text is filtered before it reaches a log field or an exception message:
-  Alpaca's `message` through `sanitize`, every other value through `AlpacaHttp.diag` (shown
+  Alpaca's `message` through `sanitize`, every other value through `_AlpacaClient.diag` (shown
   only if it fully matches the pattern for its kind, then the keys redacted). The request id
   is filtered once, here, before it enters `HttpResult`. Comparisons use raw values.
 """
@@ -50,7 +54,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from typing import Any
+from typing import Any, Literal
 
 import httpcore
 import httpx
@@ -66,8 +70,10 @@ READ_DNS_THREADS = 2  # lookups in flight per client (spec 1.6c-1 4.1, Fable I2)
 WRITE_DNS_THREADS = 4
 PAPER_URL = "https://paper-api.alpaca.markets/v2"
 LIVE_URL = "https://api.alpaca.markets/v2"
+DATA_URL = "https://data.alpaca.markets/v1beta3"
+DATA_LIMITS = httpx.Limits(max_connections=2, max_keepalive_connections=2)
 
-# Shapes a response-derived diagnostic must fully match to be shown (`AlpacaHttp.diag`).
+# Shapes a response-derived diagnostic must fully match to be shown (`_AlpacaClient.diag`).
 STATUS_RE = re.compile(r"[a-z_]{1,32}")  # Alpaca order statuses
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")  # X-Request-ID
 FIELD_RE = re.compile(r"[A-Za-z0-9/._:-]{1,64}")  # ack fields: ids, symbols, sides, decimals
@@ -229,7 +235,7 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
         timeout: float | None = None,
         socket_options: typing.Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        raise NotImplementedError("the trading API is reached over TCP only")
+        raise NotImplementedError("Alpaca is reached over TCP only")
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
@@ -253,52 +259,37 @@ def _no_cookies() -> CookieJar:
     return CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
 
-class AlpacaHttp:
-    """The two trading-API clients.
+class _AlpacaClient:
+    """Send, log and sanitize path shared by the trading and the market-data client."""
 
-    `transport` is for tests only; one transport serves both clients, so the write client
-    then keeps alive whatever that transport keeps alive. Without it each client gets its
-    own `make_transport` (read: keep-alive pool, write: no keep-alive) with its own
-    `ThreadResolver` (read: 2 lookups in flight, write: 4). `getaddrinfo` is for tests only
-    and goes to both resolvers."""
+    _secrets: tuple[str, str]
+    _api: Literal["trading", "data"]
 
-    def __init__(
-        self,
-        *,
-        base_url: str,
-        key_id: str,
-        secret_key: str,
-        transport: httpx.AsyncBaseTransport | None = None,
-        timeout: httpx.Timeout = TIMEOUT,
-        getaddrinfo: GetAddrInfo | None = None,
-    ) -> None:
+    def __init__(self, *, api: Literal["trading", "data"], key_id: str, secret_key: str) -> None:
+        self._api = api
         self._secrets = (key_id, secret_key)
-        self._resolvers: list[ThreadResolver] = []
-        headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
+        self._headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
 
-        def client(limits: httpx.Limits, dns_threads: int, role: str) -> httpx.AsyncClient:
-            if transport is None:
-                resolver = ThreadResolver(
-                    max_in_flight=dns_threads,
-                    thread_name=f"alpaca-trading-dns-{role}",
-                    getaddrinfo=getaddrinfo,
-                )
-                self._resolvers.append(resolver)
-                chosen: httpx.AsyncBaseTransport = make_transport(limits, resolver=resolver)
-            else:
-                chosen = transport
-            return httpx.AsyncClient(
-                base_url=base_url,
-                headers=headers,
-                transport=chosen,
-                timeout=timeout,
-                trust_env=False,
-                follow_redirects=False,
-                cookies=_no_cookies(),
-            )
-
-        self._read = client(READ_LIMITS, READ_DNS_THREADS, "read")
-        self._write = client(WRITE_LIMITS, WRITE_DNS_THREADS, "write")
+    def _client(
+        self,
+        base_url: str,
+        limits: httpx.Limits,
+        transport: httpx.AsyncBaseTransport | None,
+        timeout: httpx.Timeout,
+        resolver: ThreadResolver | None,
+    ) -> httpx.AsyncClient:
+        """An `httpx.AsyncClient` with the fixed settings; `transport` (tests) replaces the
+        production `make_transport(limits, resolver=resolver)`."""
+        chosen = make_transport(limits, resolver=resolver) if transport is None else transport
+        return httpx.AsyncClient(
+            base_url=base_url,
+            headers=self._headers,
+            transport=chosen,
+            timeout=timeout,
+            trust_env=False,
+            follow_redirects=False,
+            cookies=_no_cookies(),
+        )
 
     def sanitize_message(self, text: object) -> str:
         """`sanitize` bound to this client's keys, for Alpaca's `message`."""
@@ -309,38 +300,6 @@ class AlpacaHttp:
         `str(value)` fully matches `pattern`, else `<withheld: N chars>`; the keys are then
         redacted (the key id alone would pass `REQUEST_ID_RE`)."""
         return _diag(value, pattern, self._secrets)
-
-    async def get(
-        self,
-        template: str,
-        path: str,
-        *,
-        params: Mapping[str, str] | None = None,
-        order_id: str | None = None,
-    ) -> HttpResult:
-        return await self._send(self._read, "GET", template, path, order_id=order_id, params=params)
-
-    async def post(self, template: str, path: str, payload: Mapping[str, str]) -> HttpResult:
-        return await self._send(self._write, "POST", template, path, json=payload)
-
-    async def delete(self, template: str, path: str, *, order_id: str | None = None) -> HttpResult:
-        return await self._send(self._write, "DELETE", template, path, order_id=order_id)
-
-    async def aclose(self) -> None:
-        """Close both clients (and with them every pooled connection), then both resolvers,
-        even if a client close raises: a lookup afterwards raises `ConnectError` unstarted."""
-        try:
-            try:
-                await self._read.aclose()
-            finally:
-                await self._write.aclose()
-        finally:
-            for resolver in self._resolvers:
-                resolver.close()
-
-    @property
-    def closed(self) -> bool:
-        return self._read.is_closed and self._write.is_closed
 
     async def _send(
         self,
@@ -353,7 +312,7 @@ class AlpacaHttp:
         params: Mapping[str, str] | None = None,
         json: Mapping[str, str] | None = None,
     ) -> HttpResult:
-        fields: dict[str, Any] = {"api": "trading", "method": method, "path": template}
+        fields: dict[str, Any] = {"api": self._api, "method": method, "path": template}
         if order_id is not None:
             fields["order_id"] = order_id
         if client.is_closed:  # before any I/O: a late caller after teardown sends nothing
@@ -403,6 +362,120 @@ class AlpacaHttp:
             body=body,
             parsed=parsed,
             request_id=None if raw_id is None else self.diag(raw_id, REQUEST_ID_RE),
+        )
+
+
+class AlpacaHttp(_AlpacaClient):
+    """The two trading-API clients.
+
+    `transport` is for tests only; one transport serves both clients, so the write client
+    then keeps alive whatever that transport keeps alive. Without it each client gets its
+    own `make_transport` (read: keep-alive pool, write: no keep-alive) with its own
+    `ThreadResolver` (read: 2 lookups in flight, write: 4). `getaddrinfo` is for tests only
+    and goes to both resolvers."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        key_id: str,
+        secret_key: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: httpx.Timeout = TIMEOUT,
+        getaddrinfo: GetAddrInfo | None = None,
+    ) -> None:
+        super().__init__(api="trading", key_id=key_id, secret_key=secret_key)
+        self._resolvers: list[ThreadResolver] = []
+
+        def client(limits: httpx.Limits, dns_threads: int, role: str) -> httpx.AsyncClient:
+            resolver: ThreadResolver | None = None
+            if transport is None:
+                resolver = ThreadResolver(
+                    max_in_flight=dns_threads,
+                    thread_name=f"alpaca-trading-dns-{role}",
+                    getaddrinfo=getaddrinfo,
+                )
+                self._resolvers.append(resolver)
+            return self._client(base_url, limits, transport, timeout, resolver)
+
+        self._read = client(READ_LIMITS, READ_DNS_THREADS, "read")
+        self._write = client(WRITE_LIMITS, WRITE_DNS_THREADS, "write")
+
+    async def get(
+        self,
+        template: str,
+        path: str,
+        *,
+        params: Mapping[str, str] | None = None,
+        order_id: str | None = None,
+    ) -> HttpResult:
+        return await self._send(self._read, "GET", template, path, order_id=order_id, params=params)
+
+    async def post(self, template: str, path: str, payload: Mapping[str, str]) -> HttpResult:
+        return await self._send(self._write, "POST", template, path, json=payload)
+
+    async def delete(self, template: str, path: str, *, order_id: str | None = None) -> HttpResult:
+        return await self._send(self._write, "DELETE", template, path, order_id=order_id)
+
+    async def aclose(self) -> None:
+        """Close both clients (and with them every pooled connection), then both resolvers,
+        even if a client close raises: a lookup afterwards raises `ConnectError` unstarted."""
+        try:
+            try:
+                await self._read.aclose()
+            finally:
+                await self._write.aclose()
+        finally:
+            for resolver in self._resolvers:
+                resolver.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._read.is_closed and self._write.is_closed
+
+
+class AlpacaDataHttp(_AlpacaClient):
+    """The market-data client: one keep-alive client (`DATA_LIMITS`), GET only, no retries.
+
+    Same transport settings, error mapping and `alpaca.http` log line as `AlpacaHttp`
+    (`api="data"`). Its DNS stays with anyio on the default executor (no resolver).
+    `transport` is for tests only."""
+
+    def __init__(
+        self,
+        *,
+        key_id: str,
+        secret_key: str,
+        base_url: str = DATA_URL,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: httpx.Timeout = TIMEOUT,
+    ) -> None:
+        super().__init__(api="data", key_id=key_id, secret_key=secret_key)
+        self._http = self._client(base_url, DATA_LIMITS, transport, timeout, None)
+
+    async def get(
+        self, template: str, path: str, *, params: Mapping[str, str] | None = None
+    ) -> HttpResult:
+        return await self._send(self._http, "GET", template, path, params=params)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    @property
+    def closed(self) -> bool:
+        return self._http.is_closed
+
+    def log_deadline(self, template: str, deadline_s: float, elapsed_ms: int) -> None:
+        """The `alpaca.http` line for a GET the caller's own deadline cut (spec 4.1 M1)."""
+        log.warning(
+            "alpaca.http",
+            api=self._api,
+            method="GET",
+            path=template,
+            error="DeadlineExceeded",
+            deadline_s=deadline_s,
+            elapsed_ms=elapsed_ms,
+            request_id=None,
         )
 
 

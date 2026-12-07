@@ -25,10 +25,14 @@ from structlog.testing import capture_logs
 
 from autotrader.broker.alpaca_dns import ThreadResolver
 from autotrader.broker.alpaca_http import (
+    DATA_LIMITS,
+    DATA_URL,
     MESSAGE_CAP,
     PAPER_URL,
     REQUEST_ID_RE,
     STATUS_RE,
+    TIMEOUT,
+    AlpacaDataHttp,
     AlpacaHttp,
     ClosingBackend,
     sanitize,
@@ -543,7 +547,9 @@ async def test_with_all_write_lookups_hung_a_further_write_is_request_not_sent_i
         start = time.monotonic()
         with pytest.raises(RequestNotSent, match="ConnectTimeout"):
             await h.post("/orders", "/orders", {})
-        assert time.monotonic() - start < 0.2 + 0.5
+        # the 4 hung POSTs hold all 4 write-pool connections: the 5th first waits up to one
+        # connect timeout for a pool slot, then up to one for a resolver slot (+ 0.5 s margin)
+        assert time.monotonic() - start < 2 * 0.2 + 0.5
         for task in hung:
             with pytest.raises(RequestNotSent):
                 await task
@@ -730,3 +736,110 @@ async def test_trading_log_lines_carry_api_trading() -> None:
     lines = [x for x in logs if x["event"] == "alpaca.http"]
     assert len(lines) == 5
     assert all(x["api"] == "trading" for x in lines)
+
+
+def data_http(handler: Handler, **kw: Any) -> AlpacaDataHttp:
+    return AlpacaDataHttp(
+        key_id=KEY, secret_key=SECRET, transport=httpx.MockTransport(handler), **kw
+    )
+
+
+async def test_data_client_carries_the_specified_settings() -> None:
+    h = AlpacaDataHttp(key_id=KEY, secret_key=SECRET)
+    c = h._http  # private access in tests only
+    assert str(c.base_url).rstrip("/") == DATA_URL
+    assert c.timeout == TIMEOUT
+    assert c.follow_redirects is False and c.trust_env is False
+    assert c.headers["APCA-API-KEY-ID"] == KEY
+    assert c._mounts == {}
+    pool = c._transport._pool  # type: ignore[attr-defined]
+    assert type(pool) is httpcore.AsyncConnectionPool
+    assert pool._max_connections == DATA_LIMITS.max_connections == 2
+    assert pool._max_keepalive_connections == DATA_LIMITS.max_keepalive_connections
+    assert pool._retries == 0 and pool._http2 is False
+    assert pool._ssl_context is not None
+    assert pool._ssl_context.verify_mode is ssl.CERT_REQUIRED
+    assert pool._ssl_context.check_hostname is True
+    assert isinstance(pool._network_backend, ClosingBackend)
+    assert pool._network_backend._resolver is None  # data DNS stays on anyio (spec 4.1)
+    await h.aclose()
+
+
+async def test_data_client_never_retries_and_maps_errors_like_trading() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        seen.append(r)
+        if r.url.path.endswith("/refused"):
+            raise httpx.ConnectError("refused secret text", request=r)
+        if r.url.path.endswith("/boom"):
+            raise RuntimeError(f"boom {SECRET}")
+        return httpx.Response(429, json={"message": "slow down"})
+
+    h = data_http(handler)
+    result = await h.get("/bars", "/bars", params={"symbols": "BTC/USD"})
+    assert result.status == 429 and len(seen) == 1
+    with pytest.raises(RequestNotSent, match="ConnectError") as nr:
+        await h.get("/refused", "/refused")
+    assert nr.value.__cause__ is None
+    with pytest.raises(BrokerError, match="RuntimeError") as be:
+        await h.get("/boom", "/boom")
+    assert be.value.__cause__ is None and SECRET not in str(be.value)
+    await h.aclose()
+
+
+async def test_data_log_lines_carry_api_data_and_no_secrets() -> None:
+    responses = iter(
+        [
+            httpx.Response(200, json={}, headers={"X-Request-ID": "rid-1"}),
+            httpx.Response(403, json={"message": f"bad {SECRET}"}, headers={"X-Request-ID": "r2"}),
+        ]
+    )
+    h = data_http(lambda r: next(responses))
+    with capture_logs() as logs:
+        await h.get("/bars", "/bars")
+        await h.get("/bars", "/bars")
+    lines = [x for x in logs if x["event"] == "alpaca.http"]
+    assert [(x["api"], x["method"], x["path"], x["status"], x["log_level"]) for x in lines] == [
+        ("data", "GET", "/bars", 200, "info"),
+        ("data", "GET", "/bars", 403, "warning"),
+    ]
+    assert lines[1]["message"] == "bad [redacted]"
+    assert KEY not in repr(logs) and SECRET not in repr(logs)
+    await h.aclose()
+
+
+async def test_log_deadline_writes_one_warning_line() -> None:
+    h = data_http(lambda r: httpx.Response(200, json={}))
+    with capture_logs() as logs:
+        h.log_deadline("/bars", 8.0, 8003)
+    assert logs == [
+        {
+            "event": "alpaca.http",
+            "log_level": "warning",
+            "api": "data",
+            "method": "GET",
+            "path": "/bars",
+            "error": "DeadlineExceeded",
+            "deadline_s": 8.0,
+            "elapsed_ms": 8003,
+            "request_id": None,
+        }
+    ]
+    await h.aclose()
+
+
+async def test_a_closed_data_client_is_request_not_sent() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        seen.append(r)
+        return httpx.Response(200, json={})
+
+    h = data_http(handler)
+    assert not h.closed
+    await h.aclose()
+    assert h.closed
+    with pytest.raises(RequestNotSent, match="client closed"):
+        await h.get("/bars", "/bars")
+    assert seen == []

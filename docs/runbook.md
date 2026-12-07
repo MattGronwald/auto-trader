@@ -698,7 +698,8 @@ the journal above the broker and admission closed for good.
 
 ### Alpaca request log
 
-Every trading-API call that returns or raises writes one `alpaca.http` line: `method`, `path` (the template, e.g.
+Every Alpaca REST call (trading or market data) that returns or raises writes one `alpaca.http`
+line: `api` (`trading` or `data`), `method`, `path` (the template, e.g.
 `/orders/{id}`), `order_id` for a single-order call, `status` or `error` (the exception type
 name), `elapsed_ms`, and `request_id` (Alpaca's `X-Request-ID`); a non-2xx adds Alpaca's
 `message`. It is `info` for a 2xx and `warning` otherwise; headers and keys are never logged. The
