@@ -49,7 +49,7 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   (request budget, spec 3.1); a failed fetch caches nothing.
 - Fees are volume-tiered; `fee_schedule()` follows the account's `crypto_tier`.
 - None is published, but paper refuses buys worth under $10 at their limit price (probed
-  2026-11-12, docs/alpaca-notes.md); `min_notional` stays 0 until WP 1.6c. Max $200k/order.
+  2026-11-12, docs/alpaca-notes.md); `min_notional` stays 0 until WP 1.6c-2. Max $200k/order.
 """
 
 import re
