@@ -33,6 +33,10 @@ GetAddrInfo = Callable[..., list[tuple[Any, ...]]]
 _Outcome = list[tuple[Any, ...]] | BaseException
 
 
+class _ResolverClosed(httpcore.ConnectError):
+    """Our own "resolver closed" error; the only ConnectError `resolve` lets through."""
+
+
 def _address(sockaddr: tuple[Any, ...]) -> str:
     """The address string of a sockaddr, keeping an IPv6 scope id.
 
@@ -71,7 +75,7 @@ class ThreadResolver:
 
     async def resolve(self, host: str, port: int, timeout: float | None) -> list[str]:
         if self._closed:
-            raise httpcore.ConnectError("resolver closed") from None
+            raise _ResolverClosed("resolver closed") from None
         budget = LOOKUP_CAP_S if timeout is None else timeout
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[list[tuple[Any, ...]]] = loop.create_future()
@@ -80,7 +84,7 @@ class ThreadResolver:
                 await self._slots.acquire()
                 if self._closed:  # closed while waiting for a slot
                     self._slots.release()
-                    raise httpcore.ConnectError("resolver closed")
+                    raise _ResolverClosed("resolver closed") from None
                 try:
                     thread = self._thread_factory(
                         target=self._lookup,
@@ -97,7 +101,7 @@ class ThreadResolver:
             raise httpcore.ConnectTimeout("lookup timed out") from None
         except asyncio.CancelledError:
             raise
-        except httpcore.ConnectError:
+        except _ResolverClosed:
             raise
         except Exception:
             raise httpcore.ConnectError("lookup failed") from None
@@ -123,8 +127,9 @@ class ThreadResolver:
         if fut.done():
             return
         if isinstance(outcome, BaseException):
-            if not isinstance(outcome, Exception):
-                # CancelledError / SystemExit must not pose as a cancellation or escape
+            if not isinstance(outcome, Exception) or isinstance(outcome, StopIteration):
+                # CancelledError / SystemExit / StopIteration must not pose as a cancellation,
+                # escape, or make set_exception raise
                 outcome = RuntimeError(type(outcome).__name__)
             fut.set_exception(outcome)
         else:

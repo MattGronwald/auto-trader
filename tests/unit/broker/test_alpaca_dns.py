@@ -124,31 +124,42 @@ async def test_none_timeout_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
         OSError("y"),
         asyncio.CancelledError(),
         SystemExit(3),
+        StopIteration(),
+        httpcore.ConnectError("boom"),
     ],
 )
 async def test_every_lookup_exception_is_connect_error(error: BaseException) -> None:
     def failing(host: str, port: int, **kwargs: Any) -> list[Info]:
         raise error
 
-    with pytest.raises(httpcore.ConnectError) as info:
-        await _resolver(failing).resolve("h", 443, 2.0)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    try:
+        start = time.monotonic()
+        with pytest.raises(httpcore.ConnectError) as info:
+            await _resolver(failing).resolve("h", 443, 2.0)
+        assert time.monotonic() - start < 1
+        await asyncio.sleep(0.05)
+    finally:
+        loop.set_exception_handler(previous)
+    assert seen == []
     assert not isinstance(info.value, httpcore.ConnectTimeout)
     assert info.value.__suppress_context__ is True
     assert info.value.__cause__ is None
     message = str(info.value)
-    assert "x" not in message.replace("lookup failed", "")
-    assert "idna" not in message
-    assert "odd" not in message
-    # the caller was not cancelled by a CancelledError raised inside the lookup
-    await asyncio.sleep(0)
+    assert message == "lookup failed"
 
 
 async def test_a_lookup_raising_timeout_error_is_connect_timeout() -> None:
     def timing_out(host: str, port: int, **kwargs: Any) -> list[Info]:
         raise TimeoutError("slow")  # socket.timeout is TimeoutError
 
-    with pytest.raises(httpcore.ConnectTimeout):
+    with pytest.raises(httpcore.ConnectTimeout) as info:
         await _resolver(timing_out).resolve("h", 443, 2.0)
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
 
 
 async def test_after_close_resolve_raises_without_starting_a_thread() -> None:
