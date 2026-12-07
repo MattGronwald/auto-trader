@@ -171,13 +171,13 @@ class AlpacaBarSource:
         exempt = deadline > HISTORY_DEADLINE_S
         progress = _Progress(BARS_PATH)
         return await self._guarded(
-            "history",
-            "history",
-            None,
-            deadline,
-            exempt,
-            progress,
-            lambda: self._history(symbols, start, end, progress),
+            call="history",
+            key="history",
+            symbol=None,
+            deadline=deadline,
+            exempt=exempt,
+            progress=progress,
+            work=lambda: self._history(symbols, start, end, progress),
         )
 
     async def _history(
@@ -214,13 +214,13 @@ class AlpacaBarSource:
         requests run under one `LATEST_DEADLINE_S`; the back-off is per symbol."""
         progress = _Progress(LATEST_BARS_PATH)
         return await self._guarded(
-            "latest",
-            f"latest:{symbol}",
-            symbol,
-            LATEST_DEADLINE_S,
-            False,
-            progress,
-            lambda: self._latest(symbol, progress),
+            call="latest",
+            key=f"latest:{symbol}",
+            symbol=symbol,
+            deadline=LATEST_DEADLINE_S,
+            exempt=False,
+            progress=progress,
+            work=lambda: self._latest(symbol, progress),
         )
 
     async def _latest(self, symbol: str, progress: _Progress) -> Latest:
@@ -235,6 +235,7 @@ class AlpacaBarSource:
 
     async def _guarded[T](
         self,
+        *,
         call: str,
         key: str,
         symbol: str | None,

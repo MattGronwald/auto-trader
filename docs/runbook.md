@@ -709,7 +709,8 @@ flight (the engine's I/O budget ran out, or a shutdown cut it) writes **no** `al
 until WP 1.6d adds one (PLAN 1.6 row): for such a call, e.g. a submit that ended `unknown` on a
 timeout, the engine's `risk.*` line is the only record, and there is no request id.
 
-Market-data calls are the exception: each runs under its own total deadline (`latest` 6 s for
+A market-data call cut by its own deadline is the exception (one cut by a shutdown writes no
+`alpaca.http` line either): each runs under its own total deadline (`latest` 6 s for
 both its requests, the window verification's `history` 8 s, the startup backfill 60 s, all pages
 included), and its expiry writes one `alpaca.http` `warning` with `api="data"`, the `path` of the
 request that was in flight, `error="DeadlineExceeded"`, `deadline_s`, `elapsed_ms` and
@@ -721,6 +722,23 @@ first of them in each period logs `alpaca.data_backoff` (`info`, `call`, `symbol
 steady `alpaca.data_backoff` every few seconds means the data API keeps failing: due windows close
 from stream data after `unverified_after` (`feed.unverified_close`) and the REST refresh of a stale
 symbol fails (`feed.rest_refresh_failed`) until it answers.
+
+Market-data responses are checked structurally. A response of the wrong shape fails the call and
+logs one `alpaca.data_malformed` `warning` with `call` (`bars`, `latest_bars` or `latest_quotes`),
+`request_id`, `reason`, `field` and `value` (the offending value, shortened by the log filter).
+`reason` is one of `not_object`, `bad_envelope`, `bad_container`, `bad_token`,
+`unrequested_symbol`, `null_symbol`, `missing_key`, `bad_number`, `bad_timestamp`, `invalid_row`.
+A one-off is a failed call and starts the 5 s back-off; a persistent one means Alpaca changed its
+API: compare `reason`/`field` with the current data API docs and quote the `request_id` to Alpaca.
+`alpaca.dns_scoped_skipped` (`info`, `count`) says a lookup returned that many scoped (`%`)
+link-local addresses and they were skipped; it needs no action.
+
+The `BrokerError` text names the request for request-level failures (`bars`, `latest_bars`,
+`latest_quotes`): `alpaca data <request>: malformed response (request <id>)`,
+`alpaca data <request> failed: HTTP <n> (request <id>)` and, for `bars`,
+`alpaca data bars: a page token remains after 10 pages (request <id>)` (the 10-page cap; a partial
+history is never returned). The deadline and the back-off span several requests and name the
+call: `alpaca data history exceeded <n> s`, `alpaca data latest backing off`.
 
 Broker order ids must be Alpaca's UUID form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, hex). The
 adapter refuses any other id before the request, and an off-pattern id in a response, with

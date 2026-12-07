@@ -8,6 +8,7 @@ import pytest
 
 from autotrader.broker.alpaca_data import AlpacaBarSource
 from autotrader.core.config import Settings
+from autotrader.core.feed import BACKFILL_DEADLINE_S
 from autotrader.core.types import Bar, Quote
 
 pytestmark = pytest.mark.smoke
@@ -42,7 +43,11 @@ async def test_history_follows_pages() -> None:
     src = AlpacaBarSource.from_settings(_settings(), ["BTC/USD"], page_limit=15)
     try:
         end = datetime.now(UTC).replace(second=0, microsecond=0)
-        bars = await src.history(["BTC/USD"], end - timedelta(hours=2), end)
+        # up to 8 sequential pages, possibly a fresh TLS handshake each: must not race the 8 s
+        # verification deadline
+        bars = await src.history(
+            ["BTC/USD"], end - timedelta(hours=2), end, deadline=BACKFILL_DEADLINE_S
+        )
     finally:
         await src.stop()
 

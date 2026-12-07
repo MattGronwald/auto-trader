@@ -547,8 +547,9 @@ async def test_with_all_write_lookups_hung_a_further_write_is_request_not_sent_i
         start = time.monotonic()
         with pytest.raises(RequestNotSent, match="ConnectTimeout"):
             await h.post("/orders", "/orders", {})
-        # the 4 hung POSTs hold all 4 write-pool connections: the 5th first waits up to one
-        # connect timeout for a pool slot, then up to one for a resolver slot (+ 0.5 s margin)
+        # the pool timeout is 5 s: the 5th write gets a pool slot when the hung POSTs' 0.2 s
+        # lookup timeouts free their connections, then times out (0.2 s) on the resolver
+        # semaphore, whose 4 slots the hung threads still hold (+ 0.5 s margin)
         assert time.monotonic() - start < 2 * 0.2 + 0.5
         for task in hung:
             with pytest.raises(RequestNotSent):

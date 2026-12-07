@@ -195,7 +195,7 @@ Spec `docs/superpowers/specs/2026-12-04-alpaca-fills-ledger-design.md` section 8
 - **The combination works,** so the time read can send its upper bound as `until` (plan call 3).
 - **`until`'s inclusivity is not settled:** included here with `after` set; the 2026-12-04 `until`-only sample returned nothing at the earliest activity's exact time. The design does not depend on it: the upper bound is 5 min + 10 s past `submitted_at`, far from any of the order's own fills. *Bounded:* one account, one window, paper only.
 
-## Trading transport (WP 1.6a, verified 2026-11-22)
+## Trading transport (WP 1.6a, verified 2026-11-22; DNS threads and `api` field WP 1.6c-1, 2026-12-07)
 
 Since WP 1.6a every trading-API call (orders, account, positions, asset rules) goes through
 `broker/alpaca_http.py` on `httpx`. `alpaca-py` stays for the market-data stream only (since
@@ -292,8 +292,11 @@ anyio 4.16.0** (h11 0.16.0 transitive). The mapping `ConnectError`, `ConnectTime
    raises only in a state check before any write (`http11.py`).
 4. **httpx maps the three 1:1.** `httpx/_transports/default.py` `_load_httpcore_exceptions` /
    `map_httpcore_exceptions` map `httpcore.ConnectError`, `ConnectTimeout` and `PoolTimeout` to the
-   `httpx` exceptions of the same name. None of the three has a subclass and httpx raises them
-   nowhere else.
+   `httpx` exceptions of the same name. None of the three has a subclass in httpcore/httpx and httpx
+   raises them nowhere else. Our own `_ResolverClosed` (`broker/alpaca_dns.py`) subclasses
+   `httpcore.ConnectError`; httpx's most-specific exception mapping turns it into
+   `httpx.ConnectError` (verified for httpx 0.28.1), so the argument holds. Re-check on
+   httpx/httpcore upgrades.
 5. **(C1) `start_tls` closes the socket only on `Exception`.** `httpcore/_backends/anyio.py`
    `AnyIOStream.start_tls`: `except Exception: await self.aclose(); raise`. A `CancelledError`
    during the TLS handshake skips the close and would leak the socket. Nothing is written by
@@ -318,7 +321,7 @@ loopback test (a server that never answers the handshake) pins the closing; remo
 makes it fail.
 
 **Re-check all of this on any httpx, httpcore or anyio upgrade:** facts 1-5 (with our own raise
-sites in `broker/alpaca_dns.py` and `ClosingBackend`), the four conditions, the private
+sites in `broker/alpaca_dns.py` and `ClosingBackend`, and the `_ResolverClosed` subclass mapping), the four conditions, the private
 `_pool._network_backend` hook (and the private pool attributes
 `test_production_transports_ignore_env_and_never_retry` reads), and asyncio's numeric-host fast
 path (`_ipaddr_info`) that keeps `ClosingBackend`'s per-address connects (no `%`) off the default
