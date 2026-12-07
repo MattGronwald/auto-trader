@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-market-data-transport-design.md` (PLAN D24). Section numbers below (§4.1 …) refer to it.
 
-**Revisions:** after a Fable review of PR #50 (2026-12-06, "approve with changes", owner go on all): I1 container-type validation, I2 no whole-minute filter, I3 resolver-close test asserts the wiring, M1–M12, and the conditions on the plan's four open calls. Marked "Fable" where a reason is not obvious; spec findings keep their spec labels ("spec I1", "spec M10").
+**Revisions:** after a Fable review of PR #50 (2026-12-06, "approve with changes", owner go on all): I1 container-type validation, I2 no whole-minute filter, I3 resolver-close test asserts the wiring, M1–M12, and the conditions on the plan's four open calls. After the owner's Codex review of PR #50 (2026-12-07, three P2, owner go on all): IPv6 scope ids kept, closed check after taking a slot, smoke pagination under the page cap. Marked "Fable" where a reason is not obvious; spec findings keep their spec labels ("spec I1", "spec M10").
 
 ## Global Constraints
 
@@ -70,8 +70,9 @@
                    getaddrinfo: GetAddrInfo | None = None,          # None → socket.getaddrinfo, looked up at construction
                    thread_factory: Callable[..., threading.Thread] = threading.Thread) -> None
       async def resolve(self, host: str, port: int, timeout: float | None) -> list[str]
-          # de-duplicated sockaddr[0] strings in resolver order (scope id kept for v6 link-local:
-          # use sockaddr[0] as returned, getaddrinfo already appends %zone on macOS)
+          # de-duplicated address strings in resolver order; an IPv6 sockaddr whose scope id
+          # (sockaddr[3]) is nonzero and whose host has no "%" becomes f"{host}%{scope_id}"
+          # (Linux returns the scope only in sockaddr[3]; Codex P2, PR #50)
           # raises httpcore.ConnectError / httpcore.ConnectTimeout from None
       def close(self) -> None          # idempotent; later resolve() raises ConnectError, starts no thread
       @property
@@ -90,6 +91,9 @@ async def resolve(self, host, port, timeout):
     try:
         async with asyncio.timeout(budget):
             await self._slots.acquire()            # asyncio.Semaphore(max_in_flight)
+            if self._closed:                       # Codex P2: closed while waiting for a slot
+                self._slots.release()
+                raise httpcore.ConnectError("resolver closed")
             try:
                 t = self._thread_factory(target=self._lookup, args=(loop, fut, host, port),
                                          name=self._thread_name, daemon=True)
@@ -104,7 +108,13 @@ async def resolve(self, host, port, timeout):
         raise
     except Exception:
         raise httpcore.ConnectError("lookup failed") from None
-    return dedupe([info[4][0] for info in infos])
+    return dedupe([_address(info[4]) for info in infos])
+
+def _address(sockaddr) -> str:   # keep the IPv6 scope (Codex P2): Linux gives ('fe80::1', port, 0, 1)
+    host = sockaddr[0]
+    if len(sockaddr) == 4 and sockaddr[3] and "%" not in host:
+        return f"{host}%{sockaddr[3]}"
+    return host
 ```
 
 `_lookup` (runs in the thread) calls `self._getaddrinfo(host, port, type=socket.SOCK_STREAM)`, catches `BaseException` into the outcome, then `loop.call_soon_threadsafe(self._finish, fut, outcome)` inside `try/except RuntimeError: pass` (closed loop). `_finish` (on the loop) always releases the slot, and sets the result/exception only if `not fut.done()`; an outcome that is a `BaseException` but not an `Exception` (`CancelledError`, `SystemExit`, …) is wrapped in `RuntimeError` before `set_exception`, so it maps to `ConnectError` instead of posing as a cancellation or escaping into the loop (Fable M4). A lookup raising `TimeoutError` (`socket.timeout is TimeoutError`) maps to `ConnectTimeout`; both are `RequestNotSent`. Messages carry no host (the host is config, but keep the transport's "type names only" rule).
@@ -130,6 +140,13 @@ Slot-return timing (Fable M7): a slot comes back only after the released thread 
   async def test_a_lookup_raising_timeout_error_is_connect_timeout()      # socket.timeout is TimeoutError
   async def test_after_close_resolve_raises_without_starting_a_thread()
       # thread_factory spy: zero threads created; close() twice is fine
+  async def test_a_waiter_woken_after_close_starts_no_thread()          # Codex P2, PR #50
+      # max_in_flight=1: lookup A hangs, B waits for the slot; close(); release A; B raises
+      # httpcore.ConnectError and the thread_factory spy saw exactly one thread (A's)
+  async def test_an_ipv6_scope_id_is_kept_and_kept_apart()              # Codex P2, PR #50
+      # fake getaddrinfo → [(AF_INET6, ..., ("fe80::1", 443, 0, 1)), (AF_INET6, ..., ("fe80::1", 443, 0, 2)),
+      #                     (AF_INET6, ..., ("fe80::1%lo0", 443, 0, 1)), (AF_INET6, ..., ("::1", 443, 0, 0))]
+      # → ["fe80::1%1", "fe80::1%2", "fe80::1%lo0", "::1"]
   async def test_a_timed_out_lookup_keeps_its_slot_until_its_thread_returns()
       # max_in_flight=1: hang #1 (timeout 0.1 → ConnectTimeout); #2 → ConnectTimeout without a thread started;
       # release #1; #3 with timeout=2.0 succeeds (it waits in acquire for the slot; M7)
@@ -535,7 +552,7 @@ else: if not exempt: clear back-off (and its logged flag)
 **Files:**
 - Modify: `tests/smoke/test_alpaca_data.py`, `PLAN.md`, any file the sweep finds
 
-- [ ] **Step 1: Smoke.** Turn `source` into an async yield fixture that calls `await source.stop()` after the test (M6). Add `test_history_follows_pages`: a source from `from_settings(settings, ["BTC/USD"], page_limit=10)` (keyword added in Task 4), reading 2 h of BTC/USD; asserts `len(bars) > 10` (more than one page even in quiet hours; Fable M11), sorted, no duplicate `ts`.
+- [ ] **Step 1: Smoke.** Turn `source` into an async yield fixture that calls `await source.stop()` after the test (M6). Add `test_history_follows_pages`: a source from `from_settings(settings, ["BTC/USD"], page_limit=15)` (keyword added in Task 4), reading 2 h of BTC/USD; asserts `len(bars) > 15` (more than one page even in quiet hours; Fable M11), sorted, no duplicate `ts`. At most 120 bars / 15 = 8 pages, under the 10-page cap, so a correct implementation cannot hit the overflow `BrokerError` (Codex P2, PR #50; the overflow case stays in the mocked tests).
 
 - [ ] **Step 2: Run smoke** (owner's keys in `.env`): `uv run pytest -m smoke tests/smoke/test_alpaca_data.py -q`; expected: pass. If no keys in this environment, say so in the PR and leave it to the owner.
 
