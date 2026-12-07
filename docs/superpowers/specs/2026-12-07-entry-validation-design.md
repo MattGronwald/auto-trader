@@ -13,6 +13,10 @@ Revised 2026-12-07 after the Fable review of PR #52, owner go:
 - docs list, fixture claim, `PortfolioState` type, G4 supersession and the late-reason wording
   corrected (5.5, 6, 7).
 
+Revised again 2026-12-07 after the Codex review of PR #52, owner go: "last trade" skips empty
+bars (5.1); held-position age is judged in check 8 at the decision, and dust keeps its exception
+(5.10); the calibrated bounds are one global pair (9).
+
 ## 1. Why
 
 WP 1.6d turns Alpaca paper order writes on. Before that, `RiskEngine.check()` must reject an entry
@@ -43,7 +47,8 @@ Goals:
 - The same ages are re-checked synchronously right before the submit. A late failure marks the row
   `not_submitted`, with no broker call, as the 1.5d-1 late faults do. Its reasons go to the log
   (`risk.entry_not_submitted`); the persisted risk decision stays the approval, as today.
-- Held positions are priced only by a last trade within the same bound.
+- A non-dust held position counts toward exposure only with a last trade within the same bound,
+  judged at the entry decision; dust keeps its exception.
 - Sizing never spends more than the broker's buying power.
 - Alpaca entries below $10 at the limit price are rejected before submission; entries above the
   broker maximum are rejected.
@@ -101,7 +106,10 @@ keeping 10 s (most entries would reject).
    (supersedes the `broker_max_qty` shrink term in G4).
 6. Close/re-entry needs no new code: check 5a (unsettled sell) and the journal's open-trade symbols
    (check 5) already block it. Tests pin both.
-7. Held positions are priced only by a last trade within `max_last_trade_age_s` (Fable review).
+7. Held positions are priced only by a last trade within `max_last_trade_age_s` (Fable review),
+   judged in check 8 at the decision; dust keeps its exception (Codex review of PR #52).
+8. "Last trade" is the newest 1m bar with `volume > 0`; an empty bar never refreshes it (Codex
+   review of PR #52, owner go).
 
 ## 5. Design
 
@@ -114,15 +122,24 @@ keeping 10 s (most entries would reject).
   (`bar.ts + 1 min`), the same convention as the feed's price age (`_observe`).
 
 Price and timestamp must come from the same object, so they can never disagree. The feed gets one
-new query, `last_trade(symbol) -> tuple[float, datetime] | None`: close and end of the newest 1m
-bar, pending or verified, chosen exactly as `last_price` chooses it today. `RiskMarketView` gains
-it; the entry gather and the held-position pricing (5.10) use it instead of `last_price`.
-**(builder call:** the method name, and whether `last_price` is kept, reimplemented on top of it or
-removed once nothing calls it.)
+new query, `last_trade(symbol) -> tuple[float, datetime] | None`: close and end of the newest
+**traded** 1m bar, i.e. the newest bar with `volume > 0` among the pending bars and the verified
+history (searching the history backwards, not only its last element). `None` when there is no such
+bar, which rejects (check 2). `RiskMarketView` gains it; the entry gather and the held-position
+pricing (5.10) use it instead of `last_price`. **(builder call:** the method name, and whether
+`last_price` is kept, reimplemented on top of it or removed once nothing calls it.)
+
+Why traded bars only (Codex review of PR #52, owner go): Alpaca sends bars with no trades (`n: 0`,
+`docs/alpaca-notes.md`), and the feed accepts them (`test_zero_volume_bar_is_accepted`). Taking the
+newest bar of any kind would let a fresh empty bar refresh the age while the last real trade is much
+older; the bound would then measure bar freshness, not trade age. `Bar` keeps `volume` but not `n`,
+so `volume > 0` is the evidence of a trade. Bars restored by the backfill keep their volume, so the
+rule is the same after a restart. That an `n: 0` bar has volume 0 is assumed, not recorded in a
+fixture; the plan confirms it against Alpaca's docs.
 
 Two properties of the data, both visible only as rejection reasons:
-- "Last trade" is the newest 1m bar's close, not a trade print; the feed subscribes to no trades.
-  Crypto bars are sparse, so on a quiet symbol the 120 s bound rejects entries.
+- "Last trade" is the newest traded 1m bar's close, not a trade print; the feed subscribes to no
+  trades. Crypto bars are sparse, so on a quiet symbol the 120 s bound rejects entries.
 - `Quote.ts` is Alpaca's timestamp of the last book change: quotes arrive only on changes (a 65 s
   live probe: BTC 0-4 quotes, ETH 5, SOL 0, `docs/alpaca-notes.md`). An unchanged, still valid book
   therefore ages. The 60 s start value and the measurement in 5.9 are the answer to that.
@@ -130,7 +147,7 @@ Two properties of the data, both visible only as rejection reasons:
 ### 5.2 The age rule (one pure helper)
 
 A pure function in `risk/checks.py`, used by `check_entry`, the pre-submit re-check and the
-held-position pricing:
+held-position age in check 8:
 
 ```
 market_age_faults(market, now, limits) -> tuple[str, ...]
@@ -142,7 +159,8 @@ For the quote, then the last trade:
 - `now - ts > max_*_age_s` → fault (`"quote 74.2 s old > 60 s"`).
 
 The 2 s tolerance is a module constant (`CLOCK_SKEW_TOLERANCE_S`), not config **(builder call)**.
-5.10 needs the last-trade rule alone; how the helper is split for that is a **(builder call)**.
+Check 8 (5.10) needs the last-trade rule alone; how the helper is split for that is a
+**(builder call)**.
 
 `check_entry` gains a keyword `now: datetime`. In check 2, right after "no quote or last trade" and
 before the crossed/invalid-quote check, it rejects on the first fault. The `stale` flag check stays:
@@ -238,16 +256,29 @@ the log line is the default because candidates are already logged there.)
 
 ### 5.10 Pricing held positions
 
-`_held_positions` (`risk/engine.py`) prices a holding with `last_trade` and sets `market_value`
-only when the feed is not stale for the symbol **and** the last trade passes the last-trade age
-rule against the engine's wall clock at that moment. Otherwise `market_value` stays `None`, and
-check 8 rejects the entry (`"held position X has no current price"`), as it already does for an
-unpriced holding.
+The age is judged at the entry decision, not when the holding is marked (Codex review of PR #52):
+`_gather_entry` marks holdings before the awaited `asset_rules` lookup and journal reads, so a mark
+119 s old at marking time can be past the bound by check 8.
 
-Effects: a quiet held symbol now blocks a further entry. The 60 s equity snapshot also calls
-`_held_positions`; its exposure figure is informational and falls back to cost basis for an
-unpriced holding (`_write_snapshot`), so it changes slightly, and nothing reads it for a limit.
-Exits never call `_held_positions`.
+- `HeldPosition` gains `price_ts: AwareDatetime | None`, the end of the bar its `market_value` came
+  from (`None` when unpriced).
+- `_held_positions` (`risk/engine.py`) prices a holding with `last_trade` when the feed is not
+  stale for the symbol, sets `market_value` and `price_ts` together, and applies no age rule
+  itself.
+- Check 8 (pure, `now` = `snap_wall` from 5.3, the same reading as the candidate's ages) treats a
+  holding as unpriced when `market_value` is `None` **or** its `price_ts` fails the last-trade age
+  rule (missing, too old, ahead beyond the skew tolerance). A **non-dust** unpriced holding rejects
+  the entry (`"held position X has no current price"`, the age in the reason when that is the
+  cause). Dust keeps its exception: unpriced dust, an aged price included, is ignored; priced dust
+  still counts (`test_unpriced_dust_is_ignored_and_priced_dust_still_counts`). An unsellable
+  remainder on a quiet symbol must not block every entry.
+- The pre-submit re-check (5.4) covers the price in the order only; held marks are judged once, at
+  check 8. They feed the exposure sum, not the order's price.
+
+Effects: a quiet non-dust held symbol now blocks a further entry. The 60 s equity snapshot also
+calls `_held_positions`; it applies no age rule, as today, and its exposure figure stays
+informational (falling back to cost basis for an unpriced holding, `_write_snapshot`); nothing reads
+it for a limit. Exits never call `_held_positions`.
 
 ## 6. Config
 
@@ -274,7 +305,8 @@ prior. Harmless today: there are no Alpaca trades yet.
   paragraph (age faults now among the late reasons).
 - `risk/engine.py` module docstring (the late re-check list) and `_held_positions` docstring.
 - `risk/checks.py` module docstring (check 2 and 7 contents).
-- `risk/types.py`: `MarketSnapshot`, `PortfolioState` and `HeldPosition.market_value` comments.
+- `risk/types.py`: `MarketSnapshot`, `PortfolioState` and `HeldPosition.market_value` comments
+  (and the new `price_ts`); `risk/checks.py` check 8's comment (age judged there, dust exception).
 - `core/feed.py`: the `last_price` docstring ("used for marking and price sanity") and the new
   query.
 - `core/scanner.py`: the `MarketView` protocol and the candidate log fields.
@@ -297,6 +329,8 @@ Pure (`tests/unit/risk/`, 100 % branch coverage holds):
 - buying power `None` rejects before sizing; below cash it bounds the cash cap; above cash, cash
   bounds it;
 - min notional at exactly $10 passes, just below rejects; max notional just above rejects.
+- check 8 (5.10): a non-dust holding with `price_ts` missing, too old or ahead beyond the
+  tolerance rejects; dust is ignored in each of those cases; priced, fresh dust still counts.
 
 Engine (`tests/unit/risk/test_engine.py`, injected clocks, no wall-clock timing):
 - a quote that arrives during a slow gather is not reported as "ahead of clock" (5.3);
@@ -305,8 +339,17 @@ Engine (`tests/unit/risk/test_engine.py`, injected clocks, no wall-clock timing)
 - a wall clock stepped back during the gate await does not rescue an aged snapshot (monotonic
   elapsed, 5.4);
 - a fresher quote in the feed at submit time does not rescue an old snapshot (5.4);
-- a held position whose last trade is older than the bound gets `market_value=None` and the entry
-  rejects in check 8; a fresh one is priced (5.10).
+- held positions (5.10): a non-dust holding whose mark ages past the bound between `_held_positions`
+  and check 8 (clock advanced across the awaited `asset_rules`/journal reads) rejects the entry; a
+  fresh one is counted; dust with an aged price is ignored and the entry passes.
+
+Feed (`last_trade`, 5.1):
+- an empty bar (`volume` 0) newer than a traded bar is skipped: the traded bar's close and end are
+  returned;
+- a fresh empty bar after a traded bar that is past the bound: the entry rejects on last-trade age;
+- only empty bars (or none) → `None`;
+- the newest traded bar is found in the verified history when it is not the last element, and
+  among pending bars.
 
 Broker:
 - Alpaca `get_account` parses `non_marginable_buying_power`; a missing, malformed or negative value
@@ -325,8 +368,9 @@ Config: both fields required; `0` and negative refused.
 ## 9. Follow-ups (not in this WP)
 
 - **Before 1.6d:** set `max_quote_age_s` and `max_last_trade_age_s` from the `scanner.candidate`
-  ages (5.9), per symbol. 1.6d paper acceptance must show admitted entries on every universe
-  symbol, not only rejections on age.
+  ages (5.9): one global pair, chosen using the ages measured on every universe symbol (no
+  per-symbol limits; that would need a new profile shape). 1.6d paper acceptance must show admitted
+  entries on every universe symbol, not only rejections on age.
 - 1.6d paper acceptance: check that a qty-based IOC limit buy sized right at the cash cap
   (`buying_power / (entry * (1 + taker))`) is accepted. Nobody has measured whether Alpaca reserves
   more than qty x limit for such a buy. The $10 notional order that used about $9.80 hints at a
