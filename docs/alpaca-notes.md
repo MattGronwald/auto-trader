@@ -195,11 +195,10 @@ Spec `docs/superpowers/specs/2026-12-04-alpaca-fills-ledger-design.md` section 8
 - **The combination works,** so the time read can send its upper bound as `until` (plan call 3).
 - **`until`'s inclusivity is not settled:** included here with `after` set; the 2026-12-04 `until`-only sample returned nothing at the earliest activity's exact time. The design does not depend on it: the upper bound is 5 min + 10 s past `submitted_at`, far from any of the order's own fills. *Bounded:* one account, one window, paper only.
 
-## Trading transport (WP 1.6a, verified 2026-11-22; DNS threads and `api` field WP 1.6c-1, 2026-12-07)
+## Trading transport (WP 1.6a, verified 2026-11-22)
 
 Since WP 1.6a every trading-API call (orders, account, positions, asset rules) goes through
-`broker/alpaca_http.py` on `httpx`. `alpaca-py` stays for the market-data stream only (since
-WP 1.6c-1 market-data REST also runs on `alpaca_http.py`, see "Market data (2026-12-06)").
+`broker/alpaca_http.py` on `httpx`. `alpaca-py` stays for market data only (until WP 1.6c).
 
 **Why not `alpaca-py` for trading.** Its `TradingClient` (0.44) is built on `requests` and sends
 every request without a timeout; `TradingClient.__init__` exposes no timeout or retry setting, so
@@ -207,8 +206,7 @@ neither can be changed without writing private attributes. It retries 429 and 50
 POST). A retried `POST /orders` or a hang
 the engine's I/O budget cannot cut off defeats the "not sent" argument (SPEC §4.6, PLAN D22).
 Its sync calls also needed `to_thread`, which cannot be cancelled once running. The new transport
-has fixed timeouts and no retries; its only threads are its own DNS-lookup threads (below, since
-WP 1.6c-1).
+has fixed timeouts, no retries and no threads.
 
 **Settings.** `httpx.Timeout(connect=3, write=5, read=5, pool=2)`. The connect timeout applies to
 TCP and to the TLS handshake **separately**, so a connect that never completes raises
@@ -216,6 +214,103 @@ TCP and to the TLS handshake **separately**, so a connect that never completes r
 pool, 4 connections; write client (`POST /orders`, `DELETE /orders/{id}`): 4 connections, no
 keep-alive, a fresh connection per write. `retries=0`, no redirects, `trust_env=False`, TLS
 verification on, no cookies kept.
+
+**Rate limit and request budget.** Alpaca's trading API allows 200 requests per minute. The 2 s
+order-sync loop and the Position Manager call `asset_rules` per symbol, so uncached, three
+unsettled orders on three symbols already use about 180 of the 200. `AlpacaBroker` caches
+`asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); the $10 buy minimum, not
+`min_order_size`, decides what is orderable, so the cache is safe. 1.6d has to measure the real
+request rate before enabling writes (PLAN 1.6 row).
+
+**Response values.** Decimals must be plain decimal strings (`-?digits(.digits)?`, the form every
+recorded response uses; whitespace, `_`, a `+`, an exponent, NaN or Infinity fail the read) and in
+range: equity, a position's qty and entry price at least 0, `qty_available` between 0 and `qty`,
+one position row per symbol, an order's `qty` and `filled_avg_price` above 0, `filled_qty` at most
+`qty`, and equal to `qty` for a `filled` order (every recorded `filled` response with a `qty`
+reports equality; Codex round 3 on PR #43, 2026-11-23). Account `cash` is not range-checked (a margin account can show it below zero). A value
+out of range is a `BrokerError` naming the request id, never the value (Fable review 2 M2,
+2026-11-23).
+
+**Logging.** One `alpaca.http` line per call that returns or raises: method, path template, order
+id (own field), status or error type, elapsed ms, `X-Request-ID`; Alpaca's `message` for a non-2xx.
+Never headers or keys. A call cancelled in flight (the engine's I/O budget, a shutdown) writes
+none until WP 1.6d (PLAN 1.6 row).
+The request id is also in every `BrokerError` message raised from a response, so an operator can
+quote it to Alpaca.
+
+### Why a connect failure proves "not sent" (httpx/httpcore verification)
+
+`RequestNotSent` (recorded `not_submitted`, no resolver, no incident) rests on httpcore/httpx
+internals. Verified 2026-11-22 by reading the installed sources: **httpx 0.28.1, httpcore 1.0.9,
+anyio 4.16.0** (h11 0.16.0 transitive). The mapping `ConnectError`, `ConnectTimeout` and
+`PoolTimeout` to `RequestNotSent` is safe only if these five facts hold:
+
+1. **The connection is fully established before the first request byte.** In
+   `httpcore/_async/connection.py` `AsyncHTTPConnection.handle_async_request`, `_connect()`
+   (`connect_tcp`, then `start_tls` for https) returns before the request reaches the HTTP/1.1
+   connection. `ConnectError` / `ConnectTimeout` are raised only by the exception maps in
+   `httpcore/_backends/anyio.py` (`connect_tcp`, `connect_unix_socket`, `start_tls`); there is no
+   other raise site (`connection.py` only catches them, in the retry loop that `retries=0`
+   disables).
+2. **A write-phase failure closes the connection.** `httpcore/_async/http11.py`
+   `handle_async_request`: `WriteError` is suppressed and the response is read (so the outcome
+   is a read error or a status, never a connect error); any other exception, `CancelledError`
+   included, runs `_response_closed` under `AsyncShieldCancellation` in the `except BaseException`
+   path, which closes the stream. A cancelled write is cut off, not finished.
+3. **`PoolTimeout` only around the wait for a connection.** `httpcore/_synchronization.py`
+   `AsyncEvent.wait` is its only async raise site, reached from
+   `AsyncPoolRequest.wait_for_connection` (`connection_pool.py`) before any connection handles the
+   request. The pool's retry loop re-queues only on `ConnectionNotAvailable`, which HTTP/1.1
+   raises only in a state check before any write (`http11.py`).
+4. **httpx maps the three 1:1.** `httpx/_transports/default.py` `_load_httpcore_exceptions` /
+   `map_httpcore_exceptions` map `httpcore.ConnectError`, `ConnectTimeout` and `PoolTimeout` to the
+   `httpx` exceptions of the same name. None of the three has a subclass and httpx raises them
+   nowhere else.
+5. **(C1) `start_tls` closes the socket only on `Exception`.** `httpcore/_backends/anyio.py`
+   `AnyIOStream.start_tls`: `except Exception: await self.aclose(); raise`. A `CancelledError`
+   during the TLS handshake skips the close and would leak the socket. Nothing is written by
+   then, so the request is still "not sent", but the connection must not leak.
+
+**Conditions** the transport keeps and the argument needs (each pinned by a unit test,
+`test_production_transports_ignore_env_and_never_retry`):
+- **no proxy**: the proxy modules call `start_tls` after bytes were written. A plain
+  `httpcore.AsyncConnectionPool` is built (`proxy` unset) and the clients use `trust_env=False`;
+  the test checks the pool's type is exactly `AsyncConnectionPool` (`AsyncHTTPProxy` subclasses
+  it) and that no proxy transport is mounted;
+- **HTTP/1.1 only**: `http2=False` (ALPN offers `http/1.1` only);
+- **`retries=0`** on the transport;
+- **the anyio backend**: `ClosingBackend` delegates to `httpcore.AnyIOBackend`.
+
+**The closing backend (C1).** `ClosingBackend` wraps httpcore's anyio backend and closes the
+inner stream when `start_tls` ends in a `BaseException` (cancellation), then re-raises. httpx has
+no public hook for a network backend, so `make_transport` sets the **private**
+`transport._pool._network_backend` after construction (httpcore reads it per new connection). A
+loopback test (a server that never answers the handshake) pins the closing; removing the line
+makes it fail.
+
+**Re-check all of this on any httpx, httpcore or anyio upgrade:** facts 1-5, the four conditions
+and the private `_pool._network_backend` hook (and the private pool attributes
+`test_production_transports_ignore_env_and_never_retry` reads). The verified versions are
+the ones `uv.lock` resolves (exact pins there). `pyproject.toml` declares ranges
+(`httpx>=0.28.1,<0.29`, `httpcore>=1.0.9,<1.1`, `anyio>=4.16,<5`) that allow upgrades, for
+example a `uv lock --upgrade`; any version change in the lock requires re-running this
+verification. `test_the_transport_runs_on_the_versions_the_not_sent_proof_was_verified_on`
+(`tests/unit/broker/test_alpaca_http.py`, `VERIFIED_TRANSPORT_VERSIONS`, also pins h11) fails on
+any such change until the pin is moved, which is done only after this verification. If a fact no longer holds, `RequestNotSent` is unsafe: stop and take it to
+the owner.
+
+### Changes since WP 1.6c-1 (2026-12-07)
+
+The text above is the 2026-11-22 record. WP 1.6c-1 (spec
+`docs/superpowers/specs/2026-12-06-market-data-transport-design.md`) changed the transport as
+follows; where this block and the text above disagree, this block is current.
+
+- **alpaca-py and threads.** `alpaca-py` now stays for the market-data **stream** only:
+  market-data REST runs on `alpaca_http.py` too (`AlpacaDataHttp`, see "Market data
+  (2026-12-06)"). The transport's only threads are its own DNS-lookup threads (below); "no
+  threads" above no longer holds.
+- **Logging.** Every `alpaca.http` line also carries `api` (`"trading"` here, `"data"` for
+  market data).
 
 **DNS on the trading clients' own threads (WP 1.6c-1, spec 2026-12-06 §4.1).** Each trading
 client's `ClosingBackend` resolves the host with `socket.getaddrinfo` on a daemon thread per
@@ -240,99 +335,21 @@ host containing `%`; Fable M1, Codex P2 round 2). Such addresses are skipped (lo
 (which only skipped the lookup); Alpaca's hostnames never resolve to link-local addresses. With
 that, the trading path (exits included) does not depend on asyncio's default executor.
 
-**Rate limit and request budget.** Alpaca's trading API allows 200 requests per minute. The 2 s
-order-sync loop and the Position Manager call `asset_rules` per symbol, so uncached, three
-unsettled orders on three symbols already use about 180 of the 200. `AlpacaBroker` caches
-`asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); the $10 buy minimum, not
-`min_order_size`, decides what is orderable, so the cache is safe. 1.6d has to measure the real
-request rate before enabling writes (PLAN 1.6 row).
-
-**Response values.** Decimals must be plain decimal strings (`-?digits(.digits)?`, the form every
-recorded response uses; whitespace, `_`, a `+`, an exponent, NaN or Infinity fail the read) and in
-range: equity, a position's qty and entry price at least 0, `qty_available` between 0 and `qty`,
-one position row per symbol, an order's `qty` and `filled_avg_price` above 0, `filled_qty` at most
-`qty`, and equal to `qty` for a `filled` order (every recorded `filled` response with a `qty`
-reports equality; Codex round 3 on PR #43, 2026-11-23). Account `cash` is not range-checked (a margin account can show it below zero). A value
-out of range is a `BrokerError` naming the request id, never the value (Fable review 2 M2,
-2026-11-23).
-
-**Logging.** One `alpaca.http` line per call that returns or raises: `api="trading"`, method,
-path template, order id (own field), status or error type, elapsed ms, `X-Request-ID`; Alpaca's
-`message` for a non-2xx. Never headers or keys. A call cancelled in flight (the engine's I/O budget, a shutdown) writes
-none until WP 1.6d (PLAN 1.6 row).
-The request id is also in every `BrokerError` message raised from a response, so an operator can
-quote it to Alpaca.
-
-### Why a connect failure proves "not sent" (httpx/httpcore verification)
-
-`RequestNotSent` (recorded `not_submitted`, no resolver, no incident) rests on httpcore/httpx
-internals. Verified 2026-11-22 by reading the installed sources: **httpx 0.28.1, httpcore 1.0.9,
-anyio 4.16.0** (h11 0.16.0 transitive). The mapping `ConnectError`, `ConnectTimeout` and
-`PoolTimeout` to `RequestNotSent` is safe only if these five facts hold:
-
-1. **The connection is fully established before the first request byte.** In
-   `httpcore/_async/connection.py` `AsyncHTTPConnection.handle_async_request`, `_connect()`
-   (`connect_tcp`, then `start_tls` for https) returns before the request reaches the HTTP/1.1
-   connection. In httpcore/httpx, `ConnectError` / `ConnectTimeout` are raised only by the
-   exception maps in `httpcore/_backends/anyio.py` (`connect_tcp`, `connect_unix_socket`,
-   `start_tls`); `connection.py` only catches them, in the retry loop that `retries=0` disables.
-   Since WP 1.6c-1 our own code raises them too, inside `connect_tcp` and before any socket
-   exists: `ThreadResolver.resolve` (`broker/alpaca_dns.py`; lookup failure, timeout, closed
-   resolver) and `ClosingBackend.connect_tcp` (`broker/alpaca_http.py`; no usable address, every
-   address attempt failed). There is no other raise site.
-2. **A write-phase failure closes the connection.** `httpcore/_async/http11.py`
-   `handle_async_request`: `WriteError` is suppressed and the response is read (so the outcome
-   is a read error or a status, never a connect error); any other exception, `CancelledError`
-   included, runs `_response_closed` under `AsyncShieldCancellation` in the `except BaseException`
-   path, which closes the stream. A cancelled write is cut off, not finished.
-3. **`PoolTimeout` only around the wait for a connection.** `httpcore/_synchronization.py`
-   `AsyncEvent.wait` is its only async raise site, reached from
-   `AsyncPoolRequest.wait_for_connection` (`connection_pool.py`) before any connection handles the
-   request. The pool's retry loop re-queues only on `ConnectionNotAvailable`, which HTTP/1.1
-   raises only in a state check before any write (`http11.py`).
-4. **httpx maps the three 1:1.** `httpx/_transports/default.py` `_load_httpcore_exceptions` /
-   `map_httpcore_exceptions` map `httpcore.ConnectError`, `ConnectTimeout` and `PoolTimeout` to the
-   `httpx` exceptions of the same name. None of the three has a subclass in httpcore/httpx and httpx
-   raises them nowhere else. Our own `_ResolverClosed` (`broker/alpaca_dns.py`) subclasses
-   `httpcore.ConnectError`; httpx's most-specific exception mapping turns it into
-   `httpx.ConnectError` (verified for httpx 0.28.1), so the argument holds. Re-check on
-   httpx/httpcore upgrades.
-5. **(C1) `start_tls` closes the socket only on `Exception`.** `httpcore/_backends/anyio.py`
-   `AnyIOStream.start_tls`: `except Exception: await self.aclose(); raise`. A `CancelledError`
-   during the TLS handshake skips the close and would leak the socket. Nothing is written by
-   then, so the request is still "not sent", but the connection must not leak.
-
-**Conditions** the transport keeps and the argument needs (each pinned by a unit test,
-`test_production_transports_ignore_env_and_never_retry`):
-- **no proxy**: the proxy modules call `start_tls` after bytes were written. A plain
-  `httpcore.AsyncConnectionPool` is built (`proxy` unset) and the clients use `trust_env=False`;
-  the test checks the pool's type is exactly `AsyncConnectionPool` (`AsyncHTTPProxy` subclasses
-  it) and that no proxy transport is mounted;
-- **HTTP/1.1 only**: `http2=False` (ALPN offers `http/1.1` only);
-- **`retries=0`** on the transport;
-- **the anyio backend**: `ClosingBackend` delegates TCP to `httpcore.AnyIOBackend` (per resolved
-  address for the trading clients) and TLS to its stream.
-
-**The closing backend (C1).** `ClosingBackend` wraps httpcore's anyio backend and closes the
-inner stream when `start_tls` ends in a `BaseException` (cancellation), then re-raises. httpx has
-no public hook for a network backend, so `make_transport` sets the **private**
-`transport._pool._network_backend` after construction (httpcore reads it per new connection). A
-loopback test (a server that never answers the handshake) pins the closing; removing the line
-makes it fail.
-
-**Re-check all of this on any httpx, httpcore or anyio upgrade:** facts 1-5 (with our own raise
-sites in `broker/alpaca_dns.py` and `ClosingBackend`, and the `_ResolverClosed` subclass mapping), the four conditions, the private
-`_pool._network_backend` hook (and the private pool attributes
-`test_production_transports_ignore_env_and_never_retry` reads), and asyncio's numeric-host fast
-path (`_ipaddr_info`) that keeps `ClosingBackend`'s per-address connects (no `%`) off the default
-executor. The verified versions are
-the ones `uv.lock` resolves (exact pins there). `pyproject.toml` declares ranges
-(`httpx>=0.28.1,<0.29`, `httpcore>=1.0.9,<1.1`, `anyio>=4.16,<5`) that allow upgrades, for
-example a `uv lock --upgrade`; any version change in the lock requires re-running this
-verification. `test_the_transport_runs_on_the_versions_the_not_sent_proof_was_verified_on`
-(`tests/unit/broker/test_alpaca_http.py`, `VERIFIED_TRANSPORT_VERSIONS`, also pins h11) fails on
-any such change until the pin is moved, which is done only after this verification. If a fact no longer holds, `RequestNotSent` is unsafe: stop and take it to
-the owner.
+- **Fact 1, new raise sites.** `ConnectError` / `ConnectTimeout` are still raised only by the
+  exception maps in `httpcore/_backends/anyio.py` *within httpcore/httpx*. Our own code now
+  raises them too, inside `connect_tcp` and before any socket exists: `ThreadResolver.resolve`
+  (`broker/alpaca_dns.py`; lookup failure, malformed lookup row, timeout, closed resolver) and
+  `ClosingBackend.connect_tcp` (`broker/alpaca_http.py`; no usable address, every address
+  attempt failed). There is no other raise site.
+- **Fact 4, one subclass.** "None of the three has a subclass" now holds for httpcore/httpx
+  only: our own `_ResolverClosed` (`broker/alpaca_dns.py`) subclasses `httpcore.ConnectError`,
+  and httpx's most-specific exception mapping turns it into `httpx.ConnectError` (verified for
+  httpx 0.28.1), so the argument holds.
+- **Condition "the anyio backend".** `ClosingBackend` delegates TCP to `httpcore.AnyIOBackend`
+  (per resolved address for the trading clients) and TLS to its stream.
+- **Re-check list.** On any httpx, httpcore or anyio upgrade also re-check our own raise sites
+  above, the `_ResolverClosed` mapping, and asyncio's numeric-host fast path (`_ipaddr_info`)
+  that keeps `ClosingBackend`'s per-address connects (no `%`) off the default executor.
 
 ## Market data (2026-10-11)
 

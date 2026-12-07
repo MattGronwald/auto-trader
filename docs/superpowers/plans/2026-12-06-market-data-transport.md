@@ -455,6 +455,7 @@ Validation (§4.3), one helper per envelope:
   DATA_BACKOFF_S = 5.0
   ```
   Back-off keys: `"history"` and `f"latest:{symbol}"`. **Plan decision (accepted by the Fable review with conditions):** the backfill is told apart by its deadline — a `history` call with `deadline > HISTORY_DEADLINE_S` neither checks nor sets the back-off (the backfill is the only such caller). This keeps the protocol change to the one keyword the spec allows. It is documented on `BarSource.history` in `core/feed.py` (not only in the adapter), and a test pins that `deadline=8.0` and smaller are not exempt.
+  *Amended 2026-12-07 (owner, after the Fable review of PR #51):* replaced by an explicit keyword `backoff: bool = True` on `BarSource.history`; the backfill passes `backoff=False` and `exempt = not backoff`. The test now pins that no deadline (8 s, 1 s or 60 s) exempts a call by itself.
 
 Per call:
 ```python

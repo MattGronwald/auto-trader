@@ -58,6 +58,7 @@ class RestSource:
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         return [b for b in self.bars if b.symbol in symbols and start <= b.ts < end]
 

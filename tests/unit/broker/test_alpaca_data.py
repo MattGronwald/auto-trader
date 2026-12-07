@@ -813,8 +813,8 @@ async def test_the_backfill_call_is_exempt(make: Make) -> None:
 
     clock.t = 101.0
     with pytest.raises(BrokerError, match="HTTP 503"):  # sent despite the back-off ...
-        await src.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S)
-    assert await src.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S) == []
+        await src.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S, backoff=False)
+    assert await src.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S, backoff=False) == []
     with pytest.raises(BrokerError, match="backing off"):  # ... its success cleared nothing
         await src.history(BOTH, P0, P1)
     clock.t = 105.0  # ... and its failure extended nothing
@@ -825,12 +825,12 @@ async def test_the_backfill_call_is_exempt(make: Make) -> None:
     fresh_script = Script(503, 200)
     fresh = make(fresh_script, monotonic=clock)
     with pytest.raises(BrokerError, match="HTTP 503"):
-        await fresh.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S)
+        await fresh.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S, backoff=False)
     assert await fresh.history(BOTH, P0, P1) == []  # a backfill failure starts no back-off
 
 
-@pytest.mark.parametrize("deadline", [HISTORY_DEADLINE_S, 1.0])
-async def test_default_and_shorter_deadlines_are_not_exempt(make: Make, deadline: float) -> None:
+@pytest.mark.parametrize("deadline", [HISTORY_DEADLINE_S, 1.0, BACKFILL_DEADLINE_S])
+async def test_the_deadline_alone_never_exempts_a_call(make: Make, deadline: float) -> None:
     clock = Mono()
     script = Script(503, 200)
     src = make(script, monotonic=clock)

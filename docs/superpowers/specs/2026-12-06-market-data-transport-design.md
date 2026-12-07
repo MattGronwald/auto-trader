@@ -239,6 +239,10 @@ per symbol) fail fast with `BrokerError("alpaca data <call> backing off")` for 5
 clears it. The backfill call is exempt (one call at startup). The feed is unchanged: its
 per-tick verification retry now meets the fast failure on 4 of every 5 ticks. The fast
 failure takes no time, so the tick budget below is unaffected.
+*Amended 2026-12-07 (owner, after the Fable review of PR #51):* the backfill is no longer told
+apart by its deadline. `BarSource.history` gains a second keyword, `backoff: bool = True`;
+`MarketFeed.backfill` passes `backoff=False`, and only that flag exempts a call. A long deadline
+alone no longer skips the back-off. This supersedes every "one keyword" statement in this spec.
 
 **Page cap.** `history` follows `next_page_token` with `limit=10000` per page and fails with
 `BrokerError` if a token remains after 10 pages; it never returns a partial history. The

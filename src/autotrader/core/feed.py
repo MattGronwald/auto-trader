@@ -116,13 +116,13 @@ class BarSource(Protocol):
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         """1m bars with start <= ts < end, oldest first, within `deadline` seconds in total.
 
-        The window verification uses the default; `backfill` passes `BACKFILL_DEADLINE_S`.
-        A deadline above `HISTORY_DEADLINE_S` marks the backfill call (its only caller): the
-        Alpaca source then neither checks, starts nor clears its 5 s back-off (spec 1.6c-1
-        4.2). `HISTORY_DEADLINE_S` itself and anything shorter are not exempt."""
+        The window verification uses the defaults; `backfill` passes `BACKFILL_DEADLINE_S`
+        and `backoff=False`: the Alpaca source then neither checks, starts nor clears its 5 s
+        back-off (spec 1.6c-1 4.2). The deadline alone never exempts a call."""
         ...
 
     async def latest(self, symbol: str) -> Latest: ...
@@ -246,7 +246,7 @@ class MarketFeed:
         # Same rule as tick(): a window is only final once its end + grace has passed.
         self._finalized_until = bucket_start(now - self._grace, self._window)
         fetched = await self._source.history(
-            self._symbols, start, end, deadline=BACKFILL_DEADLINE_S
+            self._symbols, start, end, deadline=BACKFILL_DEADLINE_S, backoff=False
         )
         async with self._sessions() as session:
             await repo.upsert_bars(session, [b for b in fetched if _valid_bar(b, source="rest")])

@@ -70,6 +70,7 @@ class StreamingSource:
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         return []
 
@@ -1319,6 +1320,7 @@ class QuotingSource(StreamingSource):
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         if self.fail_history:
             raise ConnectionError("data API down")
@@ -1880,6 +1882,7 @@ class BreakoutSource(QuotingSource):
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         five = timedelta(minutes=5)
         closed_until = bucket_start(end, five)  # the feed's grace is 0 (see _record_feed)

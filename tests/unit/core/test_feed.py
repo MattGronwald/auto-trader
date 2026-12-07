@@ -67,6 +67,7 @@ class FakeSource:
         self.bars = list(bars)
         self.history_calls: list[tuple[tuple[str, ...], datetime, datetime]] = []
         self.history_deadlines: list[float] = []
+        self.history_backoffs: list[bool] = []
         self.latest_bar: dict[str, Bar] = {}
         self.latest_quote: dict[str, Quote] = {}
         self.latest_calls = 0
@@ -82,9 +83,11 @@ class FakeSource:
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         self.history_calls.append((tuple(symbols), start, end))
         self.history_deadlines.append(deadline)
+        self.history_backoffs.append(backoff)
         if self.fail_history:
             raise ConnectionError("rest down")
         result = [b for b in self.bars if b.symbol in symbols and start <= b.ts < end]
@@ -269,7 +272,7 @@ async def test_backfilled_current_window_is_finalised_later(
     assert [(e.timeframe, e.bar_ts) for e in announced] == [("5m", T0 + 30 * M)]
 
 
-async def test_backfill_passes_the_backfill_deadline_and_tick_the_default(
+async def test_backfill_passes_the_backfill_deadline_and_no_backoff_and_tick_the_defaults(
     sessions: async_sessionmaker[AsyncSession], bus: EventBus
 ) -> None:
     clock = Clock(T0 + 32 * M)
@@ -281,6 +284,7 @@ async def test_backfill_passes_the_backfill_deadline_and_tick_the_default(
     await feed.tick()  # verifies the due 5m window
 
     assert source.history_deadlines == [BACKFILL_DEADLINE_S, HISTORY_DEADLINE_S] == [60.0, 8.0]
+    assert source.history_backoffs == [False, True]  # only the backfill skips the back-off
 
 
 # --- live bars -----------------------------------------------------------------------

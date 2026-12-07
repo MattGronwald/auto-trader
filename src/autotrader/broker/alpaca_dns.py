@@ -93,10 +93,15 @@ class ThreadResolver:
                         daemon=True,
                     )
                     thread.start()
-                except BaseException:
-                    self._slots.release()  # a failed start leaves the slot with the caller
+                except Exception:
+                    # A failed start leaves the slot with the caller. Not BaseException: a
+                    # KeyboardInterrupt inside start() may land after the thread launched, and
+                    # its `_finish` would release the slot a second time.
+                    self._slots.release()
                     raise
                 infos = await fut  # from here the thread owns the slot
+                # inside the try: a malformed row is a lookup failure, never "maybe sent"
+                addresses = list(dict.fromkeys(_address(info[4]) for info in infos))
         except TimeoutError:
             raise httpcore.ConnectTimeout("lookup timed out") from None
         except asyncio.CancelledError:
@@ -105,7 +110,7 @@ class ThreadResolver:
             raise
         except Exception:
             raise httpcore.ConnectError("lookup failed") from None
-        return list(dict.fromkeys(_address(info[4]) for info in infos))
+        return addresses
 
     def _lookup(
         self,

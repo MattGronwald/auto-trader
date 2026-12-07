@@ -709,6 +709,16 @@ flight (the engine's I/O budget ran out, or a shutdown cut it) writes **no** `al
 until WP 1.6d adds one (PLAN 1.6 row): for such a call, e.g. a submit that ended `unknown` on a
 timeout, the engine's `risk.*` line is the only record, and there is no request id.
 
+**DNS outage on the trading side.** Trading lookups run on their own threads, 2 for reads and 4
+for writes (orders), each lookup cut after the 3 s connect timeout. A lookup that hangs in the
+OS resolver keeps its thread, and its slot, until the OS gives up (often tens of seconds). Once
+all slots of a client are held, every further call of that client that needs a new connection
+(every write: no keep-alive) fails after 3 s with `error="ConnectTimeout"` without trying a
+lookup; a write ends as not sent (`RequestNotSent`), so it is safe to retry. Recovery lags DNS:
+calls succeed again only as the hung threads return, even after DNS is back. No action beyond
+fixing DNS. The market-data client does not share these slots (its lookups run on the default
+executor).
+
 A market-data call cut by its own deadline is the exception (one cut by a shutdown writes no
 `alpaca.http` line either): each runs under its own total deadline (`latest` 6 s for
 both its requests, the window verification's `history` 8 s, the startup backfill 60 s, all pages
@@ -718,14 +728,16 @@ request that was in flight, `error="DeadlineExceeded"`, `deadline_s`, `elapsed_m
 `history` or `latest` (the deadline included), further calls of the same kind (`history`;
 `latest` per symbol) fail fast for 5 s with `alpaca data <call> backing off`, sending nothing; the
 first of them in each period logs `alpaca.data_backoff` (`info`, `call`, `symbol` for `latest`,
-`remaining_s`). A success ends the back-off; the backfill neither waits for nor starts one. A
+`remaining_s`). A success ends the back-off; the backfill (`backoff=False`) neither waits for nor starts one. A
 steady `alpaca.data_backoff` every few seconds means the data API keeps failing: due windows close
 from stream data after `unverified_after` (`feed.unverified_close`) and the REST refresh of a stale
 symbol fails (`feed.rest_refresh_failed`) until it answers.
 
 Market-data responses are checked structurally. A response of the wrong shape fails the call and
 logs one `alpaca.data_malformed` `warning` with `call` (`bars`, `latest_bars` or `latest_quotes`),
-`request_id`, `reason`, `field` and `value` (the offending value, shortened by the log filter).
+`request_id`, `reason`, `field` and `value`. `value` is the offending value only if it is short
+and plain (letters, digits and `/._:-`, at most 64 characters), otherwise `<withheld: N chars>`;
+for `missing_key` it is the missing key's name and for `invalid_row` the exception type name.
 `reason` is one of `not_object`, `bad_envelope`, `bad_container`, `bad_token`,
 `unrequested_symbol`, `null_symbol`, `missing_key`, `bad_number`, `bad_timestamp`, `invalid_row`.
 A one-off is a failed call and starts the 5 s back-off; a persistent one means Alpaca changed its

@@ -5,7 +5,8 @@ fixed timeouts, one `alpaca.http` log line per request. alpaca-py is used for th
 Each public call has one total deadline over all its requests (`latest` `LATEST_DEADLINE_S`,
 `history` its `deadline` keyword); an expiry logs one `alpaca.http` line itself (`_send` logs
 none for a cancelled request). After a failed call, calls of the same kind (`history`; `latest`
-per symbol) fail fast for `DATA_BACKOFF_S` without a request; the backfill is exempt (spec 4.2).
+per symbol) fail fast for `DATA_BACKOFF_S` without a request; the backfill (`backoff=False`)
+is exempt (spec 4.2).
 
 Shapes (docs/alpaca-notes.md, "Market data" 2026-10-11 and 2026-12-06):
 - REST (v1beta3): `GET /crypto/us/bars` returns `{"bars": {symbol: [bar, ...]},
@@ -164,11 +165,12 @@ class AlpacaBarSource:
         end: datetime,
         *,
         deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
     ) -> list[Bar]:
         """1m bars with `start <= ts < end`, sorted by `(ts, symbol)`, from every page, all
-        pages within `deadline`. Above `HISTORY_DEADLINE_S` (the backfill) it is exempt from
-        the back-off: it neither checks nor starts nor clears one."""
-        exempt = deadline > HISTORY_DEADLINE_S
+        pages within `deadline`. With `backoff=False` (the backfill) it is exempt from the
+        back-off: it neither checks nor starts nor clears one."""
+        exempt = not backoff
         progress = _Progress(BARS_PATH)
         return await self._guarded(
             call="history",

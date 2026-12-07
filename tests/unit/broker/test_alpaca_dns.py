@@ -152,6 +152,32 @@ async def test_every_lookup_exception_is_connect_error(error: BaseException) -> 
     assert message == "lookup failed"
 
 
+@pytest.mark.parametrize("rows", [[()], [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ())], [None]])
+async def test_a_malformed_lookup_row_is_connect_error(rows: list[Any]) -> None:
+    with pytest.raises(httpcore.ConnectError) as info:
+        await _resolver(Gate(rows)).resolve("h", 443, 2.0)
+    assert str(info.value) == "lookup failed"
+    assert info.value.__cause__ is None
+
+
+async def test_a_base_exception_from_thread_start_keeps_the_slot() -> None:
+    class InterruptedThread(threading.Thread):
+        def start(self) -> None:
+            raise KeyboardInterrupt  # may land after the OS thread launched
+
+    threads: list[type[threading.Thread]] = [InterruptedThread, threading.Thread]
+
+    def factory(**kwargs: Any) -> threading.Thread:
+        return threads.pop(0)(**kwargs)
+
+    resolver = _resolver(Gate(), max_in_flight=1, thread_factory=factory)
+    with pytest.raises(KeyboardInterrupt):
+        await resolver.resolve("h", 443, 2.0)
+    # the slot stays taken: its thread may be running
+    with pytest.raises(httpcore.ConnectTimeout):
+        await resolver.resolve("h", 443, 0.05)
+
+
 async def test_a_lookup_raising_timeout_error_is_connect_timeout() -> None:
     def timing_out(host: str, port: int, **kwargs: Any) -> list[Info]:
         raise TimeoutError("slow")  # socket.timeout is TimeoutError
