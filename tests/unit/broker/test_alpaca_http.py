@@ -7,8 +7,13 @@ servers on 127.0.0.1 (`loopback.py`) for what only the real httpx/httpcore stack
 import asyncio
 import importlib.metadata
 import io
+import socket
 import ssl
-from collections.abc import Callable, Coroutine
+import threading
+import time
+import typing
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Any
 
@@ -18,6 +23,7 @@ import pytest
 import structlog
 from structlog.testing import capture_logs
 
+from autotrader.broker.alpaca_dns import ThreadResolver
 from autotrader.broker.alpaca_http import (
     MESSAGE_CAP,
     PAPER_URL,
@@ -78,6 +84,22 @@ async def test_production_transports_ignore_env_and_never_retry(
     await h.aclose()
 
 
+async def test_production_clients_resolve_on_their_own_threads() -> None:  # spec 4.1
+    h = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET)
+    for client, name, slots in (
+        (h._read, "alpaca-trading-dns-read", 2),
+        (h._write, "alpaca-trading-dns-write", 4),
+    ):
+        resolver = client._transport._pool._network_backend._resolver  # type: ignore[attr-defined]
+        assert isinstance(resolver, ThreadResolver)
+        assert resolver._thread_name == name and resolver._slots._value == slots
+    assert (
+        h._read._transport._pool._network_backend._resolver  # type: ignore[attr-defined]
+        is not h._write._transport._pool._network_backend._resolver  # type: ignore[attr-defined]
+    )
+    await h.aclose()
+
+
 # The versions whose sources the `RequestNotSent` argument was verified against (spec D22,
 # docs/alpaca-notes.md "Why a connect failure proves 'not sent'"). Fable review 2 M3.
 VERIFIED_TRANSPORT_VERSIONS = {
@@ -92,7 +114,8 @@ def test_the_transport_runs_on_the_versions_the_not_sent_proof_was_verified_on()
     installed = {p: importlib.metadata.version(p) for p in VERIFIED_TRANSPORT_VERSIONS}
     assert installed == VERIFIED_TRANSPORT_VERSIONS, (
         "httpx/httpcore/anyio/h11 changed: before updating VERIFIED_TRANSPORT_VERSIONS, "
-        "re-verify the ConnectError/ConnectTimeout/PoolTimeout raise sites and the other "
+        "re-verify the ConnectError/ConnectTimeout/PoolTimeout raise sites (httpcore's anyio "
+        "backend, plus our own in alpaca_dns.py and ClosingBackend) and the other "
         "facts in docs/alpaca-notes.md ('Why a connect failure proves \"not sent\"'; "
         "WP 1.6a spec 3.2, PLAN D22). If one no longer holds, RequestNotSent is unsafe."
     )
@@ -342,3 +365,368 @@ async def test_writes_open_a_fresh_connection_reads_reuse_one() -> None:
         assert srv.connections == 5
         await h.aclose()
     assert h.closed
+
+
+# --- DNS on the trading clients' own threads (WP 1.6c-1 spec 4.1) ---------------------------
+
+Info = tuple[Any, ...]
+
+
+def _v4(addr: str, port: int) -> Info:
+    return (socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, port))
+
+
+def _v6(addr: str, port: int, scope: int = 0) -> Info:
+    return (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (addr, port, 0, scope))
+
+
+class Lookups:
+    """Fake `getaddrinfo`: records each call's thread; blocks while `hang(thread name)` is
+    true, until `release`; raises `error` if set, else returns `answer`."""
+
+    def __init__(
+        self,
+        answer: list[Info] | None = None,
+        *,
+        hang: Callable[[str], bool] = lambda name: False,
+        error: BaseException | None = None,
+    ) -> None:
+        self.answer = answer if answer is not None else []
+        self.hang = hang
+        self.error = error
+        self.threads: list[threading.Thread] = []
+        self._released = threading.Event()
+
+    def __call__(self, host: str, port: int, **kwargs: Any) -> list[Info]:
+        thread = threading.current_thread()
+        self.threads.append(thread)
+        if self.hang(thread.name):
+            self._released.wait(10)
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+    async def wait_for_calls(self, n: int) -> None:
+        for _ in range(400):
+            if len(self.threads) >= n:
+                return
+            await asyncio.sleep(0.005)
+        raise AssertionError("lookup threads did not start")
+
+    def release(self) -> None:
+        self._released.set()
+        for thread in self.threads:
+            thread.join(5)
+            assert not thread.is_alive()
+
+
+@asynccontextmanager
+async def released(lookups: Lookups) -> AsyncIterator[Lookups]:
+    """Every hung lookup is released (and its thread joined) however the test ends."""
+    try:
+        yield lookups
+    finally:
+        lookups.release()
+        await asyncio.sleep(0.01)  # let the threads' hand-backs run on the loop
+
+
+class LoopLookupSpy:
+    """Stands in for the running loop's `getaddrinfo` (the default-executor path)."""
+
+    def __init__(self) -> None:
+        self.calls: list[Any] = []
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> list[Info]:
+        self.calls.append(args)
+        raise OSError("loop.getaddrinfo must not be used")
+
+
+def _spy_loop_lookups(monkeypatch: pytest.MonkeyPatch) -> LoopLookupSpy:
+    spy = LoopLookupSpy()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", spy)
+    return spy
+
+
+def trading(base_url: str, lookups: Lookups, **kw: Any) -> AlpacaHttp:
+    return AlpacaHttp(base_url=base_url, key_id=KEY, secret_key=SECRET, getaddrinfo=lookups, **kw)
+
+
+def _resolver_of(client: httpx.AsyncClient) -> ThreadResolver:
+    backend = client._transport._pool._network_backend  # type: ignore[attr-defined]
+    resolver: ThreadResolver = backend._resolver
+    return resolver
+
+
+async def test_a_hostname_lookup_runs_on_the_write_resolver_thread() -> None:
+    async with KeepAliveHttp() as srv:
+        lookups = Lookups([_v4("127.0.0.1", srv.port)])
+        h = trading(f"http://localhost:{srv.port}/v2", lookups)
+        result = await h.post("/orders", "/orders", {})
+        await h.aclose()
+    assert result.status == 200
+    assert [t.name for t in lookups.threads] == ["alpaca-trading-dns-write"]
+    assert lookups.threads[0].daemon is True
+
+
+async def test_an_ip_literal_is_not_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    spy = _spy_loop_lookups(monkeypatch)
+    async with KeepAliveHttp() as srv:
+        lookups = Lookups()
+        h = trading(f"http://127.0.0.1:{srv.port}/v2", lookups)
+        result = await h.post("/orders", "/orders", {})
+        await h.aclose()
+    assert result.status == 200
+    assert lookups.threads == [] and spy.calls == []
+
+
+async def test_scoped_addresses_are_skipped_without_a_second_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # Codex P2 round 2
+    spy = _spy_loop_lookups(monkeypatch)
+    async with KeepAliveHttp() as srv:
+        # the scope only in sockaddr[3], as Linux reports it
+        lookups = Lookups([_v6("fe80::1", srv.port, 1), _v4("127.0.0.1", srv.port)])
+        h = trading(f"http://localhost:{srv.port}/v2", lookups)
+        with capture_logs() as logs:
+            result = await h.post("/orders", "/orders", {})
+        await h.aclose()
+    assert result.status == 200 and spy.calls == []
+    skipped = [x for x in logs if x["event"] == "alpaca.dns_scoped_skipped"]
+    assert skipped == [{"event": "alpaca.dns_scoped_skipped", "log_level": "info", "count": 1}]
+
+
+@pytest.mark.parametrize("answer", ["only_scoped", "scoped_literal_host"])
+async def test_nothing_but_scoped_addresses_is_connect_error(
+    answer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = _spy_loop_lookups(monkeypatch)
+    port = free_port()
+    if answer == "only_scoped":
+        lookups = Lookups([_v6("fe80::1", port, 1)])
+        h = trading(f"http://localhost:{port}/v2", lookups)
+    else:
+        lookups = Lookups()
+        h = trading(f"http://[fe80::1%25lo0]:{port}/v2", lookups)
+    with pytest.raises(RequestNotSent, match="ConnectError"):
+        await h.post("/orders", "/orders", {})
+    await h.aclose()
+    assert spy.calls == []
+    assert len(lookups.threads) == (1 if answer == "only_scoped" else 0)
+
+
+@pytest.mark.parametrize("failure", ["hang", "gaierror", "unicode"])
+async def test_a_failed_lookup_is_request_not_sent(failure: str) -> None:
+    errors: dict[str, BaseException | None] = {
+        "hang": None,
+        "gaierror": socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided"),
+        "unicode": UnicodeError("label too long"),
+    }
+    lookups = Lookups(hang=lambda name: failure == "hang", error=errors[failure])
+    async with released(lookups):
+        h = trading(
+            f"http://localhost:{free_port()}/v2", lookups, timeout=httpx.Timeout(5.0, connect=0.2)
+        )
+        expected = "ConnectTimeout" if failure == "hang" else "ConnectError"
+        with pytest.raises(RequestNotSent, match=expected):
+            await h.post("/orders", "/orders", {})
+        await h.aclose()
+
+
+async def test_with_all_write_lookups_hung_a_further_write_is_request_not_sent_in_time() -> None:
+    lookups = Lookups(hang=lambda name: True)
+    async with released(lookups):
+        h = trading(
+            f"http://localhost:{free_port()}/v2", lookups, timeout=httpx.Timeout(5.0, connect=0.2)
+        )
+        hung = [asyncio.create_task(h.post("/orders", "/orders", {})) for _ in range(4)]
+        await lookups.wait_for_calls(4)
+        start = time.monotonic()
+        with pytest.raises(RequestNotSent, match="ConnectTimeout"):
+            await h.post("/orders", "/orders", {})
+        assert time.monotonic() - start < 0.2 + 0.5
+        for task in hung:
+            with pytest.raises(RequestNotSent):
+                await task
+        assert len(lookups.threads) == 4  # the 5th started no thread (M12)
+        await h.aclose()
+
+
+async def test_failed_thread_starts_on_the_write_client_lose_no_slot() -> None:  # spec 6a
+    failures = 0
+
+    class BadThread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    def failing(**kwargs: Any) -> threading.Thread:
+        nonlocal failures
+        failures += 1
+        return BadThread(**kwargs)
+
+    async with KeepAliveHttp() as srv:
+        lookups = Lookups([_v4("127.0.0.1", srv.port)])
+        h = trading(f"http://localhost:{srv.port}/v2", lookups)
+        resolver = _resolver_of(h._write)
+        resolver._thread_factory = failing
+        for _ in range(4):
+            with pytest.raises(RequestNotSent, match="ConnectError"):
+                await h.post("/orders", "/orders", {})
+        resolver._thread_factory = threading.Thread
+        result = await h.post("/orders", "/orders", {})
+        await h.aclose()
+    assert failures == 4 and result.status == 200
+
+
+async def test_hung_read_lookups_do_not_block_a_write() -> None:  # spec I2
+    async with KeepAliveHttp() as srv:
+        lookups = Lookups([_v4("127.0.0.1", srv.port)], hang=lambda name: name.endswith("-read"))
+        async with released(lookups):
+            h = trading(f"http://localhost:{srv.port}/v2", lookups)
+            reads = [asyncio.create_task(h.get("/account", "/account")) for _ in range(2)]
+            await lookups.wait_for_calls(2)
+            result = await h.post("/orders", "/orders", {})
+            for task in reads:
+                task.cancel()
+            for task in reads:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await h.aclose()
+    assert result.status == 200
+    assert sorted(t.name for t in lookups.threads) == [
+        "alpaca-trading-dns-read",
+        "alpaca-trading-dns-read",
+        "alpaca-trading-dns-write",
+    ]
+
+
+async def test_a_refused_first_address_falls_through_to_the_second() -> None:  # spec I1
+    async with KeepAliveHttp() as srv:
+        # nothing listens on [::1]:port (refused; on a host without IPv6 an OSError, also
+        # ConnectError), the server is on 127.0.0.1
+        lookups = Lookups([_v6("::1", srv.port), _v4("127.0.0.1", srv.port)])
+        h = trading(f"http://localhost:{srv.port}/v2", lookups)
+        result = await h.post("/orders", "/orders", {})
+        await h.aclose()
+    assert result.status == 200 and srv.connections == 1
+
+
+class ScriptedInner(httpcore.AnyIOBackend):
+    """httpcore's anyio backend with scripted failures per address; records each attempt."""
+
+    def __init__(self, script: dict[str, str]) -> None:
+        self.script = script
+        self.attempts: list[tuple[str, float | None]] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: typing.Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        self.attempts.append((host, timeout))
+        match self.script.get(host):
+            case "blackhole":
+                assert timeout is not None
+                await asyncio.sleep(timeout)
+                raise httpcore.ConnectTimeout("timed out")
+            case "refuse":
+                raise httpcore.ConnectError("refused")
+        return await super().connect_tcp(host, port, timeout, local_address, socket_options)
+
+
+def _scripted_backend(addresses: list[str], script: dict[str, str]) -> ClosingBackend:
+    lookups = Lookups([_v4(a, 0) for a in addresses])
+    backend = ClosingBackend(ThreadResolver(max_in_flight=1, thread_name="t", getaddrinfo=lookups))
+    backend._inner = ScriptedInner(script)
+    return backend
+
+
+async def test_a_blackholed_first_address_gets_only_its_share() -> None:  # spec I1
+    async with KeepAliveHttp() as srv:
+        backend = _scripted_backend(["192.0.2.1", "127.0.0.1"], {"192.0.2.1": "blackhole"})
+        start = time.monotonic()
+        stream = await backend.connect_tcp("alpaca.test", srv.port, timeout=0.4)
+        elapsed = time.monotonic() - start
+        await stream.aclose()
+    assert elapsed < 0.4 + 0.2
+    inner = backend._inner
+    assert isinstance(inner, ScriptedInner)
+    assert [host for host, _ in inner.attempts] == ["192.0.2.1", "127.0.0.1"]
+    assert inner.attempts[0][1] == pytest.approx(0.2, abs=0.05)
+
+
+async def test_every_address_timing_out_is_connect_timeout() -> None:
+    backend = _scripted_backend(
+        ["192.0.2.1", "192.0.2.2"], {"192.0.2.1": "blackhole", "192.0.2.2": "blackhole"}
+    )
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend.connect_tcp("alpaca.test", 443, timeout=0.2)
+
+
+async def test_a_refused_and_a_timed_out_address_is_connect_error() -> None:
+    backend = _scripted_backend(
+        ["192.0.2.1", "192.0.2.2"], {"192.0.2.1": "refuse", "192.0.2.2": "blackhole"}
+    )
+    with pytest.raises(httpcore.ConnectError) as info:
+        await backend.connect_tcp("alpaca.test", 443, timeout=0.2)
+    assert not isinstance(info.value, httpcore.ConnectTimeout)
+
+
+async def test_an_empty_address_list_is_connect_error() -> None:  # M5
+    backend = _scripted_backend([], {})
+    with pytest.raises(httpcore.ConnectError) as info:
+        await backend.connect_tcp("alpaca.test", 443, timeout=1.0)
+    assert not isinstance(info.value, httpcore.ConnectTimeout)
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_aclose_closes_both_resolvers(
+    close_fails: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:  # Fable I3
+    lookups = Lookups([_v4("127.0.0.1", 443)])
+    h = trading(PAPER_URL, lookups)
+    if close_fails:
+
+        async def broken_close() -> None:
+            raise RuntimeError("close failed")
+
+        monkeypatch.setattr(h._read, "aclose", broken_close)
+        with pytest.raises(RuntimeError, match="close failed"):
+            await h.aclose()
+    else:
+        await h.aclose()
+    # `_send` rejects a closed client before any I/O, so assert the wiring directly
+    for client in (h._read, h._write):
+        backend = client._transport._pool._network_backend  # type: ignore[attr-defined]
+        assert backend._resolver.closed is True
+        with pytest.raises(httpcore.ConnectError):
+            await backend.connect_tcp("localhost", free_port(), timeout=1.0)
+    assert lookups.threads == []
+
+
+async def test_trading_log_lines_carry_api_trading() -> None:
+    responses = iter([httpx.Response(200, json={}), httpx.Response(500, json={})])
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        if r.url.path.endswith("/boom"):
+            raise httpx.ReadError("boom", request=r)
+        if r.url.path.endswith("/refused"):
+            raise httpx.ConnectError("refused", request=r)
+        return next(responses)
+
+    h = http(handler)
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        await h.post("/orders", "/orders", {})
+        with pytest.raises(RequestNotSent):
+            await h.get("/refused", "/refused")
+        with pytest.raises(BrokerError):
+            await h.get("/boom", "/boom")
+        await h.aclose()
+        with pytest.raises(RequestNotSent):
+            await h.post("/orders", "/orders", {})
+    lines = [x for x in logs if x["event"] == "alpaca.http"]
+    assert len(lines) == 5
+    assert all(x["api"] == "trading" for x in lines)

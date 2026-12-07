@@ -11,7 +11,9 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
 - HTTP status codes are returned, never raised: the status contract lives in `alpaca.py`.
 - Exceptions: a call on a closed client, `httpx.ConnectError`, `ConnectTimeout` and
   `PoolTimeout` raise `RequestNotSent` (nothing of the request was written: the connection
-  never existed or none was handed out); any other `Exception` raises `BrokerError` (bytes
+  never existed or none was handed out; besides httpcore's anyio backend, our own
+  `ClosingBackend` / `ThreadResolver` raise the two connect errors for the lookup and
+  address stage, before any socket exists); any other `Exception` raises `BrokerError` (bytes
   may have reached the server). Messages carry the method, the path template and the cause's
   type name only, never its text, headers or keys, and every raise uses `from None`, so a
   rendered traceback has no cause chain. `asyncio.CancelledError` passes through.
@@ -21,9 +23,14 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
 - `ClosingBackend` wraps httpcore's anyio backend and closes the socket when a request is
   cancelled during the TLS handshake (httpcore closes it only on `Exception`). httpx has no
   public hook for a backend, so `make_transport` sets the pool's private `_network_backend`.
-- One `alpaca.http` log line per call that returns or raises: method, path template, order
-  id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's `message` for a non-2xx
-  whose body carries one.
+- DNS (WP 1.6c-1 spec 4.1): each trading client's `ClosingBackend` resolves on its own
+  bounded daemon threads (`alpaca_dns.ThreadResolver`; read 2 lookups in flight, write 4),
+  never on asyncio's default executor, then tries the addresses one after another (this
+  replaces anyio's Happy Eyeballs). Scoped IPv6 addresses (`%zone`) are never tried: asyncio
+  would look them up again on the default executor. `aclose` closes both resolvers.
+- One `alpaca.http` log line per call that returns or raises: `api="trading"`, method, path
+  template, order id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's
+  `message` for a non-2xx whose body carries one.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
   the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN 1.6 row).
 - Response-derived text is filtered before it reaches a log field or an exception message:
@@ -32,6 +39,8 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   is filtered once, here, before it enters `HttpResult`. Comparisons use raw values.
 """
 
+import asyncio
+import ipaddress
 import re
 import ssl
 import time
@@ -47,11 +56,14 @@ import httpcore
 import httpx
 import structlog
 
+from autotrader.broker.alpaca_dns import LOOKUP_CAP_S, GetAddrInfo, ThreadResolver
 from autotrader.broker.base import BrokerError, RequestNotSent
 
 TIMEOUT = httpx.Timeout(connect=3.0, write=5.0, read=5.0, pool=2.0)
 READ_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=4)
 WRITE_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
+READ_DNS_THREADS = 2  # lookups in flight per client (spec 1.6c-1 4.1, Fable I2)
+WRITE_DNS_THREADS = 4
 PAPER_URL = "https://paper-api.alpaca.markets/v2"
 LIVE_URL = "https://api.alpaca.markets/v2"
 
@@ -139,13 +151,30 @@ class _ClosingStream(httpcore.AsyncNetworkStream):
         return self._inner.get_extra_info(info)
 
 
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)  # a scoped `%zone` parses too
+    except ValueError:
+        return False
+    return True
+
+
 class ClosingBackend(httpcore.AsyncNetworkBackend):
-    """httpcore's anyio backend plus the close on a cancelled TLS handshake (D22 (9)).
+    """httpcore's anyio backend plus the close on a cancelled TLS handshake (D22 (9)), and,
+    with a `resolver` (the trading clients), DNS on our own daemon threads.
 
-    Resolves nothing itself: DNS and TCP stay with `httpcore.AnyIOBackend`."""
+    With a resolver, `connect_tcp` resolves the host through it (an IP literal skips the
+    lookup; lookup failures arrive as `ConnectError` / `ConnectTimeout`), drops scoped IPv6
+    addresses (`%zone`: asyncio would look them up again on the default executor), and tries
+    the rest in order, address *k* of *n* getting `remaining / (n - k)` of the connect
+    timeout, each through httpcore's anyio backend with the IP as host. That replaces anyio's
+    Happy Eyeballs with a sequential loop and keeps every lookup off the default executor.
+    It raises `ConnectTimeout` if every attempt timed out, else `ConnectError`, `from None`.
+    Without a resolver (the data client) DNS and TCP stay with `httpcore.AnyIOBackend`."""
 
-    def __init__(self) -> None:
+    def __init__(self, resolver: ThreadResolver | None = None) -> None:
         self._inner = httpcore.AnyIOBackend()
+        self._resolver = resolver
 
     async def connect_tcp(
         self,
@@ -155,8 +184,44 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: typing.Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        stream = await self._inner.connect_tcp(host, port, timeout, local_address, socket_options)
-        return _ClosingStream(stream)
+        if self._resolver is None:
+            stream = await self._inner.connect_tcp(
+                host, port, timeout, local_address, socket_options
+            )
+            return _ClosingStream(stream)
+        loop = asyncio.get_running_loop()
+        budget = LOOKUP_CAP_S if timeout is None else timeout
+        deadline = loop.time() + budget
+        if _is_ip_literal(host):
+            addresses = [host]
+        else:
+            addresses = await self._resolver.resolve(host, port, budget)
+        # asyncio runs loop.getaddrinfo (the default executor) for any host containing "%"
+        # (no numeric fast path), so scoped link-local addresses are never tried (Codex P2
+        # round 2); Alpaca's hostnames do not resolve to them.
+        unscoped = [a for a in addresses if "%" not in a]
+        if len(unscoped) < len(addresses):
+            log.info("alpaca.dns_scoped_skipped", count=len(addresses) - len(unscoped))
+        if not unscoped:  # an empty answer is not a timeout; nor is "all scoped" (M5)
+            raise httpcore.ConnectError("no address") from None
+        all_timed_out = True  # stays True if no attempt ran (budget spent on the lookup)
+        for k, ip in enumerate(unscoped):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            share = remaining / (len(unscoped) - k)
+            try:
+                stream = await self._inner.connect_tcp(
+                    ip, port, share, local_address, socket_options
+                )
+                return _ClosingStream(stream)
+            except httpcore.ConnectTimeout:
+                pass
+            except httpcore.ConnectError:
+                all_timed_out = False
+        if all_timed_out:
+            raise httpcore.ConnectTimeout("connect failed") from None
+        raise httpcore.ConnectError("connect failed") from None
 
     async def connect_unix_socket(
         self,
@@ -170,14 +235,16 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
-def make_transport(limits: httpx.Limits) -> httpx.AsyncHTTPTransport:
+def make_transport(
+    limits: httpx.Limits, *, resolver: ThreadResolver | None = None
+) -> httpx.AsyncHTTPTransport:
     """The production transport: no retries, TLS verify on, env ignored, HTTP/1.1, and the
-    closing backend on the pool's private `_network_backend` (no public hook in httpx 0.28;
-    pinned by the loopback test, re-check on upgrade)."""
+    closing backend (with `resolver`, if given) on the pool's private `_network_backend` (no
+    public hook in httpx 0.28; pinned by the loopback test, re-check on upgrade)."""
     transport = httpx.AsyncHTTPTransport(
         limits=limits, retries=0, verify=True, trust_env=False, http2=False
     )
-    transport._pool._network_backend = ClosingBackend()
+    transport._pool._network_backend = ClosingBackend(resolver)
     return transport
 
 
@@ -191,7 +258,9 @@ class AlpacaHttp:
 
     `transport` is for tests only; one transport serves both clients, so the write client
     then keeps alive whatever that transport keeps alive. Without it each client gets its
-    own `make_transport` (read: keep-alive pool, write: no keep-alive)."""
+    own `make_transport` (read: keep-alive pool, write: no keep-alive) with its own
+    `ThreadResolver` (read: 2 lookups in flight, write: 4). `getaddrinfo` is for tests only
+    and goes to both resolvers."""
 
     def __init__(
         self,
@@ -201,23 +270,35 @@ class AlpacaHttp:
         secret_key: str,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: httpx.Timeout = TIMEOUT,
+        getaddrinfo: GetAddrInfo | None = None,
     ) -> None:
         self._secrets = (key_id, secret_key)
+        self._resolvers: list[ThreadResolver] = []
         headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
 
-        def client(limits: httpx.Limits) -> httpx.AsyncClient:
+        def client(limits: httpx.Limits, dns_threads: int, role: str) -> httpx.AsyncClient:
+            if transport is None:
+                resolver = ThreadResolver(
+                    max_in_flight=dns_threads,
+                    thread_name=f"alpaca-trading-dns-{role}",
+                    getaddrinfo=getaddrinfo,
+                )
+                self._resolvers.append(resolver)
+                chosen: httpx.AsyncBaseTransport = make_transport(limits, resolver=resolver)
+            else:
+                chosen = transport
             return httpx.AsyncClient(
                 base_url=base_url,
                 headers=headers,
-                transport=transport if transport is not None else make_transport(limits),
+                transport=chosen,
                 timeout=timeout,
                 trust_env=False,
                 follow_redirects=False,
                 cookies=_no_cookies(),
             )
 
-        self._read = client(READ_LIMITS)
-        self._write = client(WRITE_LIMITS)
+        self._read = client(READ_LIMITS, READ_DNS_THREADS, "read")
+        self._write = client(WRITE_LIMITS, WRITE_DNS_THREADS, "write")
 
     def sanitize_message(self, text: object) -> str:
         """`sanitize` bound to this client's keys, for Alpaca's `message`."""
@@ -246,11 +327,16 @@ class AlpacaHttp:
         return await self._send(self._write, "DELETE", template, path, order_id=order_id)
 
     async def aclose(self) -> None:
-        """Close both clients (and with them every pooled connection)."""
+        """Close both clients (and with them every pooled connection), then both resolvers,
+        even if a client close raises: a lookup afterwards raises `ConnectError` unstarted."""
         try:
-            await self._read.aclose()
+            try:
+                await self._read.aclose()
+            finally:
+                await self._write.aclose()
         finally:
-            await self._write.aclose()
+            for resolver in self._resolvers:
+                resolver.close()
 
     @property
     def closed(self) -> bool:
@@ -267,7 +353,7 @@ class AlpacaHttp:
         params: Mapping[str, str] | None = None,
         json: Mapping[str, str] | None = None,
     ) -> HttpResult:
-        fields: dict[str, Any] = {"method": method, "path": template}
+        fields: dict[str, Any] = {"api": "trading", "method": method, "path": template}
         if order_id is not None:
             fields["order_id"] = order_id
         if client.is_closed:  # before any I/O: a late caller after teardown sends nothing
