@@ -66,9 +66,9 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 - **The docs' BTC example (`0.0001` / `0.0001` / `1`) is outdated.** Use the API values.
 - `min_order_size` differs per asset and looks like **~1 USD at current prices**. This is inferred, not documented, so it likely moves with price. Fetch it at sizing time; don't cache it for long. *(WP 1.6a: `AlpacaBroker` caches it for 5 minutes, see "Trading transport".)*
 - **No minimum notional is published.** There is a **maximum of $200k notional per order**, irrelevant at PoC size. `AssetRules.min_notional` is therefore `0` for Alpaca.
-  *Corrected 2026-11-12 (WP 1.6a probes):* paper refuses a **buy** worth under $10 (403, "cost basis must be >= minimal amount of order 10"), measured at qty × limit price; market sells under $10 were accepted. See "Order endpoint probes (WP 1.6a)". `AssetRules.min_notional` is still `0` for Alpaca until 1.6c.
+  *Corrected 2026-11-12 (WP 1.6a probes):* paper refuses a **buy** worth under $10 (403, "cost basis must be >= minimal amount of order 10"), measured at qty × limit price; market sells under $10 were accepted. See "Order endpoint probes (WP 1.6a)". `AssetRules.min_notional` is still `0` for Alpaca until 1.6c. *Since 2026-12-06 that item belongs to WP 1.6c-2 (1.6c was split).*
 - `price_increment` is mapped into `AssetRules.price_increment` (WP 1.3) and used to round the marketable entry limit up.
-- **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to market data.*
+- **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to market data.* *Corrected 2026-12-07 (WP 1.6c-1):* market-data REST no longer uses alpaca-py either; `raw_data=True` applies to the market-data stream only.
 
 ## Account
 
@@ -299,6 +299,58 @@ verification. `test_the_transport_runs_on_the_versions_the_not_sent_proof_was_ve
 any such change until the pin is moved, which is done only after this verification. If a fact no longer holds, `RequestNotSent` is unsafe: stop and take it to
 the owner.
 
+### Changes since WP 1.6c-1 (2026-12-07)
+
+The text above is the 2026-11-22 record. WP 1.6c-1 (spec
+`docs/superpowers/specs/2026-12-06-market-data-transport-design.md`) changed the transport as
+follows; where this block and the text above disagree, this block is current.
+
+- **alpaca-py and threads.** `alpaca-py` now stays for the market-data **stream** only:
+  market-data REST runs on `alpaca_http.py` too (`AlpacaDataHttp`, see "Market data
+  (2026-12-06)"). The transport's only threads are its own DNS-lookup threads (below); "no
+  threads" above no longer holds.
+- **Logging.** Every `alpaca.http` line also carries `api` (`"trading"` here, `"data"` for
+  market data).
+
+**DNS on the trading clients' own threads (WP 1.6c-1, spec 2026-12-06 §4.1).** Each trading
+client's `ClosingBackend` resolves the host with `socket.getaddrinfo` on a daemon thread per
+lookup (`broker/alpaca_dns.py`, `ThreadResolver`), bounded per client: read 2 lookups in flight
+(threads `alpaca-trading-dns-read`), write 4 (`alpaca-trading-dns-write`), so hung read lookups
+cannot starve an exit's lookup. The lookup is bounded by the connect timeout (3 s, also with
+`timeout=None`); a hung lookup keeps its slot until its thread returns, and once a client's
+slots are all held a further lookup times out without starting a thread (`ConnectTimeout`, not
+sent). Every lookup failure is `ConnectError`, a timeout `ConnectTimeout`, both `RequestNotSent`.
+An IP-literal host skips the lookup. The addresses are then tried **one after another** in the
+resolver's order, address *k* of *n* getting `remaining / (n - k)` of the connect timeout, each
+through httpcore's anyio backend with the IP as host: this replaces anyio's Happy Eyeballs for
+the trading clients. `ConnectTimeout` if every attempt timed out, else `ConnectError`; an empty
+answer is `ConnectError`. SNI and certificate checks still use the hostname (httpcore passes the
+origin host to `start_tls`). `AlpacaHttp.aclose` closes both resolvers, even if a client close
+raises; a lookup after that is `ConnectError` without a thread.
+The trading clients never connect to a **scoped** IPv6 address (`fe80::…%zone`): asyncio would
+look it up again on the default executor (its `_ipaddr_info` fast path returns `None` for any
+host containing `%`; Fable M1, Codex P2 round 2). Such addresses are skipped (logged as
+`alpaca.dns_scoped_skipped`, `info`, count only), and a scoped IP-literal host is refused
+(`ConnectError`, not sent). This deliberately narrows spec §4.1's "a scoped `%zone` included"
+(which only skipped the lookup); Alpaca's hostnames never resolve to link-local addresses. With
+that, the trading path (exits included) does not depend on asyncio's default executor.
+
+- **Fact 1, new raise sites.** `ConnectError` / `ConnectTimeout` are still raised only by the
+  exception maps in `httpcore/_backends/anyio.py` *within httpcore/httpx*. Our own code now
+  raises them too, inside `connect_tcp` and before any socket exists: `ThreadResolver.resolve`
+  (`broker/alpaca_dns.py`; lookup failure, malformed lookup row, timeout, closed resolver) and
+  `ClosingBackend.connect_tcp` (`broker/alpaca_http.py`; no usable address, every address
+  attempt failed). There is no other raise site.
+- **Fact 4, one subclass.** "None of the three has a subclass" now holds for httpcore/httpx
+  only: our own `_ResolverClosed` (`broker/alpaca_dns.py`) subclasses `httpcore.ConnectError`,
+  and httpx's most-specific exception mapping turns it into `httpx.ConnectError` (verified for
+  httpx 0.28.1), so the argument holds.
+- **Condition "the anyio backend".** `ClosingBackend` delegates TCP to `httpcore.AnyIOBackend`
+  (per resolved address for the trading clients) and TLS to its stream.
+- **Re-check list.** On any httpx, httpcore or anyio upgrade also re-check our own raise sites
+  above, the `_ResolverClosed` mapping, and asyncio's numeric-host fast path (`_ipaddr_info`)
+  that keeps `ClosingBackend`'s per-address connects (no `%`) off the default executor.
+
 ## Market data (2026-10-11)
 
 - **REST bars** (`raw_data=True`): `{symbol: [{"t": "…Z", "o", "h", "l", "c", "v", "n", "vw"}]}`, prices as floats. Fine for bars, which are indicator input.
@@ -326,6 +378,36 @@ the owner.
   - **Verify before finalising:** stream bars are only pending until one REST fetch per 5m window (all symbols) confirms the window. Missed minutes are merged in before higher timeframes are built; empty buckets become flat bars (G5).
   - **Strategy concern:** thin volume makes `vol_z`-style signals on this venue suspect. Check in WP 1.7 before relying on ETH/SOL.
 - **Library internals:** the live stream runs via `CryptoDataStream._run_forever()` (private; the public `run()` starts its own loop), and `connected()` reads the private `_running` flag. Re-check both on `alpaca-py` upgrades.
+
+## Market data (2026-12-06, v1beta3 probe)
+
+Read-only probe against `https://data.alpaca.markets/v1beta3` with the paper keys (2026-12-06
+19:2x UTC), cross-checked with the paths `alpaca-py` 0.44 called. Since WP 1.6c-1 these calls go
+through our own client (`AlpacaDataHttp` in `broker/alpaca_http.py`); `alpaca-py` is left for
+the stream only.
+
+- **Endpoints and shapes:**
+
+  | Call | Request | Response |
+  |---|---|---|
+  | bars | `GET /crypto/us/bars?symbols=BTC/USD,SOL/USD&timeframe=1Min&start=…Z&end=…Z&limit=N[&page_token=…]` | `{"bars": {sym: [bar, …]}, "next_page_token": str \| null}` |
+  | latest bar | `GET /crypto/us/latest/bars?symbols=BTC/USD` | `{"bars": {sym: bar}}` |
+  | latest quote | `GET /crypto/us/latest/quotes?symbols=BTC/USD` | `{"quotes": {sym: quote}}` |
+
+  A bar is `{"t", "o", "h", "l", "c", "v", "n", "vw"}` with JSON numbers (int or float) and `t`
+  in RFC 3339 UTC with `Z` at whole minutes. A quote is `{"t", "bp", "bs", "ap", "as"}`.
+- **Quote times carry nanoseconds** (`"…T19:23:20.568620767Z"`). Python 3.12's
+  `datetime.fromisoformat` accepts them and truncates to microseconds (pinned by a unit test).
+- **`limit` counts bars across all symbols of a request**, not per symbol (`limit=3` for two
+  symbols returned three BTC bars and a token). We page with `limit=10000`, as `alpaca-py` did,
+  and fail a `history` call if a token remains after 10 pages.
+- **Unknown symbols and empty windows are empty maps, not errors:** `{"quotes": {}}` /
+  `{"bars": {}}` with 200; an empty bars window (future window or unknown symbol) is
+  `{"bars": {}, "next_page_token": null}`. A per-symbol `null` was never observed (we reject it).
+- **Every response carries `X-Request-ID` and `X-RateLimit-Limit: 200`.** Whether the data
+  API's 200/min is a budget separate from the trading API's is **not verified**. This is a
+  **1.6d gate**: it must be answered (paper evidence or Alpaca's docs) before writes go on, because a
+  shared budget would let a failing data API push `POST /orders` into 429.
 
 ## Not verified yet
 

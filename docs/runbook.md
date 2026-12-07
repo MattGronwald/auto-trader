@@ -91,7 +91,7 @@ These disable admission until the next restart; the exits keep running. Each log
 | Reason | Level | What to do |
 |---|---|---|
 | `broker cannot place orders` | warning | Expected with `AlpacaBroker` before WP 1.6d. Nothing to fix. |
-| `backfill failed` | error | The history backfill raised (`feed.backfill_failed`) and the scanner is not subscribed. Restart once the data API answers. |
+| `backfill failed` | error | The history backfill raised (`feed.backfill_failed`) and the scanner is not subscribed. Since WP 1.6c-1 the backfill makes no retries: a single 429 or 504, or its 60 s deadline (`alpaca data history exceeded 60 s`), fails it. Restart once the data API answers. |
 | `recover failed` | error | `recover()` raised (traceback in the log). Fix the cause (usually the journal or a hung database), then restart. Candidates are logged as dropped meanwhile. |
 
 A broker whose mode differs from `mode` in `config.yaml` stops the startup with
@@ -698,7 +698,8 @@ the journal above the broker and admission closed for good.
 
 ### Alpaca request log
 
-Every trading-API call that returns or raises writes one `alpaca.http` line: `method`, `path` (the template, e.g.
+Every Alpaca REST call (trading or market data) that returns or raises writes one `alpaca.http`
+line: `api` (`trading` or `data`), `method`, `path` (the template, e.g.
 `/orders/{id}`), `order_id` for a single-order call, `status` or `error` (the exception type
 name), `elapsed_ms`, and `request_id` (Alpaca's `X-Request-ID`); a non-2xx adds Alpaca's
 `message`. It is `info` for a 2xx and `warning` otherwise; headers and keys are never logged. The
@@ -707,6 +708,51 @@ request id is also in the text of every `BrokerError` raised from a response, so
 flight (the engine's I/O budget ran out, or a shutdown cut it) writes **no** `alpaca.http` line
 until WP 1.6d adds one (PLAN 1.6 row): for such a call, e.g. a submit that ended `unknown` on a
 timeout, the engine's `risk.*` line is the only record, and there is no request id.
+
+**DNS outage on the trading side.** Trading lookups run on their own threads, 2 for reads and 4
+for writes (orders), each lookup cut after the 3 s connect timeout. A lookup that hangs in the
+OS resolver keeps its thread, and its slot, until the OS gives up (often tens of seconds). Once
+all slots of a client are held, every further call of that client that needs a new connection
+(every write: no keep-alive) fails after 3 s with `error="ConnectTimeout"` without trying a
+lookup; a write ends as not sent (`RequestNotSent`), so it is safe to retry. Recovery lags DNS:
+calls succeed again only as the hung threads return, even after DNS is back. No action beyond
+fixing DNS. The market-data client does not share these slots (its lookups run on the default
+executor).
+
+A market-data call cut by its own deadline is the exception (one cut by a shutdown writes no
+`alpaca.http` line either): each runs under its own total deadline (`latest` 6 s for
+both its requests, the window verification's `history` 8 s, the startup backfill 60 s, all pages
+included), and its expiry writes one `alpaca.http` `warning` with `api="data"`, the `path` of the
+request that was in flight (or, cut between requests, the last one sent), `error="DeadlineExceeded"`, `deadline_s`, `elapsed_ms` and
+`request_id=None`; the call raises `alpaca data <history|latest> exceeded <n> s`. A result whose
+processing finishes after the deadline counts the same (its data is discarded), and no further
+request (the next page, the quote) is sent once the deadline has passed. After any failed
+`history` or `latest` (the deadline included), further calls of the same kind (`history`;
+`latest` per symbol) fail fast for 5 s with `alpaca data <call> backing off`, sending nothing; the
+first of them in each period logs `alpaca.data_backoff` (`info`, `call`, `symbol` for `latest`,
+`remaining_s`). A success ends the back-off; the backfill (`backoff=False`) neither waits for nor starts one. A
+steady `alpaca.data_backoff` every few seconds means the data API keeps failing: due windows close
+from stream data after `unverified_after` (`feed.unverified_close`) and the REST refresh of a stale
+symbol fails (`feed.rest_refresh_failed`) until it answers.
+
+Market-data responses are checked structurally. A response of the wrong shape fails the call and
+logs one `alpaca.data_malformed` `warning` with `call` (`bars`, `latest_bars` or `latest_quotes`),
+`request_id`, `reason`, `field` and `value`. `value` is the offending value only if it is short
+and plain (letters, digits and `/._:-`, at most 64 characters), otherwise `<withheld: N chars>`;
+for `missing_key` it is the missing key's name and for `invalid_row` the exception type name.
+`reason` is one of `not_object`, `bad_envelope`, `bad_container`, `bad_token`,
+`unrequested_symbol`, `null_symbol`, `missing_key`, `bad_number`, `bad_timestamp`, `invalid_row`.
+A one-off is a failed call and starts the 5 s back-off; a persistent one means Alpaca changed its
+API: compare `reason`/`field` with the current data API docs and quote the `request_id` to Alpaca.
+`alpaca.dns_scoped_skipped` (`info`, `count`) says a lookup returned that many scoped (`%`)
+link-local addresses and they were skipped; it needs no action.
+
+The `BrokerError` text names the request for request-level failures (`bars`, `latest_bars`,
+`latest_quotes`): `alpaca data <request>: malformed response (request <id>)`,
+`alpaca data <request> failed: HTTP <n> (request <id>)` and, for `bars`,
+`alpaca data bars: a page token remains after 10 pages (request <id>)` (the 10-page cap; a partial
+history is never returned). The deadline and the back-off span several requests and name the
+call: `alpaca data history exceeded <n> s`, `alpaca data latest backing off`.
 
 Broker order ids must be Alpaca's UUID form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, hex). The
 adapter refuses any other id before the request, and an off-pattern id in a response, with

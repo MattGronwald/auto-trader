@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from autotrader.core.bus import EventBus
 from autotrader.core.config import parse_profile
-from autotrader.core.feed import BarClosed, Latest, MarketFeed
+from autotrader.core.feed import HISTORY_DEADLINE_S, BarClosed, Latest, MarketFeed
 from autotrader.core.kill import ControlGate
 from autotrader.core.scanner import CandidateSignal, Scanner
 from autotrader.core.types import Bar, Quote
@@ -51,7 +51,15 @@ class RestSource:
         self.bars = list(bars)
         self.is_connected = True
 
-    async def history(self, symbols: Sequence[str], start: datetime, end: datetime) -> list[Bar]:
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
+    ) -> list[Bar]:
         return [b for b in self.bars if b.symbol in symbols and start <= b.ts < end]
 
     async def latest(self, symbol: str) -> Latest:

@@ -4,8 +4,10 @@ Facts verified 2026-10-11 and 2026-11-12 against docs.alpaca.markets and the pap
 docs/alpaca-notes.md for sources, raw values and open questions.
 
 - Every trading-API call goes through our own async transport (`broker/alpaca_http.py`):
-  fixed timeouts, no retries, no SDK, no worker threads. Cancelling the caller stops the
-  request where it is; cancellation is not an `Exception` and passes through.
+  fixed timeouts, no retries, no SDK. The only threads are the transport's bounded daemon
+  DNS-lookup threads (`broker/alpaca_dns.py`; never asyncio's default executor). Cancelling
+  the caller stops the request where it is (a running lookup thread finishes on its own and
+  its result is dropped); cancellation is not an `Exception` and passes through.
 - One error contract, the spec 3.3 table: the transport maps exceptions (`RequestNotSent` =
   provably nothing written, any other failure `BrokerError`), this module maps HTTP status
   codes per method family. Every `BrokerError` raised from a response, `OrderNotFound`,
@@ -47,7 +49,7 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   (request budget, spec 3.1); a failed fetch caches nothing.
 - Fees are volume-tiered; `fee_schedule()` follows the account's `crypto_tier`.
 - None is published, but paper refuses buys worth under $10 at their limit price (probed
-  2026-11-12, docs/alpaca-notes.md); `min_notional` stays 0 until WP 1.6c. Max $200k/order.
+  2026-11-12, docs/alpaca-notes.md); `min_notional` stays 0 until WP 1.6c-2. Max $200k/order.
 """
 
 import re
