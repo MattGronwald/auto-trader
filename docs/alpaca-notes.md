@@ -68,7 +68,7 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 - **No minimum notional is published.** There is a **maximum of $200k notional per order**, irrelevant at PoC size. `AssetRules.min_notional` is therefore `0` for Alpaca.
   *Corrected 2026-11-12 (WP 1.6a probes):* paper refuses a **buy** worth under $10 (403, "cost basis must be >= minimal amount of order 10"), measured at qty × limit price; market sells under $10 were accepted. See "Order endpoint probes (WP 1.6a)". `AssetRules.min_notional` is still `0` for Alpaca until 1.6c.
 - `price_increment` is mapped into `AssetRules.price_increment` (WP 1.3) and used to round the marketable entry limit up.
-- **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to the market-data stream (market-data REST left `alpaca-py` in WP 1.6c-1, 2026-12-07).*
+- **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to market data.* *Corrected 2026-12-07 (WP 1.6c-1):* market-data REST no longer uses alpaca-py either; `raw_data=True` applies to the market-data stream only.
 
 ## Account
 

@@ -258,11 +258,14 @@ async def test_a_token_left_after_ten_pages_fails_without_bars(make: Make) -> No
     page = {"bars": {"BTC/USD": [raw_bar(0)]}, "next_page_token": "more"}
     rec = Recorder(bars=Pages(*[page] * (MAX_PAGES + 1)))
 
-    with pytest.raises(BrokerError, match="pages") as exc:
+    with pytest.raises(BrokerError) as exc:
         await make(rec).history(BOTH, T0, T0 + timedelta(hours=1))
 
     assert len(rec.requests) == MAX_PAGES == 10
-    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+    assert str(exc.value) == (
+        f"alpaca data bars: a page token remains after 10 pages (request {RID})"
+    )
+    assert_clean(exc.value, page)
 
 
 def _bars(rows: Any) -> dict[str, Any]:
@@ -318,6 +321,7 @@ MALFORMED_BARS = [
     pytest.param({"next_page_token": None}, "bad_envelope", id="bars-missing"),
     pytest.param({"bars": {}, "next_page_token": 5}, "bad_token", id="token-int"),
     pytest.param({"bars": {}}, "bad_token", id="token-missing"),
+    pytest.param({"bars": {}, "next_page_token": ""}, "bad_token", id="token-empty"),
     pytest.param(
         {"bars": {"ETH/USD": []}, "next_page_token": None},
         "unrequested_symbol",
@@ -445,6 +449,7 @@ async def test_malformed_values_are_logged_only_through_diag(make: Make) -> None
 
     (line,) = [x for x in logs if x["event"] == "alpaca.data_malformed"]
     assert line["call"] == "bars" and line["request_id"] == RID
+    assert line["reason"] == "unrequested_symbol" and line["field"] is None
     assert line["value"].startswith("<withheld:")
     assert SECRET not in str(logs)
 
@@ -462,6 +467,19 @@ async def test_a_non_2xx_is_a_broker_error_with_status_and_request_id(make: Make
     assert str(hist.value) == f"alpaca data bars failed: HTTP 503 (request {RID})"
     assert str(last.value) == f"alpaca data latest_bars failed: HTTP 503 (request {RID})"
     assert SECRET not in str(hist.value) + str(last.value)
+
+
+async def test_a_non_2xx_on_latest_quotes_is_a_broker_error(make: Make) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/latest/bars"):
+            return reply(GOOD_BAR)
+        return reply({"message": f"unavailable {SECRET}"}, status=503)
+
+    with pytest.raises(BrokerError) as exc:
+        await make(handler).latest("BTC/USD")
+
+    assert str(exc.value) == f"alpaca data latest_quotes failed: HTTP 503 (request {RID})"
+    assert exc.value.__cause__ is None and SECRET not in str(exc.value)
 
 
 async def test_unknown_symbol_gives_no_quote(make: Make) -> None:

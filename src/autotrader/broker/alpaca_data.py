@@ -183,7 +183,8 @@ class AlpacaBarSource:
         call, rid = "bars", result.request_id
         data = self._envelope(call, result, "bars", requested)
         token = result.body.get("next_page_token")
-        if "next_page_token" not in result.body or not isinstance(token, str | None):
+        # An empty token would page until the cap, spending rate limit: malformed too.
+        if "next_page_token" not in result.body or token == "" or not isinstance(token, str | None):
             raise self._malformed(call, rid, "bad_token", token, "next_page_token") from None
         bars: list[Bar] = []
         for symbol, rows in data.items():
