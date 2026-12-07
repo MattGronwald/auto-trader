@@ -62,9 +62,18 @@ _QUOTE_NUMBERS = ("bp", "ap")
 
 
 class _Progress:
-    """The path template of the request a call is awaiting, for the deadline log line."""
+    """The path template of the request a call is awaiting, for the deadline log line, and the
+    call's absolute deadline (`time.monotonic()`), set by `_guarded`."""
 
     def __init__(self, template: str) -> None:
+        self.template = template
+        self.expires = math.inf
+
+    def before_request(self, template: str) -> None:
+        """Called before every request: past the deadline, none is sent. Decoding a page runs
+        without yielding, so the timeout may not have fired yet (it only fires at an await)."""
+        if time.monotonic() >= self.expires:
+            raise TimeoutError
         self.template = template
 
 
@@ -114,7 +123,7 @@ def _wire_time(value: datetime) -> str:
 # `fromisoformat` alone reads a wider ISO 8601 grammar (week dates, basic format, a space
 # separator); upper-case `T`/`Z` only, as Alpaca sends them (an unobserved shape fails closed).
 _RFC3339 = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", re.ASCII
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.ASCII
 )
 
 
@@ -207,7 +216,7 @@ class AlpacaBarSource:
         rid: str | None = None
         for _ in range(MAX_PAGES):
             page = params if token is None else {**params, "page_token": token}
-            progress.template = BARS_PATH
+            progress.before_request(BARS_PATH)
             result = await self._data.get(BARS_PATH, BARS_PATH, params=page)
             rid = result.request_id
             page_bars, token = self._bars_page(result, requested)
@@ -236,10 +245,10 @@ class AlpacaBarSource:
 
     async def _latest(self, symbol: str, progress: _Progress) -> Latest:
         params = {"symbols": symbol}
-        progress.template = LATEST_BARS_PATH
+        progress.before_request(LATEST_BARS_PATH)
         bars = await self._data.get(LATEST_BARS_PATH, LATEST_BARS_PATH, params=params)
         bar = self._latest_row("latest_bars", bars, "bars", symbol, _BAR_NUMBERS, _bar)
-        progress.template = LATEST_QUOTES_PATH
+        progress.before_request(LATEST_QUOTES_PATH)
         quotes = await self._data.get(LATEST_QUOTES_PATH, LATEST_QUOTES_PATH, params=params)
         quote = self._latest_row("latest_quotes", quotes, "quotes", symbol, _QUOTE_NUMBERS, _quote)
         return Latest(bar=bar, quote=quote)
@@ -274,13 +283,14 @@ class AlpacaBarSource:
                     )
                 raise BrokerError(f"alpaca data {call} backing off")
         start = time.monotonic()
+        progress.expires = start + deadline
         try:
             async with asyncio.timeout(deadline):
                 result = await work()
                 # The last page is decoded, checked and sorted without yielding, so the timeout
                 # may pass unseen (it only fires at an await): a late result is a deadline
-                # failure too, never a success.
-                if time.monotonic() - start >= deadline:
+                # failure too, never a success. Earlier requests check in `before_request`.
+                if time.monotonic() >= progress.expires:
                     raise TimeoutError
         except TimeoutError:
             elapsed_ms = int((time.monotonic() - start) * 1000)

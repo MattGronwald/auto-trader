@@ -17,7 +17,9 @@ from structlog.testing import capture_logs
 
 from autotrader.broker import alpaca_data
 from autotrader.broker.alpaca_data import (
+    BARS_PATH,
     DATA_BACKOFF_S,
+    LATEST_BARS_PATH,
     LATEST_DEADLINE_S,
     LATEST_QUOTES_PATH,
     MAX_PAGES,
@@ -359,6 +361,8 @@ MALFORMED_BARS = [
     pytest.param(_bar_with(t="2026-12-06 19:18:00Z"), "bad_timestamp", id="t-space"),
     pytest.param(_bar_with(t="2026-12-06"), "bad_timestamp", id="t-date-only"),
     pytest.param(_bar_with(t="2026-13-06T19:18:00Z"), "bad_timestamp", id="t-month-13"),
+    pytest.param(_bar_with(t="2026-12-06T19:18:00+00:60"), "bad_timestamp", id="t-offset-min-60"),
+    pytest.param(_bar_with(t="2026-12-06T19:18:00+24:00"), "bad_timestamp", id="t-offset-hour-24"),
     pytest.param(_bar_with(t="٢٠٢٦-12-06T19:18:00Z"), "bad_timestamp", id="t-non-ascii-digits"),
     pytest.param(_bar_with(v=10**400), "invalid_row", id="v-overflows-float"),
 ]
@@ -708,6 +712,56 @@ async def test_a_result_finished_past_the_deadline_is_a_deadline_failure(
     clock.t = 101.0
     with pytest.raises(BrokerError, match="backing off"):  # and it started the back-off
         await src.history(BOTH, T0, T0 + timedelta(hours=1))
+
+
+async def test_no_further_page_is_requested_past_the_deadline(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = Recorder(
+        bars=Pages(
+            {"bars": {"BTC/USD": [raw_bar(0)]}, "next_page_token": "tok-1"},
+            {"bars": {"BTC/USD": [raw_bar(1)]}, "next_page_token": None},
+        )
+    )
+    src = make(rec)
+    parse = src._bars_page
+
+    def slow_parse(*args: Any) -> Any:
+        time.sleep(0.05)  # the first page uses up the budget without an await
+        return parse(*args)
+
+    monkeypatch.setattr(src, "_bars_page", slow_parse)
+    with capture_logs() as logs, pytest.raises(BrokerError) as exc:
+        await src.history(BOTH, T0, T0 + timedelta(hours=1), deadline=0.01)
+
+    assert str(exc.value) == "alpaca data history exceeded 0.01 s"
+    assert len(rec.requests) == 1  # the second page was never sent
+    (expiry,) = [x for x in http_lines(logs) if x.get("error") == "DeadlineExceeded"]
+    assert expiry["path"] == BARS_PATH and expiry["elapsed_ms"] >= 50
+
+
+async def test_no_quote_request_is_sent_past_the_latest_deadline(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alpaca_data, "LATEST_DEADLINE_S", 0.01)
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return reply(GOOD_BAR)
+
+    src = make(handler)
+    row = src._latest_row
+
+    def slow_row(*args: Any) -> Any:
+        time.sleep(0.05)  # decoding the bar uses up the budget without an await
+        return row(*args)
+
+    monkeypatch.setattr(src, "_latest_row", slow_row)
+    with pytest.raises(BrokerError, match=r"^alpaca data latest exceeded 0.01 s$"):
+        await src.latest("BTC/USD")
+
+    assert [p.removeprefix("/v1beta3") for p in paths] == [LATEST_BARS_PATH]
 
 
 async def test_a_deadline_expiry_logs_one_alpaca_http_line(make: Make) -> None:
