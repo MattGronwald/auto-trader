@@ -1,16 +1,27 @@
-"""AlpacaBarSource against fakes shaped like the raw payloads seen on 2026-10-11."""
+"""AlpacaBarSource: REST against `httpx.MockTransport` serving bodies shaped like the
+2026-12-06 v1beta3 probe (spec 1.6c-1 section 3), the stream against a fake shaped like the
+2026-10-11 msgpack payloads."""
 
-from collections.abc import Awaitable, Callable
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol
 
+import httpx
 import pytest
 from msgpack import Timestamp
+from structlog.testing import capture_logs
 
-from autotrader.broker.alpaca_data import AlpacaBarSource
+from autotrader.broker.alpaca_data import MAX_PAGES, AlpacaBarSource
+from autotrader.broker.alpaca_http import AlpacaDataHttp
 from autotrader.broker.base import BrokerError
+from autotrader.core.feed import Latest
 from autotrader.core.types import Bar, Quote
 
+KEY, SECRET = "KEYID-not-a-real-key-7", "SECRET-not-a-real-secret-9"
+FIXTURES = Path(__file__).parent / "fixtures" / "alpaca_data"
+RID = "req-abc"
 T0 = datetime(2026, 10, 11, 10, 0, tzinfo=UTC)
 
 
@@ -25,24 +36,6 @@ def raw_bar(minute: int, c: float = 100.0) -> dict[str, Any]:
         "n": 2,
         "vw": c,
     }
-
-
-class FakeHistorical:
-    def __init__(self, fail: bool = False) -> None:
-        self.fail = fail
-        self.requests: list[Any] = []
-
-    def get_crypto_bars(self, request: Any) -> dict[str, Any]:
-        self.requests.append(request)
-        if self.fail:
-            raise ConnectionError("down")
-        return {"BTC/USD": [raw_bar(1, 101), raw_bar(0, 100), raw_bar(5, 105)]}
-
-    def get_crypto_latest_bar(self, request: Any) -> dict[str, Any]:
-        return {"BTC/USD": raw_bar(3)}
-
-    def get_crypto_latest_quote(self, request: Any) -> dict[str, Any]:
-        return {"BTC/USD": {"t": "2026-10-11T10:04:30.5Z", "bp": 99.9, "ap": 100.1}}
 
 
 class FakeStream:
@@ -79,59 +72,431 @@ class FakeStream:
         self._running = False
 
 
-def source(hist: FakeHistorical | None = None, stream: FakeStream | None = None) -> AlpacaBarSource:
-    return AlpacaBarSource(
-        ["BTC/USD"], historical=hist or FakeHistorical(), stream=stream or FakeStream()
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+def fixture(name: str) -> Any:
+    return json.loads((FIXTURES / name).read_text())
+
+
+def reply(body: Any, status: int = 200) -> httpx.Response:
+    """`bytes` go out raw (a non-JSON body), anything else as JSON."""
+    headers = {"X-Request-ID": RID}
+    if isinstance(body, bytes):
+        return httpx.Response(status, content=body, headers=headers)
+    return httpx.Response(status, json=body, headers=headers)
+
+
+class Recorder:
+    """Serves one body per path (a list is served page by page) and records every request."""
+
+    def __init__(self, **bodies: Any) -> None:
+        self.bodies = bodies
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        name = request.url.path.removeprefix("/v1beta3/crypto/us/").replace("/", "_")
+        body = self.bodies[name]
+        if isinstance(body, Pages):
+            return reply(body.next())
+        return reply(body)
+
+    def params(self) -> list[dict[str, str]]:
+        return [dict(r.url.params) for r in self.requests]
+
+
+class Pages:
+    def __init__(self, *pages: Any) -> None:
+        self._pages = iter(pages)
+
+    def next(self) -> Any:
+        return next(self._pages)
+
+
+class Make(Protocol):
+    def __call__(
+        self, handler: Handler | None = None, *, stream: "FakeStream | None" = None, **kw: Any
+    ) -> AlpacaBarSource: ...
+
+
+@pytest.fixture
+async def make() -> AsyncIterator[Make]:
+    """`source(handler, **kw)`: an `AlpacaBarSource` on a `MockTransport`; closed afterwards."""
+    clients: list[AlpacaDataHttp] = []
+
+    def source(
+        handler: Handler | None = None, *, stream: FakeStream | None = None, **kw: Any
+    ) -> AlpacaBarSource:
+        data = AlpacaDataHttp(
+            key_id=KEY,
+            secret_key=SECRET,
+            transport=httpx.MockTransport(handler or Recorder()),
+        )
+        clients.append(data)
+        return AlpacaBarSource(["BTC/USD"], data=data, stream=stream or FakeStream(), **kw)
+
+    yield source
+    for c in clients:
+        await c.aclose()
+
+
+P0 = datetime(2026, 12, 6, 19, 0, tzinfo=UTC)
+P1 = datetime(2026, 12, 6, 20, 0, tzinfo=UTC)
+BOTH = ["BTC/USD", "SOL/USD"]
+
+
+async def test_fixture_shapes_map_to_bars_and_quotes(make: Make) -> None:
+    rec = Recorder(
+        bars=fixture("bars_page.json"),
+        latest_bars=fixture("latest_bars.json"),
+        latest_quotes=fixture("latest_quotes.json"),
+    )
+    src = make(rec)
+
+    bars = await src.history(BOTH, P0, P1)
+    latest = await src.latest("BTC/USD")
+
+    t18 = datetime(2026, 12, 6, 19, 18, tzinfo=UTC)
+    assert bars == [
+        Bar(symbol="BTC/USD", timeframe="1m", ts=t18, open=89123.4, high=89150,
+            low=89100.25, close=89140.5, volume=0.01234),
+        Bar(symbol="SOL/USD", timeframe="1m", ts=t18, open=141.25, high=141.5,
+            low=141.1, close=141.4, volume=12.5),
+        Bar(symbol="BTC/USD", timeframe="1m", ts=t18 + timedelta(minutes=1), open=89140.5,
+            high=89160.75, low=89130, close=89155, volume=0),
+    ]  # fmt: skip
+    assert latest == Latest(
+        bar=Bar(symbol="BTC/USD", timeframe="1m", ts=datetime(2026, 12, 6, 19, 23, tzinfo=UTC),
+                open=89200, high=89210.5, low=89190.25, close=89205.75, volume=0.0021),
+        quote=Quote(symbol="BTC/USD",
+                    ts=datetime(2026, 12, 6, 19, 23, 20, 568620, tzinfo=UTC),  # ns truncated
+                    bid=89201.5, ask=89215.25),
+    )  # fmt: skip
+
+
+async def test_history_sends_the_specified_request(make: Make) -> None:
+    rec = Recorder(bars={"bars": {}, "next_page_token": None})
+
+    await make(rec).history(BOTH, P0, P1)
+
+    assert [r.method for r in rec.requests] == ["GET"]
+    assert rec.requests[0].url.path == "/v1beta3/crypto/us/bars"
+    assert rec.params() == [
+        {
+            "symbols": "BTC/USD,SOL/USD",
+            "timeframe": "1Min",
+            "start": "2026-12-06T19:00:00Z",
+            "end": "2026-12-06T20:00:00Z",
+            "limit": "10000",
+        }
+    ]
+
+
+async def test_latest_sends_the_specified_requests(make: Make) -> None:
+    rec = Recorder(latest_bars={"bars": {}}, latest_quotes={"quotes": {}})
+
+    await make(rec).latest("BTC/USD")
+
+    assert [r.url.path for r in rec.requests] == [
+        "/v1beta3/crypto/us/latest/bars",
+        "/v1beta3/crypto/us/latest/quotes",
+    ]
+    assert rec.params() == [{"symbols": "BTC/USD"}, {"symbols": "BTC/USD"}]
+
+
+async def test_history_filters_to_the_window_and_sorts(make: Make) -> None:
+    body = {
+        "bars": {
+            "SOL/USD": [raw_bar(1), raw_bar(0)],
+            "BTC/USD": [raw_bar(5), raw_bar(1, 101), raw_bar(-1), raw_bar(0)],
+        },
+        "next_page_token": None,
+    }
+
+    bars = await make(Recorder(bars=body)).history(BOTH, T0, T0 + timedelta(minutes=5))
+
+    assert [(b.ts, b.symbol) for b in bars] == [
+        (T0, "BTC/USD"),
+        (T0, "SOL/USD"),
+        (T0 + timedelta(minutes=1), "BTC/USD"),
+        (T0 + timedelta(minutes=1), "SOL/USD"),
+    ]  # T0 - 1m (before start) and T0 + 5m (end) excluded
+
+
+async def test_an_empty_window_is_an_empty_list(make: Make) -> None:
+    rec = Recorder(bars={"bars": {}, "next_page_token": None})
+
+    assert await make(rec).history(BOTH, P0, P1) == []
+
+
+async def test_history_follows_page_tokens_in_order(make: Make) -> None:
+    rec = Recorder(
+        bars=Pages(
+            {"bars": {"BTC/USD": [raw_bar(0)]}, "next_page_token": "tok-1"},
+            {
+                "bars": {"BTC/USD": [raw_bar(1)], "SOL/USD": [raw_bar(1)]},
+                "next_page_token": "tok-2",
+            },
+            {"bars": {"SOL/USD": [raw_bar(2)]}, "next_page_token": None},
+        )
     )
 
+    bars = await make(rec, page_limit=2).history(BOTH, T0, T0 + timedelta(hours=1))
 
-async def test_history_returns_window_sorted_as_bars() -> None:
-    bars = await source().history(["BTC/USD"], T0, T0 + timedelta(minutes=5))
-
-    assert [b.ts for b in bars] == [T0, T0 + timedelta(minutes=1)]  # 10:05 excluded (end)
-    assert bars[1] == Bar(
-        symbol="BTC/USD",
-        timeframe="1m",
-        ts=T0 + timedelta(minutes=1),
-        open=101,
-        high=102,
-        low=100,
-        close=101,
-        volume=0.5,
-    )
+    assert [p.get("page_token") for p in rec.params()] == [None, "tok-1", "tok-2"]
+    assert {p["limit"] for p in rec.params()} == {"2"}
+    assert [(b.ts.minute, b.symbol) for b in bars] == [
+        (0, "BTC/USD"),
+        (1, "BTC/USD"),
+        (1, "SOL/USD"),
+        (2, "SOL/USD"),
+    ]
 
 
-async def test_history_failure_is_a_broker_error() -> None:
-    with pytest.raises(BrokerError) as exc:
-        await source(FakeHistorical(fail=True)).history(["BTC/USD"], T0, T0 + timedelta(hours=1))
+async def test_a_token_left_after_ten_pages_fails_without_bars(make: Make) -> None:
+    page = {"bars": {"BTC/USD": [raw_bar(0)]}, "next_page_token": "more"}
+    rec = Recorder(bars=Pages(*[page] * (MAX_PAGES + 1)))
 
-    assert isinstance(exc.value.__cause__, ConnectionError)
+    with pytest.raises(BrokerError, match="pages") as exc:
+        await make(rec).history(BOTH, T0, T0 + timedelta(hours=1))
 
-
-async def test_latest_reports_bar_and_quote() -> None:
-    latest = await source().latest("BTC/USD")
-
-    assert latest.bar == Bar(
-        symbol="BTC/USD",
-        timeframe="1m",
-        ts=T0 + timedelta(minutes=3),
-        open=100,
-        high=101,
-        low=99,
-        close=100,
-        volume=0.5,
-    )
-    assert latest.quote == Quote(
-        symbol="BTC/USD",
-        ts=datetime(2026, 10, 11, 10, 4, 30, 500000, tzinfo=UTC),
-        bid=99.9,
-        ask=100.1,
-    )
+    assert len(rec.requests) == MAX_PAGES == 10
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
 
 
-async def test_stream_converts_msgpack_payloads_and_tracks_connection() -> None:
+def _bars(rows: Any) -> dict[str, Any]:
+    return {"bars": {"BTC/USD": rows}, "next_page_token": None}
+
+
+def _bar_with(**fields: Any) -> dict[str, Any]:
+    return _bars([{**raw_bar(0), **fields}])
+
+
+def _without(row: dict[str, Any], key: str) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k != key}
+
+
+ENVELOPE_KEYS = {"bars", "quotes", "next_page_token"}
+
+
+def _leaves(value: Any) -> list[str]:
+    """Every distinctive response value (strings and numbers of 3+ characters) in a body;
+    keys too (symbols), except the envelope names the message may legitimately share."""
+    if isinstance(value, dict):
+        return [
+            x
+            for k, v in value.items()
+            for x in [*([] if k in ENVELOPE_KEYS else _leaves(k)), *_leaves(v)]
+        ]
+    if isinstance(value, list):
+        return [x for v in value for x in _leaves(v)]
+    if isinstance(value, bytes):
+        value = value.decode()
+    text = str(value)
+    return [text] if len(text) >= 3 and value is not None and not isinstance(value, bool) else []
+
+
+def assert_clean(exc: BrokerError, body: Any) -> None:
+    message = str(exc)
+    assert KEY not in message and SECRET not in message
+    for leaf in _leaves(body):
+        assert leaf not in message, leaf
+    assert exc.__cause__ is None and exc.__suppress_context__
+
+
+def malformed_reasons(logs: list[MutableMapping[str, Any]]) -> list[str]:
+    return [x["reason"] for x in logs if x["event"] == "alpaca.data_malformed"]
+
+
+MALFORMED_BARS = [
+    pytest.param([], "not_object", id="list"),
+    pytest.param(None, "not_object", id="null"),
+    pytest.param("text", "not_object", id="string"),
+    pytest.param(b"<html>gateway</html>", "not_object", id="not-json"),
+    pytest.param({"bars": []}, "bad_envelope", id="bars-list"),
+    pytest.param({"next_page_token": None}, "bad_envelope", id="bars-missing"),
+    pytest.param({"bars": {}, "next_page_token": 5}, "bad_token", id="token-int"),
+    pytest.param({"bars": {}}, "bad_token", id="token-missing"),
+    pytest.param(
+        {"bars": {"ETH/USD": []}, "next_page_token": None},
+        "unrequested_symbol",
+        id="unrequested",
+    ),
+    pytest.param(_bars(None), "null_symbol", id="symbol-null"),
+    pytest.param(_bars(5), "bad_container", id="container-int"),
+    pytest.param(_bars({}), "bad_container", id="container-dict"),
+    pytest.param(_bars("x"), "bad_container", id="container-str"),
+    pytest.param(_bars([5]), "not_object", id="row-int"),
+    pytest.param(_bars([{"t": "2026-12-06T19:18:00Z"}]), "missing_key", id="row-only-t"),
+    pytest.param(_bars([_without(raw_bar(0), "v")]), "missing_key", id="row-no-v"),
+    pytest.param(_bar_with(o=True), "bad_number", id="o-bool"),
+    pytest.param(_bar_with(o="1.0"), "bad_number", id="o-string"),
+    pytest.param(_bar_with(h=None), "bad_number", id="h-null"),
+    pytest.param(_bar_with(t="2026-12-06T19:18:00"), "bad_timestamp", id="t-naive"),
+    pytest.param(_bar_with(t=5), "bad_timestamp", id="t-int"),
+    pytest.param(_bar_with(t="yesterday-ish"), "bad_timestamp", id="t-garbage"),
+    pytest.param(_bar_with(v=10**400), "invalid_row", id="v-overflows-float"),
+]
+
+
+@pytest.mark.parametrize(("body", "reason"), MALFORMED_BARS)
+async def test_malformed_bars_are_broker_errors(make: Make, body: Any, reason: str) -> None:
+    src = make(Recorder(bars=body))
+
+    with capture_logs() as logs, pytest.raises(BrokerError) as exc:
+        await src.history(BOTH, T0, T0 + timedelta(hours=1))
+
+    assert str(exc.value) == f"alpaca data bars: malformed response (request {RID})"
+    assert_clean(exc.value, body)
+    assert malformed_reasons(logs) == [reason]
+
+
+GOOD_BAR = {"bars": {"BTC/USD": raw_bar(0)}}
+GOOD_QUOTE = {"quotes": {"BTC/USD": {"t": "2026-10-11T10:04:30.5Z", "bp": 99.9, "ap": 100.1}}}
+
+
+def _quote_with(**fields: Any) -> dict[str, Any]:
+    return {"quotes": {"BTC/USD": {**GOOD_QUOTE["quotes"]["BTC/USD"], **fields}}}
+
+
+MALFORMED_LATEST = [
+    # (latest bars body, latest quotes body, call, reason)
+    pytest.param(GOOD_BAR, [], "latest_quotes", "not_object", id="q-list"),
+    pytest.param(GOOD_BAR, {"quotes": []}, "latest_quotes", "bad_envelope", id="q-env-list"),
+    pytest.param(GOOD_BAR, {"bars": {}}, "latest_quotes", "bad_envelope", id="q-env-missing"),
+    pytest.param(
+        GOOD_BAR,
+        {"quotes": {"ETH/USD": GOOD_QUOTE["quotes"]["BTC/USD"]}},
+        "latest_quotes",
+        "unrequested_symbol",
+        id="q-unrequested",
+    ),
+    pytest.param(
+        GOOD_BAR, {"quotes": {"BTC/USD": None}}, "latest_quotes", "null_symbol", id="q-null"
+    ),
+    pytest.param(
+        GOOD_BAR, {"quotes": {"BTC/USD": []}}, "latest_quotes", "bad_container", id="q-list-row"
+    ),
+    pytest.param(
+        GOOD_BAR, {"quotes": {"BTC/USD": 5}}, "latest_quotes", "bad_container", id="q-int-row"
+    ),
+    pytest.param(
+        GOOD_BAR,
+        {"quotes": {"BTC/USD": _without(GOOD_QUOTE["quotes"]["BTC/USD"], "bp")}},
+        "latest_quotes",
+        "missing_key",
+        id="q-no-bp",
+    ),
+    pytest.param(GOOD_BAR, _quote_with(bp=True), "latest_quotes", "bad_number", id="q-bp-bool"),
+    pytest.param(GOOD_BAR, _quote_with(ap="100.1"), "latest_quotes", "bad_number", id="q-ap-str"),
+    pytest.param(
+        GOOD_BAR,
+        _quote_with(t="2026-10-11T10:04:30.5"),
+        "latest_quotes",
+        "bad_timestamp",
+        id="q-t-naive",
+    ),
+    pytest.param(GOOD_BAR, _quote_with(t=5), "latest_quotes", "bad_timestamp", id="q-t-int"),
+    pytest.param(
+        GOOD_BAR, _quote_with(bp=10**400), "latest_quotes", "invalid_row", id="q-bp-overflow"
+    ),
+    pytest.param("text", GOOD_QUOTE, "latest_bars", "not_object", id="b-string"),
+    pytest.param({"bars": []}, GOOD_QUOTE, "latest_bars", "bad_envelope", id="b-env-list"),
+    pytest.param(
+        {"bars": {"BTC/USD": [raw_bar(0)]}},
+        GOOD_QUOTE,
+        "latest_bars",
+        "bad_container",
+        id="b-list-row",
+    ),
+    pytest.param(
+        {"bars": {"BTC/USD": None}}, GOOD_QUOTE, "latest_bars", "null_symbol", id="b-null"
+    ),
+    pytest.param(
+        {"bars": {"BTC/USD": {**raw_bar(0), "o": "100"}}},
+        GOOD_QUOTE,
+        "latest_bars",
+        "bad_number",
+        id="b-o-str",
+    ),
+]
+
+
+@pytest.mark.parametrize(("bars", "quotes", "call", "reason"), MALFORMED_LATEST)
+async def test_malformed_quotes_are_broker_errors(
+    make: Make, bars: Any, quotes: Any, call: str, reason: str
+) -> None:
+    src = make(Recorder(latest_bars=bars, latest_quotes=quotes))
+
+    with capture_logs() as logs, pytest.raises(BrokerError) as exc:
+        await src.latest("BTC/USD")
+
+    assert str(exc.value) == f"alpaca data {call}: malformed response (request {RID})"
+    assert_clean(exc.value, quotes if call == "latest_quotes" else bars)
+    assert malformed_reasons(logs) == [reason]
+
+
+async def test_malformed_values_are_logged_only_through_diag(make: Make) -> None:
+    body: dict[str, Any] = {"bars": {f"ETH/USD {SECRET} <script>": []}, "next_page_token": None}
+
+    with capture_logs() as logs, pytest.raises(BrokerError):
+        await make(Recorder(bars=body)).history(BOTH, T0, T0 + timedelta(hours=1))
+
+    (line,) = [x for x in logs if x["event"] == "alpaca.data_malformed"]
+    assert line["call"] == "bars" and line["request_id"] == RID
+    assert line["value"].startswith("<withheld:")
+    assert SECRET not in str(logs)
+
+
+async def test_a_non_2xx_is_a_broker_error_with_status_and_request_id(make: Make) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return reply({"message": f"bad gateway {SECRET}"}, status=503)
+
+    src = make(handler)
+    with pytest.raises(BrokerError) as hist:
+        await src.history(BOTH, P0, P1)
+    with pytest.raises(BrokerError) as last:
+        await src.latest("BTC/USD")
+
+    assert str(hist.value) == f"alpaca data bars failed: HTTP 503 (request {RID})"
+    assert str(last.value) == f"alpaca data latest_bars failed: HTTP 503 (request {RID})"
+    assert SECRET not in str(hist.value) + str(last.value)
+
+
+async def test_unknown_symbol_gives_no_quote(make: Make) -> None:
+    src = make(Recorder(latest_bars={"bars": {}}, latest_quotes={"quotes": {}}))
+
+    assert await src.latest("BTC/USD") == Latest(bar=None, quote=None)
+
+
+class FailingStopStream:
+    async def stop_ws(self) -> None:
+        raise RuntimeError("stream stop failed")
+
+
+async def test_stop_closes_the_data_client_even_when_the_stream_stop_raises() -> None:
+    data = AlpacaDataHttp(key_id=KEY, secret_key=SECRET, transport=httpx.MockTransport(Recorder()))
+    src = AlpacaBarSource(["BTC/USD"], data=data, stream=FailingStopStream())  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="stream stop failed"):
+        await src.stop()
+
+    assert data.closed
+
+
+async def test_stop_stops_the_stream_then_closes_the_data_client(make: Make) -> None:
     stream = FakeStream()
-    src = source(stream=stream)
+    src = make(stream=stream)
+
+    await src.stop()
+
+    assert stream.stopped and src._data.closed  # private access in tests only
+
+
+async def test_stream_converts_msgpack_payloads_and_tracks_connection(make: Make) -> None:
+    stream = FakeStream()
+    src = make(stream=stream)
     bars: list[Bar] = []
     quotes: list[Quote] = []
 
@@ -153,8 +518,8 @@ async def test_stream_converts_msgpack_payloads_and_tracks_connection() -> None:
     assert stream.stopped and not src.connected()
 
 
-async def test_failing_callback_does_not_kill_the_stream() -> None:
-    src = source()
+async def test_failing_callback_does_not_kill_the_stream(make: Make) -> None:
+    src = make()
     quotes: list[Quote] = []
 
     async def broken(_: Bar) -> None:
@@ -168,8 +533,8 @@ async def test_failing_callback_does_not_kill_the_stream() -> None:
     assert len(quotes) == 1  # the quote after the failing bar was still delivered
 
 
-async def test_failing_quote_callback_is_contained() -> None:
-    src = source()
+async def test_failing_quote_callback_is_contained(make: Make) -> None:
+    src = make()
     bars: list[Bar] = []
 
     async def on_bar(b: Bar) -> None:

@@ -68,7 +68,7 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 - **No minimum notional is published.** There is a **maximum of $200k notional per order**, irrelevant at PoC size. `AssetRules.min_notional` is therefore `0` for Alpaca.
   *Corrected 2026-11-12 (WP 1.6a probes):* paper refuses a **buy** worth under $10 (403, "cost basis must be >= minimal amount of order 10"), measured at qty × limit price; market sells under $10 were accepted. See "Order endpoint probes (WP 1.6a)". `AssetRules.min_notional` is still `0` for Alpaca until 1.6c.
 - `price_increment` is mapped into `AssetRules.price_increment` (WP 1.3) and used to round the marketable entry limit up.
-- **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to market data.*
+- **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to the market-data stream (market-data REST left `alpaca-py` in WP 1.6c-1, 2026-12-07).*
 
 ## Account
 
@@ -198,7 +198,8 @@ Spec `docs/superpowers/specs/2026-12-04-alpaca-fills-ledger-design.md` section 8
 ## Trading transport (WP 1.6a, verified 2026-11-22)
 
 Since WP 1.6a every trading-API call (orders, account, positions, asset rules) goes through
-`broker/alpaca_http.py` on `httpx`. `alpaca-py` stays for market data only (until WP 1.6c).
+`broker/alpaca_http.py` on `httpx`. `alpaca-py` stays for the market-data stream only (since
+WP 1.6c-1 market-data REST also runs on `alpaca_http.py`, see "Market data (2026-12-06)").
 
 **Why not `alpaca-py` for trading.** Its `TradingClient` (0.44) is built on `requests` and sends
 every request without a timeout; `TradingClient.__init__` exposes no timeout or retry setting, so
@@ -357,6 +358,36 @@ the owner.
   - **Verify before finalising:** stream bars are only pending until one REST fetch per 5m window (all symbols) confirms the window. Missed minutes are merged in before higher timeframes are built; empty buckets become flat bars (G5).
   - **Strategy concern:** thin volume makes `vol_z`-style signals on this venue suspect. Check in WP 1.7 before relying on ETH/SOL.
 - **Library internals:** the live stream runs via `CryptoDataStream._run_forever()` (private; the public `run()` starts its own loop), and `connected()` reads the private `_running` flag. Re-check both on `alpaca-py` upgrades.
+
+## Market data (2026-12-06, v1beta3 probe)
+
+Read-only probe against `https://data.alpaca.markets/v1beta3` with the paper keys (2026-12-06
+19:2x UTC), cross-checked with the paths `alpaca-py` 0.44 called. Since WP 1.6c-1 these calls go
+through our own client (`AlpacaDataHttp` in `broker/alpaca_http.py`); `alpaca-py` is left for
+the stream only.
+
+- **Endpoints and shapes:**
+
+  | Call | Request | Response |
+  |---|---|---|
+  | bars | `GET /crypto/us/bars?symbols=BTC/USD,SOL/USD&timeframe=1Min&start=…Z&end=…Z&limit=N[&page_token=…]` | `{"bars": {sym: [bar, …]}, "next_page_token": str \| null}` |
+  | latest bar | `GET /crypto/us/latest/bars?symbols=BTC/USD` | `{"bars": {sym: bar}}` |
+  | latest quote | `GET /crypto/us/latest/quotes?symbols=BTC/USD` | `{"quotes": {sym: quote}}` |
+
+  A bar is `{"t", "o", "h", "l", "c", "v", "n", "vw"}` with JSON numbers (int or float) and `t`
+  in RFC 3339 UTC with `Z` at whole minutes. A quote is `{"t", "bp", "bs", "ap", "as"}`.
+- **Quote times carry nanoseconds** (`"…T19:23:20.568620767Z"`). Python 3.12's
+  `datetime.fromisoformat` accepts them and truncates to microseconds (pinned by a unit test).
+- **`limit` counts bars across all symbols of a request**, not per symbol (`limit=3` for two
+  symbols returned three BTC bars and a token). We page with `limit=10000`, as `alpaca-py` did,
+  and fail a `history` call if a token remains after 10 pages.
+- **Unknown symbols and empty windows are empty maps, not errors:** `{"quotes": {}}` /
+  `{"bars": {}}` with 200; an empty bars window (future window or unknown symbol) is
+  `{"bars": {}, "next_page_token": null}`. A per-symbol `null` was never observed (we reject it).
+- **Every response carries `X-Request-ID` and `X-RateLimit-Limit: 200`.** Whether the data
+  API's 200/min is a budget separate from the trading API's is **not verified**. This is a
+  **1.6d gate**: it must be answered (paper evidence or Alpaca's docs) before writes go on, because a
+  shared budget would let a failing data API push `POST /orders` into 429.
 
 ## Not verified yet
 
