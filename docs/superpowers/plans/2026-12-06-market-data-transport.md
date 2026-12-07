@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-market-data-transport-design.md` (PLAN D24). Section numbers below (§4.1 …) refer to it.
 
-**Revisions:** after a Fable review of PR #50 (2026-12-06, "approve with changes", owner go on all): I1 container-type validation, I2 no whole-minute filter, I3 resolver-close test asserts the wiring, M1–M12, and the conditions on the plan's four open calls. After the owner's Codex review of PR #50 (2026-12-07, three P2, owner go on all): IPv6 scope ids kept, closed check after taking a slot, smoke pagination under the page cap. Marked "Fable" where a reason is not obvious; spec findings keep their spec labels ("spec I1", "spec M10").
+**Revisions:** after a Fable review of PR #50 (2026-12-06, "approve with changes", owner go on all): I1 container-type validation, I2 no whole-minute filter, I3 resolver-close test asserts the wiring, M1–M12, and the conditions on the plan's four open calls. After the owner's Codex review of PR #50 (2026-12-07, three P2, owner go on all): IPv6 scope ids kept, closed check after taking a slot, smoke pagination under the page cap. Codex round 2 (2026-12-07, one P2, owner chose option A): scoped IPv6 addresses are never connected to by the trading clients (asyncio would resolve them again on the default executor); a scoped literal host is refused — a deliberate narrowing of spec §4.1. Marked "Fable" where a reason is not obvious; spec findings keep their spec labels ("spec I1", "spec M10").
 
 ## Global Constraints
 
@@ -110,7 +110,8 @@ async def resolve(self, host, port, timeout):
         raise httpcore.ConnectError("lookup failed") from None
     return dedupe([_address(info[4]) for info in infos])
 
-def _address(sockaddr) -> str:   # keep the IPv6 scope (Codex P2): Linux gives ('fe80::1', port, 0, 1)
+def _address(sockaddr) -> str:   # keep the IPv6 scope (Codex P2): Linux gives ('fe80::1', port, 0, 1).
+    # Kept so Task 2 can recognise scoped addresses (and skip them); unscoped on Linux they would be tried
     host = sockaddr[0]
     if len(sockaddr) == 4 and sockaddr[3] and "%" not in host:
         return f"{host}%{sockaddr[3]}"
@@ -215,7 +216,11 @@ if _is_ip_literal(host):            # ipaddress.ip_address(host) parses (scoped 
     addresses = [host]
 else:
     addresses = await self._resolver.resolve(host, port, budget)
-if not addresses:                   # Fable M5: an empty answer is not a timeout
+# Codex P2 round 2 (owner: option A): asyncio runs loop.getaddrinfo for any host containing "%"
+# (no numeric fast path), i.e. on the default executor. Scoped (link-local) addresses are never
+# tried; Alpaca's hostnames do not resolve to them. Log `alpaca.dns_scoped_skipped` (info, count only).
+addresses = [a for a in addresses if "%" not in a]
+if not addresses:                   # Fable M5: an empty answer is not a timeout; nor is "all scoped"
     raise httpcore.ConnectError("no address") from None
 all_timed_out = True                # stays True if no attempt ran (budget spent on the lookup)
 for k, ip in enumerate(addresses):
@@ -242,6 +247,16 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
       # KeepAliveHttp; base_url http://localhost:{port}; getaddrinfo spy → POST returns 200; spy saw
       # thread name "alpaca-trading-dns-write"
   async def test_an_ip_literal_is_not_looked_up()
+  async def test_scoped_addresses_are_skipped_without_a_second_lookup(monkeypatch)   # Codex P2 r2
+      # fake getaddrinfo → [("fe80::1", port, 0, 1) (scope only in sockaddr[3], as on Linux),
+      # ("127.0.0.1", port)]; KeepAliveHttp on 127.0.0.1; monkeypatch the running loop's getaddrinfo
+      # with a spy that fails the test if called; POST to http://localhost:{port} → 200; spy never
+      # called; one alpaca.dns_scoped_skipped line
+  @pytest.mark.parametrize("answer", ["only_scoped", "scoped_literal_host"])
+  async def test_nothing_but_scoped_addresses_is_connect_error(answer, monkeypatch)
+      # only_scoped: fake getaddrinfo → [("fe80::1", port, 0, 1)]; scoped_literal_host: base_url
+      # http://[fe80::1%25lo0]:{port} (a %zone literal host). Both: RequestNotSent "ConnectError",
+      # loop.getaddrinfo spy never called
       # 127.0.0.1 base_url; getaddrinfo spy called 0 times
   @pytest.mark.parametrize("failure", ["hang", "gaierror", "unicode"])
   async def test_a_failed_lookup_is_request_not_sent(failure)
@@ -287,7 +302,7 @@ Without a resolver, `connect_tcp` delegates as today. `AlpacaHttp` builds a reso
 
 - [ ] **Step 4: Run, verify they pass** — `uv run pytest tests/unit/broker -q && uv run mypy && uv run ruff check`; expected: all pass.
 
-- [ ] **Step 5: Docs (falsified claims first).** In `alpaca_http.py`: module docstring (`RequestNotSent` conditions: our backend now raises `ConnectError`/`ConnectTimeout` for the lookup stage), `ClosingBackend` docstring (drop "Resolves nothing itself…"; describe resolver, iteration, Happy Eyeballs replaced). In `docs/alpaca-notes.md` → "Why a connect failure proves 'not sent'": fact 1's "raised only by the exception maps in `httpcore/_backends/anyio.py`" / "no other raise site" → add `ClosingBackend`/`ThreadResolver` as raise sites, both before any socket exists; the condition "the anyio backend: `ClosingBackend` delegates" → delegates TCP/TLS per resolved address; extend the re-check list with `alpaca_dns.py`. "Trading transport": "no retries and no threads" → resolver threads; add the `api` log field; add the caveat (Fable M1) that a **scoped** IPv6 address (`fe80::…%zone`) still goes through `loop.getaddrinfo` inside asyncio (`_ipaddr_info` returns `None` for any host containing `%`), so the "exit path does not depend on the default executor" claim holds for Alpaca's public addresses, not for link-local ones. `src/autotrader/broker/alpaca.py` module docstring: "no worker threads" becomes false in this task → state the resolver threads (moved here from Task 4, M9). Do **not** touch dated sections.
+- [ ] **Step 5: Docs (falsified claims first).** In `alpaca_http.py`: module docstring (`RequestNotSent` conditions: our backend now raises `ConnectError`/`ConnectTimeout` for the lookup stage), `ClosingBackend` docstring (drop "Resolves nothing itself…"; describe resolver, iteration, Happy Eyeballs replaced). In `docs/alpaca-notes.md` → "Why a connect failure proves 'not sent'": fact 1's "raised only by the exception maps in `httpcore/_backends/anyio.py`" / "no other raise site" → add `ClosingBackend`/`ThreadResolver` as raise sites, both before any socket exists; the condition "the anyio backend: `ClosingBackend` delegates" → delegates TCP/TLS per resolved address; extend the re-check list with `alpaca_dns.py`. "Trading transport": "no retries and no threads" → resolver threads; add the `api` log field; state that the trading clients never connect to a **scoped** IPv6 address (`fe80::…%zone`): asyncio would look it up again on the default executor (`_ipaddr_info` returns `None` for any host containing `%`; Fable M1, Codex P2 round 2), so such addresses are skipped and a scoped IP-literal host is refused (`ConnectError`, not sent). This deliberately narrows spec §4.1's "a scoped `%zone` included" (which only skipped the lookup); Alpaca's hostnames never resolve to link-local addresses. With that, "the exit path does not depend on the default executor" holds without exception. `src/autotrader/broker/alpaca.py` module docstring: "no worker threads" becomes false in this task → state the resolver threads (moved here from Task 4, M9). Do **not** touch dated sections.
 
 - [ ] **Step 6: Commit**
   ```bash
