@@ -13,6 +13,8 @@ from structlog.testing import capture_logs
 
 from autotrader.core.bus import EventBus
 from autotrader.core.feed import (
+    BACKFILL_DEADLINE_S,
+    HISTORY_DEADLINE_S,
     BarClosed,
     FeedConnected,
     FeedDisconnected,
@@ -64,6 +66,7 @@ class FakeSource:
     def __init__(self, bars: Sequence[Bar] = ()) -> None:
         self.bars = list(bars)
         self.history_calls: list[tuple[tuple[str, ...], datetime, datetime]] = []
+        self.history_deadlines: list[float] = []
         self.latest_bar: dict[str, Bar] = {}
         self.latest_quote: dict[str, Quote] = {}
         self.latest_calls = 0
@@ -72,8 +75,16 @@ class FakeSource:
         self.gate: asyncio.Event | None = None
         self.entered = asyncio.Event()
 
-    async def history(self, symbols: Sequence[str], start: datetime, end: datetime) -> list[Bar]:
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+    ) -> list[Bar]:
         self.history_calls.append((tuple(symbols), start, end))
+        self.history_deadlines.append(deadline)
         if self.fail_history:
             raise ConnectionError("rest down")
         result = [b for b in self.bars if b.symbol in symbols and start <= b.ts < end]
@@ -256,6 +267,20 @@ async def test_backfilled_current_window_is_finalised_later(
     await bus.drain()
 
     assert [(e.timeframe, e.bar_ts) for e in announced] == [("5m", T0 + 30 * M)]
+
+
+async def test_backfill_passes_the_backfill_deadline_and_tick_the_default(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 32 * M)
+    source = FakeSource([bar(i) for i in range(32)])
+    feed = make_feed(source, sessions, bus, clock)
+    await feed.backfill()
+
+    clock.now = T0 + 35 * M + GRACE
+    await feed.tick()  # verifies the due 5m window
+
+    assert source.history_deadlines == [BACKFILL_DEADLINE_S, HISTORY_DEADLINE_S] == [60.0, 8.0]
 
 
 # --- live bars -----------------------------------------------------------------------

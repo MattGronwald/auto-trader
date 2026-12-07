@@ -91,7 +91,7 @@ These disable admission until the next restart; the exits keep running. Each log
 | Reason | Level | What to do |
 |---|---|---|
 | `broker cannot place orders` | warning | Expected with `AlpacaBroker` before WP 1.6d. Nothing to fix. |
-| `backfill failed` | error | The history backfill raised (`feed.backfill_failed`) and the scanner is not subscribed. Restart once the data API answers. |
+| `backfill failed` | error | The history backfill raised (`feed.backfill_failed`) and the scanner is not subscribed. Since WP 1.6c-1 the backfill makes no retries: a single 429 or 504, or its 60 s deadline (`alpaca data history exceeded 60 s`), fails it. Restart once the data API answers. |
 | `recover failed` | error | `recover()` raised (traceback in the log). Fix the cause (usually the journal or a hung database), then restart. Candidates are logged as dropped meanwhile. |
 
 A broker whose mode differs from `mode` in `config.yaml` stops the startup with
@@ -708,6 +708,19 @@ request id is also in the text of every `BrokerError` raised from a response, so
 flight (the engine's I/O budget ran out, or a shutdown cut it) writes **no** `alpaca.http` line
 until WP 1.6d adds one (PLAN 1.6 row): for such a call, e.g. a submit that ended `unknown` on a
 timeout, the engine's `risk.*` line is the only record, and there is no request id.
+
+Market-data calls are the exception: each runs under its own total deadline (`latest` 6 s for
+both its requests, the window verification's `history` 8 s, the startup backfill 60 s, all pages
+included), and its expiry writes one `alpaca.http` `warning` with `api="data"`, the `path` of the
+request that was in flight, `error="DeadlineExceeded"`, `deadline_s`, `elapsed_ms` and
+`request_id=None`; the call raises `alpaca data <history|latest> exceeded <n> s`. After any failed
+`history` or `latest` (the deadline included), further calls of the same kind (`history`;
+`latest` per symbol) fail fast for 5 s with `alpaca data <call> backing off`, sending nothing; the
+first of them in each period logs `alpaca.data_backoff` (`info`, `call`, `symbol` for `latest`,
+`remaining_s`). A success ends the back-off; the backfill neither waits for nor starts one. A
+steady `alpaca.data_backoff` every few seconds means the data API keeps failing: due windows close
+from stream data after `unverified_after` (`feed.unverified_close`) and the REST refresh of a stale
+symbol fails (`feed.rest_refresh_failed`) until it answers.
 
 Broker order ids must be Alpaca's UUID form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, hex). The
 adapter refuses any other id before the request, and an off-pattern id in a response, with

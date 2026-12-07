@@ -2,6 +2,10 @@
 
 REST goes through our own client (`alpaca_http.AlpacaDataHttp`, WP 1.6c-1): no retries,
 fixed timeouts, one `alpaca.http` log line per request. alpaca-py is used for the stream only.
+Each public call has one total deadline over all its requests (`latest` `LATEST_DEADLINE_S`,
+`history` its `deadline` keyword); an expiry logs one `alpaca.http` line itself (`_send` logs
+none for a cancelled request). After a failed call, calls of the same kind (`history`; `latest`
+per symbol) fail fast for `DATA_BACKOFF_S` without a request; the backfill is exempt (spec 4.2).
 
 Shapes (docs/alpaca-notes.md, "Market data" 2026-10-11 and 2026-12-06):
 - REST (v1beta3): `GET /crypto/us/bars` returns `{"bars": {symbol: [bar, ...]},
@@ -26,6 +30,8 @@ alpaca-py method (the public `run()` starts its own loop); it reconnects on its 
 and a smoke test against the real stream; re-check on alpaca-py upgrades.
 """
 
+import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
@@ -37,7 +43,7 @@ import structlog
 from autotrader.broker.alpaca_http import FIELD_RE, AlpacaDataHttp, HttpResult
 from autotrader.broker.base import BrokerError
 from autotrader.core.config import Settings
-from autotrader.core.feed import Latest
+from autotrader.core.feed import HISTORY_DEADLINE_S, Latest
 from autotrader.core.types import Bar, Quote
 
 log = structlog.get_logger(__name__)
@@ -47,8 +53,17 @@ MAX_PAGES = 10
 BARS_PATH = "/crypto/us/bars"
 LATEST_BARS_PATH = "/crypto/us/latest/bars"
 LATEST_QUOTES_PATH = "/crypto/us/latest/quotes"
+LATEST_DEADLINE_S = 6.0  # both `latest` requests together (spec 1.6c-1 4.2)
+DATA_BACKOFF_S = 5.0
 _BAR_NUMBERS = ("o", "h", "l", "c", "v")
 _QUOTE_NUMBERS = ("bp", "ap")
+
+
+class _Progress:
+    """The path template of the request a call is awaiting, for the deadline log line."""
+
+    def __init__(self, template: str) -> None:
+        self.template = template
 
 
 class _Stream(Protocol):
@@ -120,6 +135,8 @@ class AlpacaBarSource:
         self._stream = stream
         self._monotonic = monotonic  # the back-off clock (spec 1.6c-1 4.2)
         self._page_limit = page_limit
+        self._backoff_until: dict[str, float] = {}  # "history" / "latest:<symbol>"
+        self._backoff_logged: set[str] = set()  # logged once per back-off period
 
     @classmethod
     def from_settings(
@@ -140,8 +157,32 @@ class AlpacaBarSource:
         data = AlpacaDataHttp(key_id=key, secret_key=secret)  # last: nothing left to fail
         return cls(symbols, data=data, stream=stream, page_limit=page_limit)
 
-    async def history(self, symbols: Sequence[str], start: datetime, end: datetime) -> list[Bar]:
-        """1m bars with `start <= ts < end`, sorted by `(ts, symbol)`, from every page."""
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+    ) -> list[Bar]:
+        """1m bars with `start <= ts < end`, sorted by `(ts, symbol)`, from every page, all
+        pages within `deadline`. Above `HISTORY_DEADLINE_S` (the backfill) it is exempt from
+        the back-off: it neither checks nor starts nor clears one."""
+        exempt = deadline > HISTORY_DEADLINE_S
+        progress = _Progress(BARS_PATH)
+        return await self._guarded(
+            "history",
+            "history",
+            None,
+            deadline,
+            exempt,
+            progress,
+            lambda: self._history(symbols, start, end, progress),
+        )
+
+    async def _history(
+        self, symbols: Sequence[str], start: datetime, end: datetime, progress: _Progress
+    ) -> list[Bar]:
         requested = list(symbols)
         params = {
             "symbols": ",".join(requested),
@@ -155,6 +196,7 @@ class AlpacaBarSource:
         rid: str | None = None
         for _ in range(MAX_PAGES):
             page = params if token is None else {**params, "page_token": token}
+            progress.template = BARS_PATH
             result = await self._data.get(BARS_PATH, BARS_PATH, params=page)
             rid = result.request_id
             page_bars, token = self._bars_page(result, requested)
@@ -168,13 +210,80 @@ class AlpacaBarSource:
         ) from None
 
     async def latest(self, symbol: str) -> Latest:
-        """Latest bar and quote; `None` for either when Alpaca has none for the symbol."""
+        """Latest bar and quote; `None` for either when Alpaca has none for the symbol. Both
+        requests run under one `LATEST_DEADLINE_S`; the back-off is per symbol."""
+        progress = _Progress(LATEST_BARS_PATH)
+        return await self._guarded(
+            "latest",
+            f"latest:{symbol}",
+            symbol,
+            LATEST_DEADLINE_S,
+            False,
+            progress,
+            lambda: self._latest(symbol, progress),
+        )
+
+    async def _latest(self, symbol: str, progress: _Progress) -> Latest:
         params = {"symbols": symbol}
+        progress.template = LATEST_BARS_PATH
         bars = await self._data.get(LATEST_BARS_PATH, LATEST_BARS_PATH, params=params)
         bar = self._latest_row("latest_bars", bars, "bars", symbol, _BAR_NUMBERS, _bar)
+        progress.template = LATEST_QUOTES_PATH
         quotes = await self._data.get(LATEST_QUOTES_PATH, LATEST_QUOTES_PATH, params=params)
         quote = self._latest_row("latest_quotes", quotes, "quotes", symbol, _QUOTE_NUMBERS, _quote)
         return Latest(bar=bar, quote=quote)
+
+    async def _guarded[T](
+        self,
+        call: str,
+        key: str,
+        symbol: str | None,
+        deadline: float,
+        exempt: bool,
+        progress: _Progress,
+        work: Callable[[], Awaitable[T]],
+    ) -> T:
+        """Run `work` under the total `deadline` and the per-`key` back-off (spec 4.2).
+
+        Backing off: fail fast without starting `work` (logged once per period). Any
+        `BrokerError`, the deadline included, starts a `DATA_BACKOFF_S` period; a success ends
+        it. An exempt call (the backfill) skips all three. The back-off runs on the injected
+        clock, the elapsed time in the deadline line on the real one."""
+        if not exempt:
+            remaining = self._backoff_until.get(key, -math.inf) - self._monotonic()
+            if remaining > 0:
+                if key not in self._backoff_logged:
+                    self._backoff_logged.add(key)
+                    log.info(
+                        "alpaca.data_backoff",
+                        call=call,
+                        symbol=symbol,
+                        remaining_s=round(remaining, 3),
+                    )
+                raise BrokerError(f"alpaca data {call} backing off")
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(deadline):
+                result = await work()
+        except TimeoutError:
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            self._data.log_deadline(progress.template, deadline, elapsed_ms)
+            if not exempt:
+                self._back_off(key)
+            raise BrokerError(f"alpaca data {call} exceeded {deadline:g} s") from None
+        except BrokerError:
+            if not exempt:
+                self._back_off(key)
+            raise
+        if not exempt:
+            self._backoff_until.pop(key, None)
+            self._backoff_logged.discard(key)
+        return result
+
+    def _back_off(self, key: str) -> None:
+        """A new back-off period from now; it is logged again on its first fast failure."""
+        self._backoff_until[key] = self._monotonic() + DATA_BACKOFF_S
+        self._backoff_logged.discard(key)
 
     def _bars_page(
         self, result: HttpResult, requested: Sequence[str]

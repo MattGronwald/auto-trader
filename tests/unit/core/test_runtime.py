@@ -33,7 +33,7 @@ from autotrader.core.admission import AdmissionReadiness
 from autotrader.core.bus import CommitUncertain, EventBus
 from autotrader.core.config import AppConfig, Settings, load_config, load_profile
 from autotrader.core.cycle import CloseReport, CycleRunner
-from autotrader.core.feed import BarClosed, Latest, MarketFeed
+from autotrader.core.feed import HISTORY_DEADLINE_S, BarClosed, Latest, MarketFeed
 from autotrader.core.flatten import request_flatten
 from autotrader.core.kill import PAUSED_KEY, ControlGate, ControlStatus
 from autotrader.core.ledger import CashGuard, CashResult, Ledger
@@ -63,7 +63,14 @@ class StreamingSource:
         self.fail_stream = fail_stream
         self.stopped = asyncio.Event()
 
-    async def history(self, symbols: Sequence[str], start: datetime, end: datetime) -> list[Bar]:
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+    ) -> list[Bar]:
         return []
 
     async def latest(self, symbol: str) -> Latest:
@@ -1305,7 +1312,14 @@ class QuotingSource(StreamingSource):
         self.warm = warm
         self.streamed = False
 
-    async def history(self, symbols: Sequence[str], start: datetime, end: datetime) -> list[Bar]:
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+    ) -> list[Bar]:
         if self.fail_history:
             raise ConnectionError("data API down")
         if not self.warm:
@@ -1859,7 +1873,14 @@ class BreakoutSource(QuotingSource):
         crosses a 5m boundary would otherwise find it obsolete (scanner) or stale (runner)."""
         return datetime.now(UTC) - self.skew
 
-    async def history(self, symbols: Sequence[str], start: datetime, end: datetime) -> list[Bar]:
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+    ) -> list[Bar]:
         five = timedelta(minutes=5)
         closed_until = bucket_start(end, five)  # the feed's grace is 0 (see _record_feed)
         self.breakout_ts = closed_until - five

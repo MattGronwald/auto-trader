@@ -2,8 +2,10 @@
 2026-12-06 v1beta3 probe (spec 1.6c-1 section 3), the stream against a fake shaped like the
 2026-10-11 msgpack payloads."""
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -13,11 +15,19 @@ import pytest
 from msgpack import Timestamp
 from structlog.testing import capture_logs
 
-from autotrader.broker.alpaca_data import MAX_PAGES, AlpacaBarSource
+from autotrader.broker import alpaca_data
+from autotrader.broker.alpaca_data import (
+    DATA_BACKOFF_S,
+    LATEST_DEADLINE_S,
+    LATEST_QUOTES_PATH,
+    MAX_PAGES,
+    AlpacaBarSource,
+)
 from autotrader.broker.alpaca_http import AlpacaDataHttp
 from autotrader.broker.base import BrokerError
-from autotrader.core.feed import Latest
+from autotrader.core.feed import BACKFILL_DEADLINE_S, HISTORY_DEADLINE_S, Latest
 from autotrader.core.types import Bar, Quote
+from tests.unit.broker.loopback import SilentTls
 
 KEY, SECRET = "KEYID-not-a-real-key-7", "SECRET-not-a-real-secret-9"
 FIXTURES = Path(__file__).parent / "fixtures" / "alpaca_data"
@@ -72,7 +82,10 @@ class FakeStream:
         self._running = False
 
 
-Handler = Callable[[httpx.Request], httpx.Response]
+Handler = (
+    Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
+)
 
 
 def fixture(name: str) -> Any:
@@ -571,3 +584,299 @@ def test_unknown_timestamp_type_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="timestamp"):
         _ts(12345)
+
+
+# --- deadlines and back-off (spec 1.6c-1 4.2) ------------------------------------------
+
+EMPTY_PAGE: dict[str, Any] = {"bars": {}, "next_page_token": None}
+
+
+class Mono:
+    """The injected back-off clock; tests move it by hand."""
+
+    def __init__(self) -> None:
+        self.t = 100.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Script:
+    """Answers each request with the next status (503 fails, 200 serves `body`); records."""
+
+    def __init__(self, *statuses: int, body: Any = EMPTY_PAGE) -> None:
+        self.statuses = list(statuses)
+        self.body = body
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        status = self.statuses.pop(0)
+        return reply(self.body if status == 200 else {"message": "unavailable"}, status=status)
+
+
+def http_lines(logs: list[MutableMapping[str, Any]]) -> list[MutableMapping[str, Any]]:
+    return [x for x in logs if x["event"] == "alpaca.http"]
+
+
+def test_the_deadlines_and_back_off_are_the_specified_values() -> None:
+    assert (HISTORY_DEADLINE_S, BACKFILL_DEADLINE_S) == (8.0, 60.0)
+    assert (LATEST_DEADLINE_S, DATA_BACKOFF_S) == (6.0, 5.0)
+
+
+@pytest.mark.parametrize("call", ["history", "latest"])
+async def test_a_hung_server_hits_the_deadline_and_closes_the_connection(
+    call: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alpaca_data, "LATEST_DEADLINE_S", 0.3)
+    async with SilentTls() as srv:
+        data = AlpacaDataHttp(
+            key_id=KEY, secret_key=SECRET, base_url=f"http://127.0.0.1:{srv.port}/v1beta3"
+        )
+        src = AlpacaBarSource(["BTC/USD"], data=data, stream=FakeStream())
+        start = time.monotonic()
+        with pytest.raises(BrokerError) as exc:
+            if call == "history":
+                await src.history(BOTH, P0, P1, deadline=0.3)
+            else:
+                await src.latest("BTC/USD")
+        elapsed = time.monotonic() - start
+        async with asyncio.timeout(2):
+            await srv.closed.wait()  # the cancelled request's connection was closed
+        await data.aclose()
+
+    assert str(exc.value) == f"alpaca data {call} exceeded 0.3 s"
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+    assert 0.3 <= elapsed < 0.3 + 1.0
+    assert srv.connections == 1
+
+
+async def test_latest_deadline_covers_both_requests(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alpaca_data, "LATEST_DEADLINE_S", 0.2)
+    never = asyncio.Event()
+    paths: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/latest/quotes"):
+            await never.wait()  # the quote request hangs after the bar request answered
+        return reply(GOOD_BAR)
+
+    src = make(handler)
+    start = time.monotonic()
+    with capture_logs() as logs, pytest.raises(BrokerError, match=r"^alpaca data latest exceeded"):
+        await src.latest("BTC/USD")
+    elapsed = time.monotonic() - start
+
+    assert 0.2 <= elapsed < 0.2 + 1.0  # one deadline over both requests, not one each
+    assert len(paths) == 2
+    (expiry,) = [x for x in http_lines(logs) if x.get("error") == "DeadlineExceeded"]
+    assert expiry["path"] == LATEST_QUOTES_PATH == "/crypto/us/latest/quotes"
+    with pytest.raises(BrokerError, match=r"^alpaca data latest backing off$"):
+        await src.latest("BTC/USD")  # the expiry started a back-off
+    assert len(paths) == 2
+
+
+async def test_a_deadline_expiry_logs_one_alpaca_http_line(make: Make) -> None:
+    never = asyncio.Event()
+    pages = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal pages
+        pages += 1
+        if pages == 2:
+            await never.wait()  # the second page hangs: the deadline spans every page
+        return reply({"bars": {"BTC/USD": [raw_bar(0)]}, "next_page_token": "tok-1"})
+
+    with capture_logs() as logs, pytest.raises(BrokerError) as exc:
+        await make(handler).history(BOTH, T0, T0 + timedelta(hours=1), deadline=0.25)
+
+    assert str(exc.value) == "alpaca data history exceeded 0.25 s"
+    first, expiry = http_lines(logs)
+    assert first["api"] == "data" and first["status"] == 200
+    assert expiry["log_level"] == "warning" and expiry["api"] == "data"
+    assert expiry["method"] == "GET" and expiry["path"] == "/crypto/us/bars"
+    assert expiry["error"] == "DeadlineExceeded" and expiry["deadline_s"] == 0.25
+    assert expiry["elapsed_ms"] >= 250 and expiry["request_id"] is None
+    assert KEY not in str(logs) and SECRET not in str(logs)
+
+
+async def test_history_backs_off_after_a_failure(make: Make) -> None:
+    clock = Mono()
+    script = Script(503, 200)
+    src = make(script, monotonic=clock)
+
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1)
+    for dt in (1.0, 4.9):
+        clock.t = 100.0 + dt
+        with pytest.raises(BrokerError) as exc:
+            await src.history(BOTH, P0, P1)
+        assert str(exc.value) == "alpaca data history backing off"
+        assert exc.value.__cause__ is None
+    assert len(script.requests) == 1  # the fast failures sent nothing
+
+    clock.t = 100.0 + DATA_BACKOFF_S
+    assert await src.history(BOTH, P0, P1) == []
+    assert len(script.requests) == 2
+
+
+async def test_a_backed_off_call_does_not_extend_the_back_off(make: Make) -> None:
+    clock = Mono()
+    script = Script(503, 200)
+    src = make(script, monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1)
+
+    clock.t = 104.0
+    with pytest.raises(BrokerError, match="backing off"):
+        await src.history(BOTH, P0, P1)
+    clock.t = 105.0  # 5 s after the failure, not after the fast failure
+
+    assert await src.history(BOTH, P0, P1) == []
+
+
+async def test_a_success_clears_the_back_off(make: Make) -> None:
+    # Two calls in flight: one fails (starts a back-off), the other then succeeds (clears it).
+    clock = Mono()
+    release = asyncio.Event()
+    requests: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.params["start"])
+        if request.url.params["start"] == "2026-12-06T19:00:00Z":
+            return reply({"message": "unavailable"}, status=503)
+        await release.wait()
+        return reply(EMPTY_PAGE)
+
+    src = make(handler, monotonic=clock)
+    slow = asyncio.create_task(src.history(BOTH, P0 + timedelta(minutes=1), P1))
+    while not requests:
+        await asyncio.sleep(0)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1)
+    with pytest.raises(BrokerError, match="backing off"):
+        await src.history(BOTH, P0, P1)
+    release.set()
+    assert await slow == []
+
+    assert await src.history(BOTH, P0 + timedelta(minutes=1), P1) == []  # same clock time
+    assert len(requests) == 3
+
+
+async def test_latest_backs_off_per_symbol(make: Make) -> None:
+    clock = Mono()
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.params["symbols"]
+        requests.append(symbol)
+        if symbol == "BTC/USD":
+            return reply({"message": "unavailable"}, status=503)
+        return reply({"bars": {}} if request.url.path.endswith("/bars") else {"quotes": {}})
+
+    src = make(handler, monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.latest("BTC/USD")
+    clock.t += 1.0
+
+    assert await src.latest("SOL/USD") == Latest(bar=None, quote=None)  # not backed off
+    with pytest.raises(BrokerError) as exc:
+        await src.latest("BTC/USD")
+    assert str(exc.value) == "alpaca data latest backing off"
+    assert requests == ["BTC/USD", "SOL/USD", "SOL/USD"]
+
+
+async def test_latest_and_history_back_off_separately(make: Make) -> None:
+    clock = Mono()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/crypto/us/bars"):
+            return reply({"message": "unavailable"}, status=503)
+        return reply({"bars": {}} if request.url.path.endswith("/bars") else {"quotes": {}})
+
+    src = make(handler, monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1)
+
+    assert await src.latest("BTC/USD") == Latest(bar=None, quote=None)
+
+
+async def test_the_backfill_call_is_exempt(make: Make) -> None:
+    clock = Mono()
+    script = Script(503, 503, 200, 503, 200)
+    src = make(script, monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1)  # back-off until 105
+
+    clock.t = 101.0
+    with pytest.raises(BrokerError, match="HTTP 503"):  # sent despite the back-off ...
+        await src.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S)
+    assert await src.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S) == []
+    with pytest.raises(BrokerError, match="backing off"):  # ... its success cleared nothing
+        await src.history(BOTH, P0, P1)
+    clock.t = 105.0  # ... and its failure extended nothing
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1)
+    assert len(script.requests) == 4
+
+    fresh_script = Script(503, 200)
+    fresh = make(fresh_script, monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await fresh.history(BOTH, P0, P1, deadline=BACKFILL_DEADLINE_S)
+    assert await fresh.history(BOTH, P0, P1) == []  # a backfill failure starts no back-off
+
+
+@pytest.mark.parametrize("deadline", [HISTORY_DEADLINE_S, 1.0])
+async def test_default_and_shorter_deadlines_are_not_exempt(make: Make, deadline: float) -> None:
+    clock = Mono()
+    script = Script(503, 200)
+    src = make(script, monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.history(BOTH, P0, P1, deadline=deadline)  # starts a back-off
+
+    clock.t = 101.0
+    with pytest.raises(BrokerError, match="backing off"):  # and is held by it
+        await src.history(BOTH, P0, P1, deadline=deadline)
+    assert len(script.requests) == 1
+
+
+async def test_backoff_is_logged_once_per_period(make: Make) -> None:
+    clock = Mono()
+    src = make(Script(503, 503), monotonic=clock)
+
+    with capture_logs() as logs:
+        with pytest.raises(BrokerError, match="HTTP 503"):
+            await src.history(BOTH, P0, P1)
+        for t in (101.0, 102.5, 104.0):
+            clock.t = t
+            with pytest.raises(BrokerError, match="backing off"):
+                await src.history(BOTH, P0, P1)
+        clock.t = 105.0
+        with pytest.raises(BrokerError, match="HTTP 503"):  # a new period
+            await src.history(BOTH, P0, P1)
+        clock.t = 106.0
+        with pytest.raises(BrokerError, match="backing off"):
+            await src.history(BOTH, P0, P1)
+
+    lines = [x for x in logs if x["event"] == "alpaca.data_backoff"]
+    assert [(x["log_level"], x["call"], x["symbol"], x["remaining_s"]) for x in lines] == [
+        ("info", "history", None, 4.0),
+        ("info", "history", None, 4.0),
+    ]
+
+
+async def test_latest_backoff_log_names_the_symbol(make: Make) -> None:
+    clock = Mono()
+    src = make(Script(503), monotonic=clock)
+    with pytest.raises(BrokerError, match="HTTP 503"):
+        await src.latest("BTC/USD")
+
+    clock.t = 102.0
+    with capture_logs() as logs, pytest.raises(BrokerError, match="backing off"):
+        await src.latest("BTC/USD")
+
+    (line,) = [x for x in logs if x["event"] == "alpaca.data_backoff"]
+    assert (line["call"], line["symbol"], line["remaining_s"]) == ("latest", "BTC/USD", 3.0)
