@@ -21,6 +21,7 @@ from autotrader.broker.alpaca_data import (
     LATEST_DEADLINE_S,
     LATEST_QUOTES_PATH,
     MAX_PAGES,
+    PAGE_LIMIT,
     AlpacaBarSource,
 )
 from autotrader.broker.alpaca_http import AlpacaDataHttp
@@ -353,6 +354,12 @@ MALFORMED_BARS = [
     pytest.param(_bar_with(t="2026-12-06T19:18:00"), "bad_timestamp", id="t-naive"),
     pytest.param(_bar_with(t=5), "bad_timestamp", id="t-int"),
     pytest.param(_bar_with(t="yesterday-ish"), "bad_timestamp", id="t-garbage"),
+    pytest.param(_bar_with(t="2026-W49-1T00:00:00Z"), "bad_timestamp", id="t-week-date"),
+    pytest.param(_bar_with(t="20261206T191800Z"), "bad_timestamp", id="t-basic-format"),
+    pytest.param(_bar_with(t="2026-12-06 19:18:00Z"), "bad_timestamp", id="t-space"),
+    pytest.param(_bar_with(t="2026-12-06"), "bad_timestamp", id="t-date-only"),
+    pytest.param(_bar_with(t="2026-13-06T19:18:00Z"), "bad_timestamp", id="t-month-13"),
+    pytest.param(_bar_with(t="٢٠٢٦-12-06T19:18:00Z"), "bad_timestamp", id="t-non-ascii-digits"),
     pytest.param(_bar_with(v=10**400), "invalid_row", id="v-overflows-float"),
 ]
 
@@ -677,6 +684,30 @@ async def test_latest_deadline_covers_both_requests(
     with pytest.raises(BrokerError, match=r"^alpaca data latest backing off$"):
         await src.latest("BTC/USD")  # the expiry started a back-off
     assert len(paths) == 2
+
+
+async def test_a_result_finished_past_the_deadline_is_a_deadline_failure(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Mono()
+    rows = [raw_bar(i % 60) for i in range(PAGE_LIMIT)]  # a full final page
+    src = make(Recorder(bars=_bars(rows)), monotonic=clock)
+    parse = src._bars_page
+
+    def slow_parse(*args: Any) -> Any:
+        time.sleep(0.05)  # processing without an await: the timeout cannot fire here
+        return parse(*args)
+
+    monkeypatch.setattr(src, "_bars_page", slow_parse)
+    with capture_logs() as logs, pytest.raises(BrokerError) as exc:
+        await src.history(BOTH, T0, T0 + timedelta(hours=1), deadline=0.01)
+
+    assert str(exc.value) == "alpaca data history exceeded 0.01 s"
+    (expiry,) = [x for x in http_lines(logs) if x.get("error") == "DeadlineExceeded"]
+    assert expiry["elapsed_ms"] >= 50
+    clock.t = 101.0
+    with pytest.raises(BrokerError, match="backing off"):  # and it started the back-off
+        await src.history(BOTH, T0, T0 + timedelta(hours=1))
 
 
 async def test_a_deadline_expiry_logs_one_alpaca_http_line(make: Make) -> None:

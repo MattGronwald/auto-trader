@@ -33,6 +33,7 @@ and a smoke test against the real stream; re-check on alpaca-py upgrades.
 
 import asyncio
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
@@ -109,16 +110,24 @@ def _wire_time(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _has_offset(value: object) -> bool:
-    """`t` as REST must send it: a string `fromisoformat` reads (after `Z` -> `+00:00`) and
-    that carries an offset (`_ts` would read a naive string as local time)."""
-    if not isinstance(value, str):
+# RFC 3339 date-time with an offset (spec 4.3): `YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM)`.
+# `fromisoformat` alone reads a wider ISO 8601 grammar (week dates, basic format, a space
+# separator); upper-case `T`/`Z` only, as Alpaca sends them (an unobserved shape fails closed).
+_RFC3339 = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", re.ASCII
+)
+
+
+def _is_rfc3339(value: object) -> bool:
+    """`t` as REST must send it: an RFC 3339 string with an offset (`_ts` would read a naive
+    string as local time) that `fromisoformat` also reads (no month 13 and the like)."""
+    if not isinstance(value, str) or _RFC3339.fullmatch(value) is None:
         return False
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return False
-    return parsed.tzinfo is not None
+    return True
 
 
 class AlpacaBarSource:
@@ -268,6 +277,11 @@ class AlpacaBarSource:
         try:
             async with asyncio.timeout(deadline):
                 result = await work()
+                # The last page is decoded, checked and sorted without yielding, so the timeout
+                # may pass unseen (it only fires at an await): a late result is a deadline
+                # failure too, never a success.
+                if time.monotonic() - start >= deadline:
+                    raise TimeoutError
         except TimeoutError:
             elapsed_ms = int((time.monotonic() - start) * 1000)
             self._data.log_deadline(progress.template, deadline, elapsed_ms)
@@ -354,7 +368,7 @@ class AlpacaBarSource:
         numbers: Sequence[str],
         build: Callable[[str, dict[str, Any]], T],
     ) -> T:
-        """A row checked for shape (object, `t` with an offset, JSON numbers), then mapped;
+        """A row checked for shape (object, `t` RFC 3339 with an offset, JSON numbers), then mapped;
         a `Bar`/`Quote` that still rejects it is malformed too (Fable M4)."""
         if not isinstance(raw, dict):
             raise self._malformed(call, rid, "not_object", raw, symbol) from None
@@ -364,7 +378,7 @@ class AlpacaBarSource:
         for key in numbers:
             if type(raw[key]) not in (int, float):  # never bool, str or null
                 raise self._malformed(call, rid, "bad_number", raw[key], key) from None
-        if not _has_offset(raw["t"]):
+        if not _is_rfc3339(raw["t"]):
             raise self._malformed(call, rid, "bad_timestamp", raw["t"], "t") from None
         try:
             return build(symbol, raw)

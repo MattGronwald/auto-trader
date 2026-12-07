@@ -724,7 +724,8 @@ A market-data call cut by its own deadline is the exception (one cut by a shutdo
 both its requests, the window verification's `history` 8 s, the startup backfill 60 s, all pages
 included), and its expiry writes one `alpaca.http` `warning` with `api="data"`, the `path` of the
 request that was in flight, `error="DeadlineExceeded"`, `deadline_s`, `elapsed_ms` and
-`request_id=None`; the call raises `alpaca data <history|latest> exceeded <n> s`. After any failed
+`request_id=None`; the call raises `alpaca data <history|latest> exceeded <n> s`. A result whose
+processing finishes after the deadline counts the same (its data is discarded). After any failed
 `history` or `latest` (the deadline included), further calls of the same kind (`history`;
 `latest` per symbol) fail fast for 5 s with `alpaca data <call> backing off`, sending nothing; the
 first of them in each period logs `alpaca.data_backoff` (`info`, `call`, `symbol` for `latest`,
