@@ -50,7 +50,9 @@ class HeldPosition(_Frozen):
     # judges its age at the entry decision (D25, spec 2026-12-07 5.10); nothing else does.
     price_ts: AwareDatetime | None = None
     avg_entry_price: Dec  # cost basis: informational exposure estimate only, never a limit
-    min_qty: Dec  # below it the position is dust: unsellable, ignored by the checks
+    # below it the position is dust: unsellable; check 8 ignores it when unpriced and
+    # counts it when priced
+    min_qty: Dec
 
     @property
     def is_dust(self) -> bool:

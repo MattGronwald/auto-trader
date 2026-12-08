@@ -3,9 +3,8 @@
 `check()` gathers state under the entry lock, runs the pure `check_entry`, persists the
 decision, applies a pause side effect on rejection, writes the order row, asks the
 control gate and re-checks engine health and the sized snapshot's price age right before
-submitting, then submits. `exit()` is
-reduce-only and ignores kill/pause; it sells the free qty through `submit_order` like an
-entry does. Every order carries a journal-namespaced client
+submitting, then submits. `exit()` is reduce-only and ignores kill/pause; it sells the free
+qty through `submit_order` like an entry does. Every order carries a journal-namespaced client
 id (`risk/resolve.py`); an entry fails closed without the journal id, an exit goes out without
 a client id (logged). Any failure while gathering rejects (fail closed).
 
