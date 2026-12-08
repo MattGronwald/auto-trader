@@ -1108,3 +1108,63 @@ async def test_price_age_is_seconds_since_the_newest_valid_quote_or_bar(
 
     await feed.on_bar(bar(2, 100))  # a newer bar end moves the observation forward
     assert feed.price_age_s(BTC) == (clock.now - (bar(2, 100).ts + M)).total_seconds()
+
+
+# --- last_trade: newest *traded* 1m bar ----------------------------------------------
+
+
+def vbar(minute: int, price: float, volume: float) -> Bar:
+    return bar(minute, price).model_copy(update={"volume": volume})
+
+
+async def test_last_trade_skips_a_newer_empty_bar(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 30 * M + GRACE)
+    feed = make_feed(FakeSource(), sessions, bus, clock)
+    await feed.on_bar(vbar(30, 100, 1))  # pending: at or after the finalized window
+    await feed.on_bar(vbar(31, 101, 0))
+    assert feed.last_trade(BTC) == (100.0, T0 + 31 * M)
+
+
+async def test_last_trade_none_with_only_empty_bars_or_none(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 30 * M + GRACE)
+    feed = make_feed(FakeSource(), sessions, bus, clock)
+    assert feed.last_trade("ETH/USD") is None
+    assert feed.last_trade(BTC) is None
+    await feed.on_bar(vbar(30, 100, 0))
+    await feed.on_bar(vbar(31, 101, 0))
+    assert feed.last_trade(BTC) is None
+
+
+async def test_last_trade_found_deep_in_verified_history(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 30 * M + GRACE)
+    source = FakeSource([vbar(0, 100, 1), vbar(1, 101, 0), vbar(2, 102, 0)])
+    feed = make_feed(source, sessions, bus, clock)
+    await feed.backfill()
+    assert feed.history(BTC, "1m")[-1].volume == 0  # the newest verified bar is empty
+    assert feed.last_trade(BTC) == (100.0, T0 + M)
+
+
+async def test_last_trade_found_among_pending_bars(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 30 * M + GRACE)
+    feed = make_feed(FakeSource([vbar(0, 100, 1)]), sessions, bus, clock)
+    await feed.backfill()
+    await feed.on_bar(vbar(32, 102, 1))
+    await feed.on_bar(vbar(33, 103, 0))
+    assert feed.last_trade(BTC) == (102.0, T0 + 33 * M)
+
+
+async def test_last_trade_survives_backfill(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 30 * M + GRACE)
+    feed = make_feed(FakeSource([vbar(0, 100, 2.5), vbar(1, 101, 0)]), sessions, bus, clock)
+    await feed.backfill()
+    assert feed.last_trade(BTC) == (100.0, T0 + M)

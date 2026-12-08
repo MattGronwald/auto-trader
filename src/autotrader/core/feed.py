@@ -211,13 +211,26 @@ class MarketFeed:
         return self._quotes.get(symbol)
 
     def last_price(self, symbol: str) -> float | None:
-        """Close of the newest 1m bar, pending (unverified) or verified: the freshest
-        trade price the feed has. Used for marking and price sanity, not for signals."""
+        """Close of the newest 1m bar of any volume. Informational (cycle snapshot);
+        risk uses `last_trade`."""
         candidates = list(self._pending.get(symbol, {}).values())
         history = self._history.get((symbol, "1m"))
         if history:
             candidates.append(history[-1])
         return max(candidates, key=lambda b: b.ts).close if candidates else None
+
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
+        """Close and end time (`ts + 1 min`) of the newest 1m bar with volume > 0, pending
+        or verified; None if there is none. An empty (volume 0) bar carries no trade."""
+        candidates = [b for b in self._pending.get(symbol, {}).values() if b.volume > 0]
+        for b in reversed(self._history.get((symbol, "1m"), ())):
+            if b.volume > 0:
+                candidates.append(b)
+                break
+        if not candidates:
+            return None
+        newest = max(candidates, key=lambda b: b.ts)
+        return newest.close, newest.ts + ONE_MINUTE
 
     def spread_bps(self, symbol: str) -> float | None:
         q = self._quotes.get(symbol)
