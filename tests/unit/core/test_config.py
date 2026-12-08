@@ -156,6 +156,16 @@ def _set(data: dict[str, Any], path: str, value: Any) -> None:
         ("risk.exit_slippage_bps", 10_000, "exit_slippage_bps"),
         ("risk.exit_slippage_bps", "NaN", "exit_slippage_bps"),
         ("risk.exit_slippage_bps", "Infinity", "exit_slippage_bps"),
+        ("risk.max_quote_age_s", 0, "max_quote_age_s"),
+        ("risk.max_quote_age_s", -1, "max_quote_age_s"),
+        ("risk.max_quote_age_s", "NaN", "max_quote_age_s"),
+        ("risk.max_quote_age_s", float("inf"), "max_quote_age_s"),
+        ("risk.max_quote_age_s", True, "max_quote_age_s"),
+        ("risk.max_last_trade_age_s", 0, "max_last_trade_age_s"),
+        ("risk.max_last_trade_age_s", -1, "max_last_trade_age_s"),
+        ("risk.max_last_trade_age_s", "NaN", "max_last_trade_age_s"),
+        ("risk.max_last_trade_age_s", float("inf"), "max_last_trade_age_s"),
+        ("risk.max_last_trade_age_s", True, "max_last_trade_age_s"),
         ("risk.max_daily_loss_pct", 0, "max_daily_loss_pct"),
         ("risk.max_position_pct", 101, "max_position_pct"),
         ("risk.default_win_rate_prior", 1.0, "default_win_rate_prior"),
@@ -192,6 +202,18 @@ def test_exit_slippage_is_required_and_loaded_exactly(profile_data: dict[str, An
     del profile_data["risk"]["exit_slippage_bps"]
     with pytest.raises(ConfigError, match="exit_slippage_bps"):
         parse_profile(profile_data)
+
+
+def test_freshness_bounds_are_required(profile_data: dict[str, Any]) -> None:
+    # D25: the shipped profile's YAML ints load as floats; no schema default exists.
+    risk = parse_profile(profile_data).risk
+    assert risk.max_quote_age_s == 60.0
+    assert risk.max_last_trade_age_s == 120.0
+    for key in ("max_quote_age_s", "max_last_trade_age_s"):
+        data = copy.deepcopy(profile_data)
+        del data["risk"][key]
+        with pytest.raises(ConfigError, match=key):
+            parse_profile(data)
 
 
 def test_unquoted_numeric_expression_accepted(profile_data: dict[str, Any]) -> None:

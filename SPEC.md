@@ -323,6 +323,8 @@ risk:                                         # HUMAN-EDITABLE ONLY. Learning lo
   max_price_deviation_pct: 1.0
   entry_slippage_bps: 10                      # D14: marketable IOC limit = ask + this
   exit_slippage_bps: 10                       # D16: adverse stop-exit allowance in net-loss sizing
+  max_quote_age_s: 60                         # D25: entry rejects on a quote older than this
+  max_last_trade_age_s: 120                   # D25: and on a last 1m bar ending longer ago
   default_win_rate_prior: 0.40                # D4: used until n >= learning.min_trades_for_evidence
   trailing: { enabled: true, trigger_r: 1.0, trail_atr: 1.5 }
 
