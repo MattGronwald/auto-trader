@@ -2490,6 +2490,56 @@ async def test_unsettled_external_sell_blocks_its_symbol(
     assert allowed.decision.approved and allowed.status == "new"
 
 
+async def test_close_then_reentry_is_blocked_until_both_settle(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    # (a) own close in flight: unsettled sell + still-open position.
+    async with sessions() as s:
+        sell = await repo.insert_order(
+            s,
+            cycle_id=None,
+            client_order_id=None,
+            symbol=BTC,
+            mode="paper",
+            type_="market",
+            side="sell",
+            qty=D("1"),
+            limit_price=None,
+            stop_price=None,
+            tp_price=None,
+            status="pending",
+            now=NOW,
+        )
+        position = m.Position(
+            symbol=BTC,
+            side="long",
+            qty=D("1"),
+            entry_price=D("100"),
+            opened_at=NOW,
+            fees=D(0),
+            dust_consumed=D(0),
+        )
+        s.add(position)
+        await s.commit()
+    engine = make_engine_(sim, sessions, gate)
+    first = await engine.check(intent(cycle_id))
+    assert first.decision.reasons == ("unsettled sell on BTC/USD",)
+    # (b) the sell settled, the position is still open: the journal's open symbol blocks.
+    async with sessions() as s:
+        await s.execute(update(m.Order).where(m.Order.id == sell.id).values(settled_at=NOW))
+        await s.commit()
+    second = await engine.check(intent(await new_cycle(sessions)))
+    assert second.decision.reasons == ("BTC/USD already has a position or open entry order",)
+    # (c) the position closed too: re-entry is approved.
+    async with sessions() as s:
+        await s.execute(
+            update(m.Position).where(m.Position.id == position.id).values(closed_at=NOW)
+        )
+        await s.commit()
+    third = await engine.check(intent(await new_cycle(sessions)))
+    assert third.decision.approved and third.status == "new"
+
+
 class CrossingBroker(SimBroker):
     """`get_account` moves the engine clock to `to` before it returns (a slow read that
     crosses the day boundary)."""
