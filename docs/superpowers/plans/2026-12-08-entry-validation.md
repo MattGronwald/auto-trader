@@ -71,14 +71,15 @@ to it). PLAN D25 is the decision record.
    suite still passes unchanged in meaning.
 2. **`buying_power` below the order cost but above zero in SimBroker while a buy is open**: two
    sequential entries must not both size off full cash. Expected: the second sizes from
-   `cash - reserved` (Task 3 test `test_buying_power_falls_while_a_buy_is_open`, Task 4 sizing test).
+   `cash - reserved` (Task 3 test `test_buying_power_falls_while_a_buy_is_open`, Task 4 engine test
+   `test_reduced_buying_power_bounds_the_engine_size`).
 3. **A quote that arrives during a slow gather** must not read as "ahead of clock" (spec 5.3).
-   Expected: approved (Task 5 `test_quote_arriving_during_a_slow_gather_is_not_ahead`).
+   Expected: approved (Task 4 `test_quote_arriving_during_a_slow_gather_is_not_ahead`).
 4. **Wall clock stepped backwards between gather and submit** must not rescue an aged snapshot.
    Expected: `not_submitted` (Task 5 `test_wall_clock_step_back_does_not_rescue_an_aged_snapshot`).
 5. **Account response with a bad `non_marginable_buying_power`** must not break startup or the 60 s
    snapshot loop. Expected: snapshot written, entries reject `buying power unavailable` (Task 3
-   `test_bad_buying_power_reads_as_none`, Task 5
+   `test_bad_buying_power_reads_as_none`, Task 4
    `test_snapshot_survives_unavailable_buying_power`).
 
 ---
@@ -97,8 +98,9 @@ to it). PLAN D25 is the decision record.
 
 - [ ] **Step 1: Write the failing tests.** Extend the parametrised invalid-value case list next to the
   `exit_slippage_bps` rows with `("risk.max_quote_age_s", 0, "max_quote_age_s")`,
-  `("risk.max_quote_age_s", -1, ...)`, `("risk.max_quote_age_s", "NaN", ...)` and the same three for
-  `max_last_trade_age_s`. Add `test_freshness_bounds_are_required`: deleting either key raises
+  `("risk.max_quote_age_s", -1, ...)`, `("risk.max_quote_age_s", "NaN", ...)`,
+  `("risk.max_quote_age_s", "Infinity", ...)` (an infinite bound would switch the check off) and the
+  same four for `max_last_trade_age_s`. Add `test_freshness_bounds_are_required`: deleting either key raises
   `ConfigError` matching its name; the shipped profile parses to `60.0` and `120.0`.
 - [ ] **Step 2: Run** `uv run pytest tests/unit/core/test_config.py -q` — expected: FAIL.
 - [ ] **Step 3: Implement.** Add both fields to `RiskLimits` after `exit_slippage_bps` with a comment
@@ -163,8 +165,8 @@ to it). PLAN D25 is the decision record.
 
 - [ ] **Step 1: Write the failing tests.**
   - Alpaca `test_account_parses_buying_power`: mock account → `buying_power == Decimal("99980.04")`.
-  - Alpaca `test_bad_buying_power_reads_as_none` parametrised over field missing, `"abc"`, `"1e3"`,
-    `"-1"`: `equity` and `cash` still parse, `buying_power is None`, and a captured log
+  - Alpaca `test_bad_buying_power_reads_as_none` parametrised over field missing, `None` (JSON null),
+    `99980.04` (a JSON number), `"abc"`, `"1e3"`, `"-1"`: `equity` and `cash` still parse, `buying_power is None`, and a captured log
     `broker.buying_power_unavailable` carries `request_id` and no value.
   - Alpaca `test_asset_rules_carry_notional_bounds`: `min_notional == 10`, `max_notional == 200000`
     (replaces the current `min_notional=Decimal(0)` expectation at `test_alpaca.py:964`).
@@ -176,8 +178,9 @@ to it). PLAN D25 is the decision record.
 - [ ] **Step 2: Run** `uv run pytest tests/unit/broker -q` — FAIL.
 - [ ] **Step 3: Implement.**
   - `get_account` (Alpaca): `buying_power=_buying_power(raw, result.request_id)`, a helper that
-    returns `_non_negative(raw["non_marginable_buying_power"])` or, on `KeyError`/`ValueError`, logs
-    the warning and returns `None`. Equity/cash handling unchanged.
+    returns `_non_negative(raw["non_marginable_buying_power"])` or, on `KeyError`/`TypeError`/`ValueError`
+    (`_str` raises `TypeError` for a non-string, `alpaca.py:715`), logs the warning and returns `None`.
+    Nothing from this field may reach `_parsing` as an exception: that would fail the whole read. Equity/cash handling unchanged.
   - `asset_rules` (Alpaca): the two constants. Update the module docstring line "`min_notional` stays
     0 until WP 1.6c-2".
   - Sim: `get_account` passes `max(self.cash - self._reserved_cash(), Decimal(0))`; `_validate`
@@ -197,7 +200,7 @@ to it). PLAN D25 is the decision record.
 - Modify: every `RiskMarketView` fake: `tests/unit/risk/test_engine.py` `FakeView`/`BrokenView`,
   `tests/unit/risk/test_resolver.py` `View`, `tests/pm_harness.py`, `tests/integration/
   test_cycle_runner.py` `View` (keep their `last_price` only if `core/cycle.py`'s protocol needs it)
-- Test: `tests/unit/risk/test_checks.py`
+- Test: `tests/unit/risk/test_checks.py`, `tests/unit/risk/test_engine.py`
 
 **Interfaces:**
 - Consumes: `RiskLimits.max_quote_age_s/max_last_trade_age_s` (Task 1), `feed.last_trade` (Task 2),
@@ -214,7 +217,8 @@ to it). PLAN D25 is the decision record.
   - `check_entry(..., now: datetime, ...)` — new required keyword.
   - `RiskMarketView.last_trade(symbol: str) -> tuple[float, datetime] | None`.
 
-- [ ] **Step 1: Write the failing pure tests** in `test_checks.py`. `MARKET` gains `quote_ts=NOW,
+- [ ] **Step 1: Write the failing pure tests** in `test_checks.py`. Define `NOW = datetime(2026, 10, 9,
+  12, 0, tzinfo=UTC)` (the file has none). `MARKET` gains `quote_ts=NOW,
   last_trade_ts=NOW`; `PORTFOLIO` gains `buying_power=D("1000")`; `run()` gains `now: datetime = NOW`.
   - `test_age_faults` parametrised (quote and last trade each): missing → `"... timestamp missing"`;
     `now - 60.1 s` quote → `"quote 60.1 s old > 60 s"`; `now - 60 s` → approved; `now + 2.5 s` →
@@ -226,8 +230,10 @@ to it). PLAN D25 is the decision record.
   - `test_buying_power_below_cash_bounds_the_cash_cap`: `buying_power=D("200")`, cash 1000 →
     `adjusted["bound_by"] == "cash"`, qty `== floor(200 / (100.1 * 1.0025), 0.0001)`.
   - `test_cash_below_buying_power_bounds_it`: `cash=200, buying_power=1000` → same qty.
-  - `test_min_notional_boundary`: rules `min_notional=10`; sized notional exactly 10 passes, just
-    below rejects `"size ... below broker minimum"` (use `size_fraction` to land on it).
+  - `test_min_notional_boundary`: rules `min_notional=10`, `risk={"entry_slippage_bps": D(0)}` (entry
+    100.00): `size_fraction=D("0.03334")` → qty 0.1000, notional 10.0000, approved;
+    `D("0.03333")` → qty 0.0999 → `"size 0.0999 below broker minimum"`. (At entry 100.1 no qty on
+    the 0.0001 grid gives exactly 10.)
   - `test_max_notional_rejects_not_shrinks`: `max_notional` just below the base-case notional →
     `"notional ... above broker maximum ..."`, `qty is None`.
   - Extend the existing property test `test_sizing_invariants` (PLAN G4: "Property tests encode
@@ -242,7 +248,31 @@ to it). PLAN D25 is the decision record.
   - `test_fresh_priced_dust_still_counts` (keep existing `test_unpriced_dust_is_ignored_and_priced_dust_still_counts`
     passing with `price_ts=NOW`).
   - Extend `held()` with `price_ts: datetime | None = NOW`.
-- [ ] **Step 2: Run** `uv run pytest tests/unit/risk/test_checks.py -q` — FAIL.
+
+  Engine tests in `test_engine.py` (they pin this task's wiring; with `FakeView` following the clock a
+  wrong `now` would otherwise stay green):
+  - `test_quote_arriving_during_a_slow_gather_is_not_ahead`: `get_account` advances `Clock` by 8 s and
+    pins BTC's quote timestamp to the new time → approved, submitted (fails if `check_entry` gets the
+    gather's start reading instead of `snap_wall`).
+  - `test_held_mark_ages_between_marking_and_check_8`: ETH held and priced, ETH's trade timestamp pinned
+    to `NOW - 115 s`, BTC unpinned (follows the clock); a broker whose `asset_rules` advances `Clock` by
+    10 s **only for BTC** (the call at `engine.py:500`, after the marks; the ETH call at `engine.py:950`
+    precedes the mark) → rejected `"held position ETH/USD has no current price (last trade 125.0 s old >
+    120 s)"`. Same setup with ETH pinned to `NOW - 105 s` → approved; ETH as dust with the aged mark →
+    approved. An implementation that judges age at marking time (115 s) approves the first case, so
+    this pins spec 5.10.
+  - `test_reduced_buying_power_bounds_the_engine_size`: a `SimBroker` subclass whose `get_account`
+    returns `buying_power=D("200")` (cash 1000) → approved, `adjusted["bound_by"] == "cash"`, qty
+    `floor(200 / (100.1 * 1.0025), 0.0001)`.
+  - `test_snapshot_survives_unavailable_buying_power`: a `SimBroker` subclass returning
+    `buying_power=None` → `snapshot_equity()` writes its row; `check()` rejects `"buying power
+    unavailable"`.
+  - `test_fresh_empty_bar_does_not_refresh_last_trade_age`: clock `12:00:10`; a `FakeView` whose BTC
+    last trade is what Task 2's rule yields for a traded bar 11:57-11:58 followed by an empty bar
+    11:59-12:00, i.e. trade timestamp pinned to `11:58:00`, fresh quote, not stale → rejects `"last
+    trade 130.0 s old > 120 s"`. (The bar-selection half is pinned by Task 2's feed tests; this one
+    pins that the engine judges the traded bar's end, spec 8 feed bullet 2.)
+- [ ] **Step 2: Run** `uv run pytest tests/unit/risk/test_checks.py tests/unit/risk/test_engine.py -q` — FAIL.
 - [ ] **Step 3: Implement the pure part.**
   - Check 2: after `"no quote or last trade"`, before the `invalid quote` check:
     `if (age := market_age_faults(market, now, limits)): return _reject(age[0])`.
@@ -263,16 +293,20 @@ to it). PLAN D25 is the decision record.
     (the gather's start reading), as today.
   - `_held_positions`: price from `last_trade` when not stale; set `market_value` and `price_ts`
     together; no age rule. Update its docstring (age judged in check 8; snapshot path applies none).
-  - Update every `RiskMarketView` fake listed above. `FakeView` gets fields `quote_ts: datetime | None
-    = None`, `trade_ts: datetime | None = None`, `clock: Callable[[], datetime] | None = None`; a `None`
-    timestamp means the clock's reading at call time (fresh, so tests whose `Clock` is not `NOW` keep
-    passing); `make_engine_` sets `view.clock = clock` when the view has none; `quote()` returns `q`
-    with that `ts`, `last_trade()` returns `(price, ts)`. Other fakes return their clock's (or `NOW`'s)
-    timestamp the same way.
+  - Update every `RiskMarketView` fake listed above. `FakeView` gets per-symbol pins
+    `quote_ts_by: dict[str, datetime]` and `trade_ts_by: dict[str, datetime]` (default empty) and
+    `clock: Callable[[], datetime] | None = None`; an unpinned symbol's timestamp is the clock's reading
+    at call time (fresh, so tests whose `Clock` is not `NOW` keep passing); `make_engine_` sets
+    `view.clock = clock` when the view has none. `quote()` returns `q` with that `ts`; `last_trade()`
+    returns `None` when the symbol has no price (`last is None`, or not in `prices`; the existing
+    unpriced-ETH test relies on `market_value=None`), else `(price, ts)`. `tests/unit/risk/
+    test_resolver.py` `View` overrides `quote()` and `last_price()` with `self.q` (ts fixed at `NOW`)
+    while its clock moves 80 s and more: its overrides must stamp from the clock the same way. Other
+    fakes return their clock's (or `NOW`'s) timestamp.
 - [ ] **Step 5: Run** `uv run pytest -q && uv run mypy && uv run pytest tests/unit/risk --cov=autotrader.risk --cov-branch --cov-report=term-missing -q` — PASS, `risk/` at 100 %.
 - [ ] **Step 6: Commit** `feat(risk): entry price age, buying power and max notional checks (D25)`.
 
-### Task 5: Pre-submit age re-check and engine timing tests
+### Task 5: Pre-submit age re-check
 
 **Files:**
 - Modify: `src/autotrader/risk/engine.py` (`check()` late tuple, module docstring)
@@ -281,28 +315,22 @@ to it). PLAN D25 is the decision record.
 **Interfaces:**
 - Consumes: `market_age_faults`, `_Gathered.snap_wall/snap_mono` (Task 4).
 
-- [ ] **Step 1: Write the failing tests** (pin `FakeView.quote_ts` / `trade_ts` from Task 4 where the
-  age matters) (`RecheckGate` + `Mono` + `Clock`, as the late-fault cases):
-  - `test_quote_arriving_during_a_slow_gather_is_not_ahead`: `get_account` advances `Clock` by 8 s
-    and the view's `quote_ts` to the new time → approved, submitted.
-  - `test_snapshot_ages_past_the_bound_before_submit`: `quote_ts = NOW - 55 s`; on recheck
+- [ ] **Step 1: Write the failing tests** (pin BTC in `FakeView.quote_ts_by` from Task 4;
+  `RecheckGate` + `Mono` + `Clock`, as the late-fault cases):
+  - `test_snapshot_ages_past_the_bound_before_submit`: BTC quote pinned to `NOW - 55 s`; on recheck
     `mono.t += 6` → row `not_submitted`, no `submit_order` call, log `risk.entry_not_submitted` with
     `reasons == ["quote 61.0 s old > 60 s"]`, persisted decision still approved.
   - `test_wall_clock_step_back_does_not_rescue_an_aged_snapshot`: as above, plus `clock.now -= 30 s`
     at recheck → still `not_submitted`.
-  - `test_fresher_feed_quote_does_not_rescue_an_old_snapshot`: as above, plus the view's `quote_ts`
-    set to the clock at recheck → still `not_submitted`.
-  - `test_held_mark_ages_between_marking_and_check_8`: ETH held, `trade_ts` for ETH `NOW - 115 s`; a
-    broker whose `asset_rules` advances `Clock` by 10 s → rejected `"held position ETH/USD has no
-    current price (last trade 125.0 s old > 120 s)"`; a fresh ETH mark → approved; ETH as dust with an
-    aged mark → approved.
-  - `test_snapshot_survives_unavailable_buying_power`: a `SimBroker` subclass returning
-    `buying_power=None` → `snapshot_equity()` writes its row; `check()` rejects `"buying power
-    unavailable"`.
-  - `test_fresh_empty_bar_does_not_refresh_last_trade_age`: real `MarketFeed` (or the Task 2 helpers)
-    with a traded bar ending 130 s ago and a fresh empty bar → entry rejects `"last trade 130.0 s old
-    > 120 s"` (spec 8, feed bullet 2).
-- [ ] **Step 2: Run** `uv run pytest tests/unit/risk/test_engine.py -q -k "age or ahead or rescue or buying_power or empty_bar"` — FAIL.
+  - `test_fresher_feed_quote_does_not_rescue_an_old_snapshot`: as above, plus BTC's pinned quote
+    timestamp set to the clock at recheck → still `not_submitted`.
+  - Keep `test_budget_spent_before_submit_is_not_submitted_and_never_reaches_broker` testing what it
+    names: after this task a 100 s advance in `BudgetEatingGate` (`test_engine.py:1426`) trips the new
+    age fault first and the entry never reaches `_submit`'s budget-spent branch, while the test still
+    passes. Change the advance to `10.0` (spends the 10 s budget, age stays under 60 s) and assert the
+    `risk.order_not_submitted` log with `reason="budget spent"`.
+- [ ] **Step 2: Run** `uv run pytest tests/unit/risk/test_engine.py -q -k "ages_past or rescue or budget_spent"` — the three re-check tests FAIL;
+  the budget-spent test passes before and after this task (it is a guard that keeps it meaningful).
 - [ ] **Step 3: Implement.** In `check()`'s `late` tuple, after the health faults and trading-day
   check, add
   `*market_age_faults(gathered.market, gathered.snap_wall + timedelta(seconds=self._monotonic() - gathered.snap_mono), self._profile.risk)`.
@@ -319,14 +347,15 @@ to it). PLAN D25 is the decision record.
 **Interfaces:**
 - Consumes: `feed.quote`, `feed.last_trade` (Task 2).
 - Produces: `scanner.candidate` log fields `quote_age_s: float | None`, `last_trade_age_s: float | None`
-  (seconds, rounded to 0.1, measured against the scanner's `now` for the event; negative allowed;
-  `None` when missing).
+  (seconds, rounded to 0.1; negative allowed; `None` when missing). Measured against a fresh
+  `self._clock()` read in the same synchronous step as the `quote`/`last_trade` reads, after `publish`
+  (not the `now` read before `_suppression`/`publish`, which would understate the ages).
 
 - [ ] **Step 1: Write the failing tests:** `test_candidate_log_carries_ages` (quote 12.3 s, last trade
   bar ending 45 s before the clock → `12.3`, `45.0`); `test_candidate_log_ages_null_when_missing`.
 - [ ] **Step 2: Run** `uv run pytest tests/unit/core/test_scanner.py -q` — FAIL.
-- [ ] **Step 3: Implement.** Add both methods to `MarketView`; compute after `publish`, before the
-  log. No event field, no persistence. Check `tests/integration/test_scanner_feed.py` still passes
+- [ ] **Step 3: Implement.** Add both methods to `MarketView`; read clock, quote and last trade
+  together after `publish`, before the log. No event field, no persistence. Check `tests/integration/test_scanner_feed.py` still passes
   with the real feed.
 - [ ] **Step 4: Run** `uv run pytest -q && uv run mypy` — PASS.
 - [ ] **Step 5: Commit** `feat(scanner): log quote and last-trade age on candidates (D25 calibration)`.
@@ -337,7 +366,7 @@ to it). PLAN D25 is the decision record.
 - Test: `tests/unit/risk/test_engine.py` (next to `test_unsettled_external_sell_blocks_its_symbol`)
 
 - [ ] **Step 1: Write `test_close_then_reentry_is_blocked_until_both_settle`**, three phases on one
-  engine: (a) an own unsettled sell row on BTC (`insert_order`, `side="sell"`, `status="pending"`,
+  engine, each `check()` with a fresh cycle id (`new_cycle(sessions)`, as the neighbouring test does): (a) an own unsettled sell row on BTC (`insert_order`, `side="sell"`, `status="pending"`,
   no broker id) plus an open `m.Position` row (`closed_at=None`) → `"unsettled sell on BTC/USD"`;
   (b) set the sell's `settled_at` → `"BTC/USD already has a position or open entry order"` (journal
   open symbol, check 5); (c) set the position's `closed_at` → approved, status `new`.
@@ -347,7 +376,9 @@ to it). PLAN D25 is the decision record.
 
 ### Task 8: Align docs and PLAN
 
-**Files:** `SPEC.md` §4.5 items 2, 7, 8; `docs/runbook.md` ("Entries rejected" table near line 166,
+**Files:** `SPEC.md` §4.5 items 1 (age faults join the pre-submit re-check), 2, 7, 8 and the
+"Review follow-up" paragraph (a dated note that its 2026-12-08 "WP 1.6c-2 ... in implementation" is done;
+SPEC §4.5 was aligned with the code on 2026-12-08 in plan PR #53, so only 1.6c-2's own changes remain); `docs/runbook.md` ("Entries rejected" table near line 166,
 "Pre-submit re-check" paragraph near line 179); `docs/alpaca-notes.md` (dated note under the
 "No minimum notional is published" bullet, probe text not rewritten); `PLAN.md` line 5 and the 1.6 row
 (1.6c-2 done); docstrings not already updated in Tasks 2–6 (`risk/types.py` comments,
@@ -355,9 +386,8 @@ to it). PLAN D25 is the decision record.
 
 - [ ] **Step 0: PLAN.md.** G4 row: the "Follow-up (2026-10-12 review): current code omits broker
   maximum notional; enforce it in 1.6" is now done — add a dated note, don't rewrite. 1.6 row: a dated
-  "1.6c-2 done (PR #N)" entry next to the 1.6c-1 one. Line 5: 1.6c-2 in the repo state. D25 is a
-  decision record; leave it as is (its "(the last 1m bar only feeds price sanity)" clause in (2) is
-  outdated by its own (7)/(8); add a dated note only if the owner wants it corrected).
+  "1.6c-2 done (PR #N)" entry next to the 1.6c-1 one. Line 5: 1.6c-2 in the repo state. D25 stays as is
+  (owner, 2026-12-08).
 - [ ] **Step 1: Search for falsified claims**, not just the feature:
   `rg -n "min_notional|buying.power|non_marginable|price fresh|last_price|max.*notional|G4|stale" SPEC.md docs/runbook.md docs/alpaca-notes.md PLAN.md src/autotrader`
   and fix every hit that the change made untrue (SPEC §4.5 item 7's "WP 1.6 must use ..." and "not
