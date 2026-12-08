@@ -429,6 +429,20 @@ def test_last_trade_age_fault_is_the_held_mark_rule() -> None:
             "last trade timestamp 2.5 s ahead of clock",
         ),
         ({"last_trade_ts": NOW + 2 * SEC}, None),
+        # Just past a strict bound: the shown age is rounded up, never down onto the bound.
+        ({"quote_ts": NOW - timedelta(seconds=60.01)}, "quote 60.1 s old > 60 s"),
+        ({"last_trade_ts": NOW - timedelta(seconds=120.01)}, "last trade 120.1 s old > 120 s"),
+        ({"quote_ts": NOW - timedelta(microseconds=60_000_001)}, "quote 60.1 s old > 60 s"),
+        ({"quote_ts": NOW + timedelta(seconds=2.01)}, "quote timestamp 2.1 s ahead of clock"),
+        (
+            {"last_trade_ts": NOW + timedelta(microseconds=2_000_001)},
+            "last trade timestamp 2.1 s ahead of clock",
+        ),
+        # Exact tenths render unchanged (no float artefact rounds them up a tenth).
+        ({"quote_ts": NOW - timedelta(seconds=61)}, "quote 61.0 s old > 60 s"),
+        ({"quote_ts": NOW - timedelta(seconds=60.3)}, "quote 60.3 s old > 60 s"),
+        ({"last_trade_ts": NOW - timedelta(seconds=120.7)}, "last trade 120.7 s old > 120 s"),
+        ({"quote_ts": NOW + timedelta(seconds=2.3)}, "quote timestamp 2.3 s ahead of clock"),
     ],
 )
 def test_age_faults(market: dict[str, Any], reason: str | None) -> None:

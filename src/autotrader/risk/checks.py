@@ -21,7 +21,7 @@ client ids carry the journal id (`at-{jid}-c{cycle}-e`, `resolve.entry_client_id
 """
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from autotrader.broker.base import BrokerOrder, FeeSchedule
@@ -46,14 +46,22 @@ WIN_RATE_MARGIN = Decimal("0.10")  # SPEC §4.5 #11: confidence capped at win ra
 CLOCK_SKEW_TOLERANCE_S = 2.0
 
 
+def _tenths_up(delta: timedelta) -> Decimal:
+    """`delta` in seconds, rounded up to 0.1 s. From integer microseconds, so an exact
+    tenth (61.0 s, 60.3 s) stays exact; both age bounds are strict, so a reason shown
+    with this figure never reads as if it rejected at the bound (60.01 s -> 60.1)."""
+    micros = Decimal(delta // timedelta(microseconds=1)).scaleb(-6)
+    return micros.quantize(Decimal("0.1"), rounding=ROUND_CEILING)
+
+
 def _age_fault(name: str, ts: datetime | None, now: datetime, bound_s: float) -> str | None:
     if ts is None:
         return f"{name} timestamp missing"
     age = (now - ts).total_seconds()
     if -age > CLOCK_SKEW_TOLERANCE_S:
-        return f"{name} timestamp {-age:.1f} s ahead of clock"
+        return f"{name} timestamp {_tenths_up(ts - now)} s ahead of clock"
     if age > bound_s:  # at the bound passes
-        return f"{name} {age:.1f} s old > {bound_s:g} s"
+        return f"{name} {_tenths_up(now - ts)} s old > {bound_s:g} s"
     return None
 
 
