@@ -101,7 +101,9 @@ to it). PLAN D25 is the decision record.
 - [ ] **Step 1: Write the failing tests.** Extend the parametrised invalid-value case list next to the
   `exit_slippage_bps` rows with `("risk.max_quote_age_s", 0, "max_quote_age_s")`,
   `("risk.max_quote_age_s", -1, ...)`, `("risk.max_quote_age_s", "NaN", ...)`,
-  `("risk.max_quote_age_s", "Infinity", ...)` (an infinite bound would switch the check off),
+  `("risk.max_quote_age_s", float("inf"), ...)` (what YAML `.inf` parses to; an infinite bound would
+  switch the check off, and with a strict float the string `"Infinity"` would fail on type alone and
+  not exercise `allow_inf_nan=False`),
   `("risk.max_quote_age_s", True, ...)` (YAML `true`) and the same five for `max_last_trade_age_s`. Add `test_freshness_bounds_are_required`: deleting either key raises
   `ConfigError` matching its name; the shipped profile (YAML ints) parses to `60.0` and `120.0`.
 - [ ] **Step 2: Run** `uv run pytest tests/unit/core/test_config.py -q` — expected: FAIL.
@@ -319,17 +321,21 @@ to it). PLAN D25 is the decision record.
 
 - [ ] **Step 1: Write the failing tests** (pin BTC in `FakeView.quote_ts_by` from Task 4;
   `RecheckGate` + `Mono` + `Clock`, as the late-fault cases):
-  - `test_snapshot_ages_past_the_bound_before_submit`: BTC quote pinned to `NOW - 55 s`; on recheck
-    `mono.t += 6` → row `not_submitted`, no `submit_order` call, log `risk.entry_not_submitted` with
-    `reasons == ["quote 61.0 s old > 60 s"]`, persisted decision still approved.
+  - `test_snapshot_ages_past_the_bound_before_submit`: BTC quote pinned to `NOW - 55 s`, last trade
+    unpinned (fresh); on recheck `mono.t += 6` → row `not_submitted`, no `submit_order` call, log
+    `risk.entry_not_submitted` with `reasons == ["quote 61.0 s old > 60 s"]`, persisted decision still
+    approved.
+  - `test_wall_clock_step_back_does_not_rescue_an_aged_snapshot`: BTC quote pinned to `NOW - 55 s`,
+    last trade fresh; on recheck `mono.t += 6` and `clock.now -= 30 s` → `not_submitted`, no
+    `submit_order` call, `reasons == ["quote 61.0 s old > 60 s"]` exactly (the only reason).
+  - `test_fresher_feed_quote_does_not_rescue_an_old_snapshot`: BTC quote pinned to `NOW - 55 s`, last
+    trade fresh; on recheck `mono.t += 6` and BTC's pinned quote timestamp re-set to the clock's
+    current reading → `not_submitted`, no `submit_order` call, `reasons == ["quote 61.0 s old >
+    60 s"]` exactly (an implementation re-reading the live quote finds nothing to reject).
   - `test_last_trade_ages_past_the_bound_before_submit` (Codex P3 on PR #53: the quote cases alone
-    would pass a re-check that ignores the last trade): fresh BTC quote, BTC last trade pinned to
-    `NOW - 115 s`; on recheck `mono.t += 6` → `not_submitted`, no `submit_order` call,
+    would pass a re-check that ignores the last trade): quote unpinned (fresh), BTC last trade pinned
+    to `NOW - 115 s`; on recheck `mono.t += 6` → `not_submitted`, no `submit_order` call,
     `reasons == ["last trade 121.0 s old > 120 s"]`.
-  - `test_wall_clock_step_back_does_not_rescue_an_aged_snapshot`: as above, plus `clock.now -= 30 s`
-    at recheck → still `not_submitted`.
-  - `test_fresher_feed_quote_does_not_rescue_an_old_snapshot`: as above, plus BTC's pinned quote
-    timestamp set to the clock at recheck → still `not_submitted`.
   - Keep `test_budget_spent_before_submit_is_not_submitted_and_never_reaches_broker` testing what it
     names: after this task a 100 s advance in `BudgetEatingGate` (`test_engine.py:1426`) trips the new
     age fault first and the entry never reaches `_submit`'s budget-spent branch, while the test still
