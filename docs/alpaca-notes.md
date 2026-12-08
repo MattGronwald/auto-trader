@@ -67,6 +67,7 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 - `min_order_size` differs per asset and looks like **~1 USD at current prices**. This is inferred, not documented, so it likely moves with price. Fetch it at sizing time; don't cache it for long. *(WP 1.6a: `AlpacaBroker` caches it for 5 minutes, see "Trading transport".)*
 - **No minimum notional is published.** There is a **maximum of $200k notional per order**, irrelevant at PoC size. `AssetRules.min_notional` is therefore `0` for Alpaca.
   *Corrected 2026-11-12 (WP 1.6a probes):* paper refuses a **buy** worth under $10 (403, "cost basis must be >= minimal amount of order 10"), measured at qty × limit price; market sells under $10 were accepted. See "Order endpoint probes (WP 1.6a)". `AssetRules.min_notional` is still `0` for Alpaca until 1.6c. *Since 2026-12-06 that item belongs to WP 1.6c-2 (1.6c was split).*
+  *Updated 2026-12-08 (WP 1.6c-2, D25):* `AlpacaBroker.asset_rules` now returns `min_notional = 10` (buy-side, at qty × limit price; our paper probe, one sample per symbol) and `max_notional = 200000`; the Risk Engine rejects an entry outside them (above the maximum it rejects, never shrinks). Sells, a full close included, are exempt, as on paper; SimBroker applies both bounds to buys only. The $200k figure is stated on Alpaca's broker-API crypto page ("Trading Limits", https://docs.alpaca.markets/docs/broker/integration/crypto-trading-broker/), not on the trading-API crypto pages; re-verify both values on a live account before Phase 5.
 - `price_increment` is mapped into `AssetRules.price_increment` (WP 1.3) and used to round the marketable entry limit up.
 - **The API returns these as strings.** The `alpaca-py` models turn them into floats, so `AlpacaBroker` read them with `raw_data=True` as exact `Decimal`s. *Since WP 1.6a (2026-11-22) the trading calls no longer use `alpaca-py`: `AlpacaBroker` reads the JSON itself and requires these values to be JSON strings (see "Trading transport"). `raw_data=True` still applies to market data.* *Corrected 2026-12-07 (WP 1.6c-1):* market-data REST no longer uses alpaca-py either; `raw_data=True` applies to the market-data stream only.
 
@@ -74,6 +75,7 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 
 - Paper account: `status` ACTIVE, `crypto_status` ACTIVE, currency USD, $100,000 paper cash.
 - No margin and no shorting for crypto (`marginable`/`shortable` false). Buys are checked against `non_marginable_buying_power`.
+  *Since WP 1.6c-2 (2026-12-08):* `Account.buying_power` reads this field, and the Risk Engine's cash cap sizes from `min(cash, buying_power)`; a missing, malformed or negative value reads as unavailable (`broker.buying_power_unavailable`) and rejects entries only. Whether Alpaca reserves more than qty × limit for a buy sized right at that cap is unmeasured (1.6d paper acceptance).
 
 ## Empirical fee check — step 1 (2026-10-11, paper)
 

@@ -175,10 +175,19 @@ describe what the engine will do.
 | `equity snapshot overdue` | The snapshot loop has not committed a snapshot yet in this process, or the last one is older than 120 s. | A snapshot loop commit (within 60 s once the loop is healthy). |
 | `cash reconciliation failed` | The ledger cash check has not completed since startup, or its guard, snapshot or check stage raised. | A completed cash check with result baseline, ok or discrepancy (not `skipped`). After a `CommitUncertain` error it holds until the core is restarted. A completed check can also be `skipped`: the ledger skips the comparison when any order row has `settled_at` NULL (at either guard read) or the order/fill generation (`max(orders.id)`, fill watermark) moved between the reads. A skipped check neither sets nor clears the fault and logs no `ledger.cash_check_failed`, so after a restart one stuck unsettled row keeps entries rejected, and keeps admission closed (see "Startup and admission"). Find it with `SELECT id, symbol, side, status FROM orders WHERE settled_at IS NULL;` and settle it (see below). |
 | `unsettled sell on <SYM>` | An order row with side `sell` and `settled_at` NULL exists on that symbol. | The ledger settles the row. A `pending`/`unknown` sell without a broker id is linked by the resolver, or becomes an incident that stays until `autotrader repair` (see "Resolving an order incident") settles it. |
+| `quote <age> s old > <bound> s`, `last trade <age> s old > <bound> s` | The entry symbol's quote (`Quote.ts`, Alpaca's last book change) or last trade (end of the newest 1m bar with volume > 0) is older than `risk.max_quote_age_s` (60) / `risk.max_last_trade_age_s` (120), measured right after the snapshot was built (D25). Expected on quiet symbols: quotes arrive only on book changes and crypto bars are sparse. | A newer quote or traded bar for the symbol. Nothing to fix per entry; if it rejects most entries, compare the `quote_age_s` / `last_trade_age_s` fields of `scanner.candidate` with the bounds (the bounds are set from that log before WP 1.6d; changing them is a profile edit and restart). |
+| `quote timestamp missing`, `last trade timestamp missing` | The snapshot has the price but no timestamp for it. An unknown age never passes. | A quote or traded bar with its timestamp. If it persists, the feed is not storing timestamps: a bug, report it. |
+| `quote timestamp <s> s ahead of clock`, `last trade timestamp <s> s ahead of clock` | The timestamp lies more than 2 s (`CLOCK_SKEW_TOLERANCE_S`) after the engine's clock. | Check the host clock (NTP) first. If the clock is right, the feed holds a far-future quote or bar: the feed keeps the newest timestamp, so such a quote freezes the symbol's quote (a known feed problem, PLAN 1.6 row, to be fixed before 1.6d). Quotes are held in memory only, so a core restart clears a frozen quote; a far-future bar is stored with the bars, report it. |
+| `buying power unavailable` | The broker's account read had no usable buying power (Alpaca `non_marginable_buying_power` missing, malformed or negative; log `broker.buying_power_unavailable` with the request id). Only entries reject; startup, snapshots, the cash check and exits are unaffected. | The next account read with a valid value. If it persists, check the account at Alpaca and the response shape (`docs/alpaca-notes.md`). |
+| `notional <N> above broker maximum <M>` | `qty × entry limit` exceeds the broker's per-order maximum (Alpaca $200,000). The entry rejects; it is never shrunk to fit. | Nothing per entry; at PoC size it should not occur. If it does, check the sizing caps in the profile. |
+| `held position <SYM> has no current price (<age fault>)` | A non-dust holding's last trade fails the last-trade age rule at the decision (the cause in brackets). Without brackets: the feed has no last trade for it or the symbol is stale. Its value is unknown, so exposure cannot be checked; cost basis is not used. Unpriced dust is ignored. | A fresh traded bar on the held symbol. A quiet held symbol keeps blocking further entries meanwhile; exits are unaffected. |
 
-Pre-submit re-check: a fault, an overdue snapshot or `trading day changed` that appears after
-the gather but before the broker call marks the order row `not_submitted` (log
-`risk.entry_not_submitted` with `reasons`); nothing is sent. This differs from the table: an order
+Pre-submit re-check: a fault, an overdue snapshot, `trading day changed` or a price-age fault
+that appears after the gather but before the broker call marks the order row `not_submitted` (log
+`risk.entry_not_submitted` with `reasons`); nothing is sent. The age faults are the quote and
+last-trade reasons of the table, for the snapshot the order was sized from, aged by the time
+since that snapshot was built (WP 1.6c-2, D25); a fresher quote in the feed at submit time does
+not clear them. Held positions are not re-checked here. This differs from the table: an order
 row exists and is marked. `trading day changed` means the trading day rolled over between the
 gather and the submit. It is per attempt, with nothing to clear: the next `check()` runs on the
 new day, which itself needs a trusted baseline (`daily-loss baseline unavailable` otherwise).
@@ -230,6 +239,10 @@ the real fills by a few cents, so one `CashDiscrepancy` right after the row sett
   Alpaca returned plus those already booked (`seen_qty`). A short visibility lag clears on a
   later read by itself. 80 s after the row's `submitted_at` the sync loop turns it into the
   incident `fills_missing` (see "Missing fills (`fills_missing`)").
+- `broker.buying_power_unavailable` (warning, `request_id`; the value is not logged): Alpaca's
+  account read had no usable `non_marginable_buying_power`. Equity and cash still read, so
+  snapshots, the cash check and exits go on; entries reject with `buying power unavailable` until
+  a read carries a valid value (see "Entries rejected").
 - `core.watchdog_late_start` (stderr JSON): the shutdown watchdog was armed without having been
   started up front, so it started its thread inside the stop path (signal-safety risk). It still
   guards the stop; report it as a bug.
