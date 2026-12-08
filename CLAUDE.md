@@ -4,7 +4,7 @@ Automated, agent-based crypto trading PoC (Alpaca paper first, live later with ~
 
 ## Source of truth
 - `SPEC.md` — what to build. Section 0 ("Non-negotiables") overrides everything else.
-- `PLAN.md` — sequencing, work packages (WP x.y ≈ one PR), resolved spec gaps (G1–G12), owner decisions (D1–D9). Check it before starting a WP; update it when a decision changes.
+- `PLAN.md` — the master file and entry point for all planning: sequencing, work packages (WP x.y ≈ one PR), resolved spec gaps (G…), owner decisions (D…), follow-ups. Read the relevant rows (WP row, its D/G entries) before any planning task (spec, impl plan, "what's next") — not just the memory or the spec. Every spec, plan and implementation PR updates PLAN.md: the WP row records the artifact, its PR and state; decisions and closed follow-ups get dated notes (never rewrite past entries).
 - Do not start a phase before the previous phase's DoD (SPEC §12) is met.
 
 ## Hard rules (from SPEC §0, condensed)
