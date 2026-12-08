@@ -372,7 +372,7 @@ async def test_an_exit_of_the_brokers_holding_books_the_rounding_quantum(
     try:
         rig = _Rig(sessions, gate, broker)
         guard = await rig.ledger.cash_guard()
-        account = Account(equity=CASH0, cash=CASH0)
+        account = Account(equity=CASH0, cash=CASH0, buying_power=CASH0)
         assert await rig.ledger.check_cash(account, guard) == "baseline"
         await rig.row(buy, side="buy", qty=buy["filled_qty"], n=1)
         await rig.sync()
@@ -395,7 +395,7 @@ async def test_an_exit_of_the_brokers_holding_books_the_rounding_quantum(
             D(0),
         )
         assert len(booked) == 2
-        cash = Account(equity=CASH0, cash=expected + D("0.01"))
+        cash = Account(equity=CASH0, cash=expected + D("0.01"), buying_power=None)
         assert await rig.ledger.check_cash(cash, await rig.ledger.cash_guard()) == "ok"
         assert router.unrouted == []
     finally:

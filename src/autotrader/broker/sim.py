@@ -199,7 +199,11 @@ class SimBroker:
 
     async def get_account(self) -> Account:
         marked = sum((h.qty * self._last_price[s] for s, h in self._holdings.items()), Decimal(0))
-        return Account(equity=self.cash + marked, cash=self.cash)
+        return Account(
+            equity=self.cash + marked,
+            cash=self.cash,
+            buying_power=max(self.cash - self._reserved_cash(), Decimal(0)),
+        )
 
     async def get_positions(self) -> list[Position]:
         return [
@@ -494,9 +498,11 @@ class SimBroker:
         if order.qty < rules.min_qty:
             raise OrderRejected(f"qty {order.qty} below minimum quantity {rules.min_qty}")
         reference = order.limit_price if order.limit_price is not None else last
-        if order.qty * reference < rules.min_notional:
-            raise OrderRejected(f"notional below minimum {rules.min_notional}")
-        if order.side == "buy":
+        if order.side == "buy":  # exits are never held to the notional bounds
+            if order.qty * reference < rules.min_notional:
+                raise OrderRejected(f"notional below minimum {rules.min_notional}")
+            if rules.max_notional is not None and order.qty * reference > rules.max_notional:
+                raise OrderRejected(f"notional above maximum {rules.max_notional}")
             available = self.cash - self._reserved_cash()
             if self._estimated_cost(order, last, order.qty) > available:
                 raise OrderRejected(f"insufficient cash: {available} available")

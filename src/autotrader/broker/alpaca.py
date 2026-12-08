@@ -48,8 +48,11 @@ docs/alpaca-notes.md for sources, raw values and open questions.
 - `asset_rules` is cached per symbol for `ASSET_RULES_TTL_S` on an injected monotonic clock
   (request budget, spec 3.1); a failed fetch caches nothing.
 - Fees are volume-tiered; `fee_schedule()` follows the account's `crypto_tier`.
-- None is published, but paper refuses buys worth under $10 at their limit price (probed
-  2026-11-12, docs/alpaca-notes.md); `min_notional` stays 0 until WP 1.6c-2. Max $200k/order.
+- `asset_rules` carries buy-side notional bounds: `MIN_NOTIONAL_USD` (paper refuses buys
+  worth under $10 at their limit price, though none is published; probed 2026-11-12,
+  docs/alpaca-notes.md) and `MAX_NOTIONAL_USD` ($200k/order).
+- `get_account().buying_power` is `non_marginable_buying_power`; a missing or malformed value
+  reads as None with a `broker.buying_power_unavailable` warning, never as a failed read.
 """
 
 import re
@@ -145,6 +148,12 @@ _SYMBOL = re.compile(r"[A-Z0-9]+/[A-Z0-9]+")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 log = structlog.get_logger(__name__)
+
+# Buy-side notional bounds (D25). Alpaca publishes no minimum; paper refused buys under $10 at
+# their limit price (probed 2026-11-12, docs/alpaca-notes.md). The $200k per-order maximum is
+# from the Alpaca crypto trading docs (https://docs.alpaca.markets/docs/crypto-trading).
+MIN_NOTIONAL_USD = Decimal(10)
+MAX_NOTIONAL_USD = Decimal(200_000)
 
 
 def _slash_symbol(raw: str) -> str:
@@ -313,7 +322,11 @@ class AlpacaBroker:
         with _parsing("account", result.request_id):
             # Cash is not range-checked: a margin account reports it below zero once buying
             # power beyond cash is spent. Equity below zero is not a state to trade on.
-            return Account(equity=_non_negative(raw["equity"]), cash=_decimal(raw["cash"]))
+            return Account(
+                equity=_non_negative(raw["equity"]),
+                cash=_decimal(raw["cash"]),
+                buying_power=_buying_power(raw, result.request_id),
+            )
 
     async def get_positions(self) -> list[Position]:
         result = await self._http.get("/positions", "/positions")
@@ -348,7 +361,8 @@ class AlpacaBroker:
             rules = AssetRules(
                 min_qty=_decimal(raw["min_order_size"]),
                 qty_increment=_decimal(raw["min_trade_increment"]),
-                min_notional=Decimal(0),
+                min_notional=MIN_NOTIONAL_USD,
+                max_notional=MAX_NOTIONAL_USD,
                 price_increment=_decimal(raw["price_increment"]),
             )
         self._rules[symbol] = (now + ASSET_RULES_TTL_S, rules)
@@ -745,6 +759,17 @@ def _positive(raw: object) -> Decimal:
     if value <= 0:
         raise ValueError("not positive where a positive value belongs")
     return value
+
+
+def _buying_power(raw: dict[str, Any], request_id: str | None) -> Decimal | None:
+    """`non_marginable_buying_power`, or None (with a warning) when it is missing or not a
+    plain non-negative decimal string. Nothing here may raise: equity and cash stay readable
+    whatever this field holds. The value is not logged (it can be arbitrary response data)."""
+    try:
+        return _non_negative(raw["non_marginable_buying_power"])
+    except (KeyError, TypeError, ValueError):
+        log.warning("broker.buying_power_unavailable", request_id=request_id)
+        return None
 
 
 def _position(raw: dict[str, Any]) -> Position:

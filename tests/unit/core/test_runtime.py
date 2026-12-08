@@ -109,7 +109,9 @@ class StreamingSource:
 
 class FakeBroker:
     async def get_account(self) -> Account:
-        return Account(equity=Decimal("100000"), cash=Decimal("100000"))
+        return Account(
+            equity=Decimal("100000"), cash=Decimal("100000"), buying_power=Decimal("100000")
+        )
 
     async def get_positions(self) -> list[Any]:
         return []
@@ -359,7 +361,7 @@ async def test_stream_death_does_not_also_log_shutdown_failed(
 Stage = Literal["guard", "snapshot", "check"]
 STAGES: tuple[Stage, ...] = ("guard", "snapshot", "check")
 GUARD = CashGuard(generation=(0, 0), unsettled=False)
-ACCOUNT = Account(equity=Decimal("1000"), cash=Decimal("1000"))
+ACCOUNT = Account(equity=Decimal("1000"), cash=Decimal("1000"), buying_power=Decimal("1000"))
 
 
 class FakeStep:

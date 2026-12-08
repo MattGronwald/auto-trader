@@ -127,6 +127,10 @@ class BrokerOrderView(_Frozen):
 class Account(_Frozen):
     equity: Dec  # cash + positions marked to last price
     cash: Dec
+    # What a new buy can spend (D25): Alpaca's `non_marginable_buying_power`, the sim's cash
+    # minus open buys. Required, no default, so no construction forgets it; None = the broker
+    # did not give a usable value.
+    buying_power: Dec | None = Field(ge=0)
 
 
 class FeeSchedule(_Frozen):
@@ -166,8 +170,11 @@ class AssetRules(_Frozen):
 
     min_qty: Dec = Field(gt=0)
     qty_increment: Dec = Field(gt=0)
+    # Buy-side minimum, measured at qty x limit price (market: last price); exits are exempt.
     min_notional: Dec = Field(ge=0)
     price_increment: Dec = Field(gt=0)
+    # Buy-side maximum per order, same measure; None = the venue states none.
+    max_notional: Dec | None = Field(default=None, gt=0)
 
 
 class BrokerError(Exception):

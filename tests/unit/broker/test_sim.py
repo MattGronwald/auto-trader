@@ -1300,3 +1300,43 @@ async def test_rekey_moves_the_order() -> None:
     (fill,) = await sim.order_fills(new_id)
     assert fill.order_id == new_id
     assert fill.fill_id.startswith(f"{ack.order_id}:")  # fill ids keep the old prefix
+
+
+async def test_buying_power_falls_while_a_buy_is_open() -> None:
+    sim = make_sim()
+    sim.process_bar(bar(0, 100.0))
+    assert (await sim.get_account()).buying_power == D("1000")
+    await sim.submit_order(limit("buy", "2", "100"))
+    account = await sim.get_account()
+    assert account.cash == D("1000")
+    assert account.buying_power == account.cash - sim._reserved_cash()
+    assert D(0) <= account.buying_power < account.cash
+
+
+async def test_small_sells_are_not_held_to_min_notional() -> None:
+    rules = {BTC: RULES[BTC].model_copy(update={"min_notional": D("10")})}
+    sim = make_sim(rules=rules)
+    sim.process_bar(bar(0, 100.0))
+    await sim.submit_order(market("buy", "1"))
+    sim.process_bar(bar(1, 100.0))
+    with pytest.raises(OrderRejected, match="notional below minimum"):
+        await sim.submit_order(market("buy", "0.06"))  # $6
+    await sim.submit_order(market("sell", "0.06"))  # $6 sell is accepted
+
+
+async def test_full_close_under_min_notional_is_accepted() -> None:
+    rules = {BTC: RULES[BTC].model_copy(update={"min_notional": D("10")})}
+    sim = make_sim(rules=rules)
+    sim.process_bar(bar(0, 100.0))
+    await sim.submit_order(market("buy", "0.1"))  # $10
+    sim.process_bar(bar(1, 50.0))  # position now worth $5
+    await sell_free(sim, BTC)
+
+
+async def test_buy_above_max_notional_is_refused() -> None:
+    rules = {BTC: RULES[BTC].model_copy(update={"max_notional": D("500")})}
+    sim = make_sim(rules=rules)
+    sim.process_bar(bar(0, 100.0))
+    with pytest.raises(OrderRejected, match="notional above maximum"):
+        await sim.submit_order(market("buy", "6"))  # $600
+    await sim.submit_order(market("buy", "5"))  # exactly the maximum

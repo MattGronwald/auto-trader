@@ -23,7 +23,6 @@ from autotrader.broker.base import (
     BrokerOrder,
     FeeSchedule,
     Fill,
-    OrderRejected,
 )
 from autotrader.broker.sim import FillPlan, SimBroker
 from autotrader.core.bus import CommitUncertain, DomainEvent, EventBus
@@ -1559,7 +1558,7 @@ async def test_the_cash_tolerance_is_two_cents_per_fill(
         await s.commit()
     expected = D("899.75") - extra_fills * D("0.01")
 
-    broker = Account(equity=D(0), cash=expected - D(off))
+    broker = Account(equity=D(0), cash=expected - D(off), buying_power=None)
     assert await check(ledger, broker) == result
 
 
@@ -1615,10 +1614,9 @@ async def _replay(url: str, trades: list[tuple[int, str, float, float]], fee_ass
             held = await sim.get_positions()
             if not held or held[0].qty < RULES.min_qty:
                 continue  # all dust: nothing to close
-            try:
-                await place(sessions, sim, "close", str(held[0].qty), exit_reason="time")
-            except OrderRejected:
-                break  # below min notional: open but not closable; one trade per symbol
+            if held[0].qty * D(str(price_in)) < RULES.min_notional:
+                break  # a sliver below the buy-side minimum: left open; one trade per symbol
+            await place(sessions, sim, "close", str(held[0].qty), exit_reason="time")
             i += 1
             sim.process_bar(bar(i, price_out))
             await ledger.apply_all(await sync(sessions, sim))
