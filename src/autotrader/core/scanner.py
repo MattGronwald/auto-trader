@@ -20,6 +20,10 @@ symbol, open cycles at `max_concurrent_cycles`,
 `max_candidates_per_symbol_per_hour` reached in the last 60 min (counted from persisted
 candidates, so a restart doesn't reset it).
 
+The `scanner.candidate` log line also carries `quote_age_s` and `last_trade_age_s` (seconds,
+0.1 resolution, negative allowed, null when missing) so the entry freshness bounds (D25) can
+be calibrated from data. Log only: not in the event, not persisted.
+
 The concurrency checks are soft: bars of all symbols close together, so several
 candidates can go out before any cycle row exists. The Cycle Runner (`core/cycle.py`)
 enforces both caps authoritatively when it admits a cycle (G14, D15). The daily loss limit
@@ -42,7 +46,7 @@ from autotrader.core.feed import BarClosed
 from autotrader.core.indicators import compute_features
 from autotrader.core.kill import ControlStatus
 from autotrader.core.resample import parse_timeframe
-from autotrader.core.types import Bar
+from autotrader.core.types import Bar, Quote
 from autotrader.journal import repo
 
 log = structlog.get_logger(__name__)
@@ -50,6 +54,10 @@ log = structlog.get_logger(__name__)
 RATE_WINDOW = timedelta(hours=1)
 
 Finite = Annotated[float, Field(allow_inf_nan=False)]
+
+
+def _age_s(now: datetime, ts: datetime) -> float:
+    return round((now - ts).total_seconds(), 1)
 
 
 class CandidateSignal(DomainEvent):
@@ -68,6 +76,10 @@ class MarketView(Protocol):
     def spread_bps(self, symbol: str) -> float | None: ...
 
     def is_stale(self, symbol: str) -> bool: ...
+
+    def quote(self, symbol: str) -> Quote | None: ...
+
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None: ...
 
 
 class Gate(Protocol):
@@ -131,7 +143,19 @@ class Scanner:
                 features=latest,
             )
         )
-        log.info("scanner.candidate", symbol=symbol, rule_id=rule.id, score=score)
+        # Calibration data for the entry freshness bounds (D25): the ages are read against a
+        # fresh clock in the same synchronous step as the quote / last-trade reads. Logged only.
+        read_at = self._clock()
+        quote = self._market.quote(symbol)
+        trade = self._market.last_trade(symbol)
+        log.info(
+            "scanner.candidate",
+            symbol=symbol,
+            rule_id=rule.id,
+            score=score,
+            quote_age_s=None if quote is None else _age_s(read_at, quote.ts),
+            last_trade_age_s=None if trade is None else _age_s(read_at, trade[1]),
+        )
 
     def _best_hit(
         self, symbol: str, env: dict[str, list[float]]

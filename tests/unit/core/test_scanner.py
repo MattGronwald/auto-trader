@@ -12,13 +12,14 @@ import pytest
 import yaml
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from autotrader.core.bus import EventBus
 from autotrader.core.config import StrategyProfile, parse_profile
 from autotrader.core.feed import BarClosed
 from autotrader.core.kill import ControlGate, write_kill_file
 from autotrader.core.scanner import CandidateSignal, Scanner
-from autotrader.core.types import Bar
+from autotrader.core.types import Bar, Quote
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
@@ -77,6 +78,8 @@ class FakeMarket:
         self.bars: dict[tuple[str, str], list[Bar]] = {}
         self.spreads: dict[str, float | None] = {}
         self.stale: set[str] = set()
+        self.quotes: dict[str, Quote] = {}
+        self.last_trades: dict[str, tuple[float, datetime]] = {}
 
     def add(self, bars: list[Bar], spread: float | None = 5.0) -> BarClosed:
         self.bars[(bars[0].symbol, bars[0].timeframe)] = bars
@@ -94,6 +97,12 @@ class FakeMarket:
 
     def is_stale(self, symbol: str) -> bool:
         return symbol in self.stale
+
+    def quote(self, symbol: str) -> Quote | None:
+        return self.quotes.get(symbol)
+
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
+        return self.last_trades.get(symbol)
 
 
 class Clock:
@@ -235,6 +244,28 @@ async def test_firing_rule_emits_a_persisted_candidate(
     async with sessions() as session:
         (row,) = await session.scalars(select(m.Event).where(m.Event.type == "CandidateSignal"))
     json.dumps(row.payload, allow_nan=False)  # strict JSON: Postgres rejects NaN
+
+
+async def test_candidate_log_carries_ages(
+    scanner: Factory, market: FakeMarket, bus: EventBus, clock: Clock
+) -> None:
+    market.quotes[BTC] = Quote(
+        symbol=BTC, ts=clock.now - timedelta(seconds=12.3), bid=99.98, ask=100.0
+    )
+    market.last_trades[BTC] = (110.0, clock.now - timedelta(seconds=45))
+    with capture_logs() as logs:
+        await scan(scanner(), bus, market.add(series()))
+    (entry,) = [e for e in logs if e["event"] == "scanner.candidate"]
+    assert (entry["quote_age_s"], entry["last_trade_age_s"]) == (12.3, 45.0)
+
+
+async def test_candidate_log_ages_null_when_missing(
+    scanner: Factory, market: FakeMarket, bus: EventBus
+) -> None:
+    with capture_logs() as logs:
+        await scan(scanner(), bus, market.add(series()))
+    (entry,) = [e for e in logs if e["event"] == "scanner.candidate"]
+    assert entry["quote_age_s"] is None and entry["last_trade_age_s"] is None
 
 
 async def test_other_timeframes_are_ignored(
