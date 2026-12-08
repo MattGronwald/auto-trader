@@ -95,7 +95,7 @@ class OpenGate:
         return ControlStatus(False, ())
 
 
-class NoPrices:  # RiskMarketView: exits never read the feed
+class NoPrices:  # RiskMarketView (exits never read the feed); also a CycleMarketView
     def history(self, symbol: str, timeframe: str) -> list[Bar]:
         return []
 
@@ -103,6 +103,9 @@ class NoPrices:  # RiskMarketView: exits never read the feed
         return None
 
     def last_price(self, symbol: str) -> float | None:
+        return None
+
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
         return None
 
     def is_stale(self, symbol: str) -> bool:

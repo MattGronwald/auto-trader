@@ -218,12 +218,27 @@ class Accounting(Protocol):
 class RiskMarketView(Protocol):
     def history(self, symbol: str, timeframe: str) -> list[Bar]: ...
     def quote(self, symbol: str) -> Quote | None: ...
-    def last_price(self, symbol: str) -> float | None: ...
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None: ...
     def is_stale(self, symbol: str) -> bool: ...
 
 
 class Gate(Protocol):
     async def status(self, now: datetime | None = None) -> ControlStatus: ...
+
+
+@dataclass(frozen=True)
+class _Gathered:
+    """What `_gather_entry` read. `snap_wall` / `snap_mono`: the wall and monotonic clocks
+    read right after the market snapshot was built (spec 2026-12-07 5.3); the snapshot's
+    ages are measured at `snap_wall`, not at the gather's start."""
+
+    control: ControlStatus
+    portfolio: PortfolioState
+    market: MarketSnapshot
+    faults: tuple[str, ...]
+    jid: str
+    snap_wall: datetime
+    snap_mono: float
 
 
 @dataclass(frozen=True)
@@ -373,9 +388,7 @@ class RiskEngine:
             deadline = self._monotonic() + self._io_timeout
             now = self._clock()
             try:
-                control, portfolio, market, faults, jid = await self._gather_entry(
-                    intent.symbol, now, deadline
-                )
+                gathered = await self._gather_entry(intent.symbol, now, deadline)
             except Exception as e:  # fail closed: unknown state must not allow an entry
                 log.exception("risk.state_unavailable", symbol=intent.symbol)
                 decision = RiskDecision(
@@ -385,13 +398,14 @@ class RiskEngine:
                 return OrderResult(decision)
             decision = check_entry(
                 intent,
-                portfolio,
-                market,
+                gathered.portfolio,
+                gathered.market,
                 profile=self._profile,
-                control=control,
+                control=gathered.control,
                 mode_matches=self._mode == self._broker.mode(),
-                faults=faults,
-                journal_id=jid,
+                faults=gathered.faults,
+                journal_id=gathered.jid,
+                now=gathered.snap_wall,  # the decision row keeps the gather's `now`
             )
             await self._persist(intent.cycle_id, "entry", decision, now)
             if not decision.approved or decision.order is None:
@@ -451,9 +465,7 @@ class RiskEngine:
             finally:
                 self._in_flight.difference_update(claimed)
 
-    async def _gather_entry(
-        self, symbol: str, now: datetime, deadline: float
-    ) -> tuple[ControlStatus, PortfolioState, MarketSnapshot, tuple[str, ...], str]:
+    async def _gather_entry(self, symbol: str, now: datetime, deadline: float) -> _Gathered:
         """Only the network/gate awaits are budgeted; a timeout raises out of here and
         `check()` turns it into the persisted `state unavailable` rejection. The health
         faults are read first, before the order sync; the gather runs fully either way."""
@@ -519,6 +531,7 @@ class RiskEngine:
         portfolio = PortfolioState(
             equity=account.equity,
             cash=account.cash,
+            buying_power=account.buying_power,
             day_start_equity=baseline,
             hwm=hwm,
             positions=held,
@@ -552,16 +565,22 @@ class RiskEngine:
             trading_day_tz=self._tz,
         )
         atr = features["atr14"][-1] if features["atr14"] else None
+        trade = self._market.last_trade(symbol)
+        price, trade_ts = trade if trade is not None else (None, None)
         market = MarketSnapshot(
-            last_trade=_dec(self._market.last_price(symbol)),
+            last_trade=_dec(price),
+            last_trade_ts=trade_ts,
             bid=_dec(quote.bid if quote else None),
             ask=_dec(quote.ask if quote else None),
+            quote_ts=quote.ts if quote else None,
             atr=_dec(atr),
             stale=self._market.is_stale(symbol),
             rules=rules,
             fees=fees,
         )
-        return control, portfolio, market, faults, jid
+        # Same synchronous step as the snapshot, no await between (spec 2026-12-07 5.3).
+        snap_wall, snap_mono = self._clock(), self._monotonic()
+        return _Gathered(control, portfolio, market, faults, jid, snap_wall, snap_mono)
 
     async def sync_orders(self) -> SyncResult:
         """Broker view of every unsettled order for the ledger (spec 4.2), then the order
@@ -961,14 +980,17 @@ class RiskEngine:
         return tuple(held)
 
     async def _held_positions(self, deadline: float) -> tuple[HeldPosition, ...]:
-        """Broker positions priced from the feed, for entries and snapshots.
-        `market_value` stays None without a fresh feed price (never the cost basis):
-        check 8 then rejects."""
+        """Broker positions priced from the feed's last trade, for entries and snapshots.
+        `market_value` and `price_ts` (the traded bar's end) are set together; both stay
+        None without a feed price or while the symbol is stale (never the cost basis).
+        No age rule here: check 8 judges the mark's age at the entry decision (spec
+        2026-12-07 5.10); the snapshot path applies none."""
         priced = []
         for p in await self._broker_positions(deadline):
-            price = _dec(self._market.last_price(p.symbol))
+            trade = self._market.last_trade(p.symbol)
+            price, ts = (_dec(trade[0]), trade[1]) if trade is not None else (None, None)
             if price is not None and not self._market.is_stale(p.symbol):
-                p = p.model_copy(update={"market_value": p.qty * price})
+                p = p.model_copy(update={"market_value": p.qty * price, "price_ts": ts})
             priced.append(p)
         return tuple(priced)
 

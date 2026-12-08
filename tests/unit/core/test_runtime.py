@@ -1354,7 +1354,9 @@ class QuotingSource(StreamingSource):
         now = datetime.now(UTC)
         for symbol, bid in self.bids.items():
             await on_quote(Quote(symbol=symbol, ts=now, bid=bid, ask=bid + 0.01))
-        ts = now.replace(second=0, microsecond=0)
+        # The minute that just closed, as a live 1m bar arrives: its end (the last trade's
+        # timestamp, D25) is not ahead of the clock.
+        ts = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
         for symbol in ("BTC/USD", "ETH/USD"):
             price = self.bids.get(symbol, 1.0)
             await on_bar(

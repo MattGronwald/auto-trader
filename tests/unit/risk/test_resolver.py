@@ -67,10 +67,14 @@ class View(te.FakeView):
     def quote(self, symbol: str) -> Quote | None:
         if self.q is None or symbol not in (BTC, ETH):
             return None
-        return self.q.model_copy(update={"symbol": symbol})
+        return self.q.model_copy(
+            update={"symbol": symbol, "ts": self._ts(self.quote_ts_by, symbol)}
+        )
 
-    def last_price(self, symbol: str) -> float | None:
-        return self.last if symbol in (BTC, ETH) else None
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
+        if self.last is None or symbol not in (BTC, ETH):
+            return None
+        return self.last, self._ts(self.trade_ts_by, symbol)
 
 
 def make_sim(cls: type[SimBroker] = SimBroker) -> SimBroker:

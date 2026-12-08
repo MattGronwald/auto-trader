@@ -79,6 +79,9 @@ class View:
     def last_price(self, symbol: str) -> float | None:
         return 100.0 if symbol == BTC else None
 
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
+        return (100.0, NOW) if symbol == BTC else None
+
     def is_stale(self, symbol: str) -> bool:
         return False
 
