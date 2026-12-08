@@ -96,8 +96,11 @@ this process, or one older than `2 x snapshot_interval_s`) and `cash reconciliat
 (`cash_fault`, initially `not yet reconciled`; cleared by `cash_reconciled()`; a sticky fault,
 `CommitUncertain`, holds until restart and is never downgraded). After the pre-submit gate
 re-check, `check()` reads `health_faults()` again, plus `trading day changed` when the engine
-clock's trading day differs from the gather's (spec 2026-11-09 6.1): any of them leaves the
-order row `not_submitted` (`risk.entry_not_submitted`) and nothing is sent. Exits ignore all.
+clock's trading day differs from the gather's (spec 2026-11-09 6.1), plus the price-age faults
+(`market_age_faults`) of the gather's snapshot aged by the monotonic time since its build
+(D25: no re-read of the feed, so a wall-clock step back or a fresher quote cannot rescue it):
+any of them leaves the order row `not_submitted` (`risk.entry_not_submitted`) and nothing
+is sent. Exits ignore all.
 
 Each locked section has ONE budget of `io_timeout_s`, measured from taking its lock and
 shared by its network/gate awaits only (gate.status, get_account, get_positions, each
@@ -151,7 +154,7 @@ from autotrader.core.tradingday import day_start, next_day_start
 from autotrader.core.types import Bar, Quote
 from autotrader.journal import repo
 from autotrader.journal.models import Order
-from autotrader.risk.checks import check_entry, check_exit
+from autotrader.risk.checks import check_entry, check_exit, market_age_faults
 from autotrader.risk.resolve import IncidentReason, exit_client_id, mismatches, owns
 from autotrader.risk.types import (
     FINAL,
@@ -453,6 +456,14 @@ class RiskEngine:
                         ("trading day changed",)
                         if day_start(self._clock(), self._tz) != day_start(now, self._tz)
                         else ()
+                    ),
+                    # The snapshot's age at its own gather reading plus the monotonic time
+                    # since (a wall-clock step back or a fresher live quote cannot rescue it).
+                    *market_age_faults(
+                        gathered.market,
+                        gathered.snap_wall
+                        + timedelta(seconds=self._monotonic() - gathered.snap_mono),
+                        self._profile.risk,
                     ),
                 )
                 if late:

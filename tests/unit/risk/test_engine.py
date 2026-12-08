@@ -1581,7 +1581,7 @@ class BudgetEatingGate:
     async def status(self, now: datetime | None = None) -> ControlStatus:
         self.calls += 1
         if self.calls == 2:
-            self.mono.t += 100.0
+            self.mono.t += 10.0  # the whole 10 s budget; the snapshot stays well under 60 s old
         return ControlStatus(killed=False, reasons=())
 
 
@@ -1590,8 +1590,11 @@ async def test_budget_spent_before_submit_is_not_submitted_and_never_reaches_bro
 ) -> None:
     mono = Mono()
     engine = make_engine_(sim, sessions, BudgetEatingGate(mono), io_timeout_s=10, monotonic=mono)
-    result = await engine.check(intent(cycle_id))
+    with capture_logs() as logs:
+        result = await engine.check(intent(cycle_id))
     assert result.decision.approved and result.status == "not_submitted"
+    (not_sub,) = [e for e in logs if e["event"] == "risk.order_not_submitted"]
+    assert not_sub["reason"] == "budget spent"  # `_submit`'s branch, not the age re-check
     (row,) = await orders(sessions)
     assert (row.status, row.broker_order_id) == ("not_submitted", None)
     assert sim._orders == {}  # nothing reached the broker
@@ -2840,3 +2843,91 @@ async def test_exit_goes_through_while_entry_submit_is_blocked(
     await _assert_not_submitted(run, case, sessions)
     (sell,) = [o for o in await orders(sessions) if o.side == "sell"]
     assert (sell.symbol, sell.status) == (ETH, "new")
+
+
+# --- pre-submit price age re-check (D25, spec 2026-12-07 5.3) ----------------------------
+
+
+async def _aged_before_submit(
+    sessions: async_sessionmaker[AsyncSession],
+    cycle_id: int,
+    *,
+    quote_age_s: float = 0.0,
+    trade_age_s: float = 0.0,
+    advance_s: float = 6.0,
+    step_back_s: float = 0.0,
+    refresh_quote: bool = False,
+) -> tuple[OrderResult, SimBroker, list[MutableMapping[str, Any]]]:
+    """A healthy entry gather with BTC's feed stamps pinned `*_age_s` before NOW; at the
+    pre-submit gate call the monotonic clock advances `advance_s`, the wall clock steps back
+    `step_back_s`, and the quote's stamp is optionally refreshed to the clock's reading."""
+    broker = await _holding_eth()
+    gate, mono, clock = RecheckGate(), Mono(), Clock(NOW)
+    view = FakeView(
+        prices={ETH: 100.0},
+        quote_ts_by={BTC: NOW - timedelta(seconds=quote_age_s)},
+        trade_ts_by={BTC: NOW - timedelta(seconds=trade_age_s)},
+    )
+    engine = make_engine_(broker, sessions, gate, view=view, clock=clock, monotonic=mono)
+
+    async def age() -> None:
+        mono.t += advance_s
+        clock.now -= timedelta(seconds=step_back_s)
+        if refresh_quote:
+            view.quote_ts_by[BTC] = clock.now
+
+    gate.on_recheck = age
+    with capture_logs() as logs:
+        result = await engine.check(intent(cycle_id))
+    return result, broker, logs
+
+
+async def _assert_aged_not_submitted(
+    result: OrderResult,
+    broker: SimBroker,
+    logs: list[MutableMapping[str, Any]],
+    sessions: async_sessionmaker[AsyncSession],
+    reason: str,
+) -> None:
+    assert result.decision.approved and result.status == "not_submitted"
+    assert [o for o in broker._orders.values() if o.order.symbol == BTC] == []
+    (row,) = [o for o in await orders(sessions) if o.symbol == BTC]
+    assert (row.status, row.broker_order_id) == ("not_submitted", None)
+    (dec,) = [d for d in await decisions(sessions) if d.kind == "entry"]
+    assert dec.approved  # the approved decision stays persisted
+    (late,) = [e for e in logs if e["event"] == "risk.entry_not_submitted"]
+    assert late["reasons"] == [reason]
+
+
+async def test_snapshot_ages_past_the_bound_before_submit(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(sessions, cycle_id, quote_age_s=55)
+    await _assert_aged_not_submitted(result, broker, logs, sessions, "quote 61.0 s old > 60 s")
+
+
+async def test_wall_clock_step_back_does_not_rescue_an_aged_snapshot(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(
+        sessions, cycle_id, quote_age_s=55, step_back_s=30
+    )
+    await _assert_aged_not_submitted(result, broker, logs, sessions, "quote 61.0 s old > 60 s")
+
+
+async def test_fresher_feed_quote_does_not_rescue_an_old_snapshot(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(
+        sessions, cycle_id, quote_age_s=55, refresh_quote=True
+    )
+    await _assert_aged_not_submitted(result, broker, logs, sessions, "quote 61.0 s old > 60 s")
+
+
+async def test_last_trade_ages_past_the_bound_before_submit(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(sessions, cycle_id, trade_age_s=115)
+    await _assert_aged_not_submitted(
+        result, broker, logs, sessions, "last trade 121.0 s old > 120 s"
+    )
