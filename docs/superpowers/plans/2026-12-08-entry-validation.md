@@ -94,14 +94,16 @@ to it). PLAN D25 is the decision record.
 
 **Interfaces:**
 - Produces: `RiskLimits.max_quote_age_s: float`, `RiskLimits.max_last_trade_age_s: float`
-  (`Annotated[float, Field(gt=0, allow_inf_nan=False)]`).
+  (`Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]`). `strict=True` because lax float
+  turns YAML `true` into `1.0` (a silent 1 s bound, Codex P2 on PR #53); strict still takes the YAML ints
+  60/120 and rejects `true`, `"60"` and `inf` (checked with pydantic 2.14).
 
 - [ ] **Step 1: Write the failing tests.** Extend the parametrised invalid-value case list next to the
   `exit_slippage_bps` rows with `("risk.max_quote_age_s", 0, "max_quote_age_s")`,
   `("risk.max_quote_age_s", -1, ...)`, `("risk.max_quote_age_s", "NaN", ...)`,
-  `("risk.max_quote_age_s", "Infinity", ...)` (an infinite bound would switch the check off) and the
-  same four for `max_last_trade_age_s`. Add `test_freshness_bounds_are_required`: deleting either key raises
-  `ConfigError` matching its name; the shipped profile parses to `60.0` and `120.0`.
+  `("risk.max_quote_age_s", "Infinity", ...)` (an infinite bound would switch the check off),
+  `("risk.max_quote_age_s", True, ...)` (YAML `true`) and the same five for `max_last_trade_age_s`. Add `test_freshness_bounds_are_required`: deleting either key raises
+  `ConfigError` matching its name; the shipped profile (YAML ints) parses to `60.0` and `120.0`.
 - [ ] **Step 2: Run** `uv run pytest tests/unit/core/test_config.py -q` — expected: FAIL.
 - [ ] **Step 3: Implement.** Add both fields to `RiskLimits` after `exit_slippage_bps` with a comment
   citing D25. Add to the YAML, exactly as spec 6:
@@ -320,6 +322,10 @@ to it). PLAN D25 is the decision record.
   - `test_snapshot_ages_past_the_bound_before_submit`: BTC quote pinned to `NOW - 55 s`; on recheck
     `mono.t += 6` → row `not_submitted`, no `submit_order` call, log `risk.entry_not_submitted` with
     `reasons == ["quote 61.0 s old > 60 s"]`, persisted decision still approved.
+  - `test_last_trade_ages_past_the_bound_before_submit` (Codex P3 on PR #53: the quote cases alone
+    would pass a re-check that ignores the last trade): fresh BTC quote, BTC last trade pinned to
+    `NOW - 115 s`; on recheck `mono.t += 6` → `not_submitted`, no `submit_order` call,
+    `reasons == ["last trade 121.0 s old > 120 s"]`.
   - `test_wall_clock_step_back_does_not_rescue_an_aged_snapshot`: as above, plus `clock.now -= 30 s`
     at recheck → still `not_submitted`.
   - `test_fresher_feed_quote_does_not_rescue_an_old_snapshot`: as above, plus BTC's pinned quote
@@ -329,7 +335,7 @@ to it). PLAN D25 is the decision record.
     age fault first and the entry never reaches `_submit`'s budget-spent branch, while the test still
     passes. Change the advance to `10.0` (spends the 10 s budget, age stays under 60 s) and assert the
     `risk.order_not_submitted` log with `reason="budget spent"`.
-- [ ] **Step 2: Run** `uv run pytest tests/unit/risk/test_engine.py -q -k "ages_past or rescue or budget_spent"` — the three re-check tests FAIL;
+- [ ] **Step 2: Run** `uv run pytest tests/unit/risk/test_engine.py -q -k "ages_past or rescue or budget_spent"` — the four re-check tests FAIL;
   the budget-spent test passes before and after this task (it is a guard that keeps it meaningful).
 - [ ] **Step 3: Implement.** In `check()`'s `late` tuple, after the health faults and trading-day
   check, add
