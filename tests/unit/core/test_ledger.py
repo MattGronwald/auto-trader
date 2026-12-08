@@ -1615,7 +1615,10 @@ async def _replay(url: str, trades: list[tuple[int, str, float, float]], fee_ass
             if not held or held[0].qty < RULES.min_qty:
                 continue  # all dust: nothing to close
             if held[0].qty * D(str(price_in)) < RULES.min_notional:
-                break  # a sliver below the buy-side minimum: left open; one trade per symbol
+                # Sells are exempt from min_notional now. Slivers whose net qty is dust leave no
+                # open ledger position (DustLeft), so a close of the summed dust would book as
+                # `sell_without_position`; keep the old shape: below the minimum, no close.
+                break
             await place(sessions, sim, "close", str(held[0].qty), exit_reason="time")
             i += 1
             sim.process_bar(bar(i, price_out))

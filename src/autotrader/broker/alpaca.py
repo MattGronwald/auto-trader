@@ -151,7 +151,9 @@ log = structlog.get_logger(__name__)
 
 # Buy-side notional bounds (D25). Alpaca publishes no minimum; paper refused buys under $10 at
 # their limit price (probed 2026-11-12, docs/alpaca-notes.md). The $200k per-order maximum is
-# from the Alpaca crypto trading docs (https://docs.alpaca.markets/docs/crypto-trading).
+# stated on the broker-API crypto page, "Trading Limits"
+# (https://docs.alpaca.markets/docs/broker/integration/crypto-trading-broker/), not on the
+# trading-API crypto pages; re-verify before live.
 MIN_NOTIONAL_USD = Decimal(10)
 MAX_NOTIONAL_USD = Decimal(200_000)
 
