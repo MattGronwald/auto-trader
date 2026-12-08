@@ -192,6 +192,9 @@ class MarketFeed:
         }
         self._lock = asyncio.Lock()
         self._pending: dict[str, dict[datetime, Bar]] = {s: {} for s in symbols}
+        # Newest traded bar that arrived after its window was finalised: risk pricing
+        # only (`last_trade`), never history or aggregates, so signals stay unchanged.
+        self._late_trade: dict[str, Bar] = {}
         self._finalized_until = bucket_start(clock(), self._window)
         self._observed: dict[str, datetime] = {}  # latest bar end / quote time per symbol
         self._quotes: dict[str, Quote] = {}
@@ -211,8 +214,9 @@ class MarketFeed:
         return self._quotes.get(symbol)
 
     def last_price(self, symbol: str) -> float | None:
-        """Close of the newest 1m bar of any volume. Informational (cycle snapshot);
-        risk uses `last_trade`."""
+        """Close of the newest pending or verified 1m bar of any volume; a late bar
+        (after its window was finalised) is not seen. Informational (cycle snapshot);
+        risk uses `last_trade`, which does include late bars."""
         candidates = list(self._pending.get(symbol, {}).values())
         history = self._history.get((symbol, "1m"))
         if history:
@@ -220,9 +224,14 @@ class MarketFeed:
         return max(candidates, key=lambda b: b.ts).close if candidates else None
 
     def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
-        """Close and end time (`ts + 1 min`) of the newest 1m bar with volume > 0, pending
-        or verified; None if there is none. An empty (volume 0) bar carries no trade."""
+        """Close and end time (`ts + 1 min`) of the newest 1m bar with volume > 0, pending,
+        verified or late (stream bar after its window was finalised); None if there is
+        none. An empty (volume 0) bar carries no trade. For the same minute the late
+        version wins over the verified one, as it is also the one stored."""
         candidates = [b for b in self._pending.get(symbol, {}).values() if b.volume > 0]
+        late = self._late_trade.get(symbol)
+        if late is not None:
+            candidates.append(late)  # before history: `max` keeps the first of a tie
         for b in reversed(self._history.get((symbol, "1m"), ())):
             if b.volume > 0:
                 candidates.append(b)
@@ -288,11 +297,15 @@ class MarketFeed:
         async with self._lock:
             self._observe(bar.symbol, bar.ts + ONE_MINUTE)
             if bar.ts < self._finalized_until:
-                # Arrived after its window was verified and finalised: keep the DB right,
-                # but the aggregates are already published.
+                # Arrived after its window was verified and finalised: keep the DB right
+                # and the risk price (`last_trade`), but the aggregates are already
+                # published.
                 self.late_bars += 1
                 async with self._sessions() as session:
                     await repo.upsert_bars(session, [bar])
+                kept = self._late_trade.get(bar.symbol)
+                if bar.volume > 0 and (kept is None or bar.ts >= kept.ts):
+                    self._late_trade[bar.symbol] = bar  # same minute: the later version
                 log.warning("feed.late_bar", symbol=bar.symbol, ts=bar.ts.isoformat())
             else:
                 new = await self._accept(bar, announce=False)
