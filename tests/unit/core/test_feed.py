@@ -1203,14 +1203,17 @@ async def test_an_older_late_bar_does_not_displace_a_newer_trade(
     assert feed.last_trade(BTC) == (104.0, T0 + 5 * M)
 
 
-async def test_a_late_correction_of_the_same_minute_wins(
+async def test_the_verified_bar_wins_a_same_minute_tie_with_a_late_bar(
     sessions: async_sessionmaker[AsyncSession], bus: EventBus
 ) -> None:
+    """REST is authoritative for a verified minute; the stream sends `bars`, not
+    `updatedBars`, so a late stream bar of that minute is no newer correction."""
     feed = await late_feed(sessions, bus, [vbar(3, 100, 1)])
-    await feed.on_bar(vbar(3, 101, 1))  # same minute as the verified bar, as now stored
-    assert feed.last_trade(BTC) == (101.0, T0 + 4 * M)
-    await feed.on_bar(vbar(4, 104, 1))
-    await feed.on_bar(vbar(4, 105, 1))  # a later version of the late 12:04
+    await feed.on_bar(vbar(3, 101, 1))  # same minute as the verified bar
+    assert feed.last_trade(BTC) == (100.0, T0 + 4 * M)
+    await feed.on_bar(vbar(4, 104, 1))  # a newer minute still wins
+    assert feed.last_trade(BTC) == (104.0, T0 + 5 * M)
+    await feed.on_bar(vbar(4, 105, 1))  # a repeat of the late 12:04: the last one kept
     assert feed.last_trade(BTC) == (105.0, T0 + 5 * M)
 
 

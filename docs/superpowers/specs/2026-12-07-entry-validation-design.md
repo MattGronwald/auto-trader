@@ -131,8 +131,9 @@ pricing (5.10) use it instead of `last_price`. **(builder call:** the method nam
 *(2026-12-09, Codex review of PR #54: the candidates also include the newest traded stream bar that
 arrived after its window was finalised. Such a bar is persisted but reaches neither the pending bars
 nor the history, so `last_trade` returned an older bar with an age that could still pass. The feed
-now keeps it per symbol for `last_trade` only; signals are unchanged. For the same minute the late
-version wins over the verified one, as it is the one stored. `last_price` keeps the gap.)*
+now keeps it per symbol for `last_trade` only; signals are unchanged. For the same minute the
+REST-verified bar wins: REST is authoritative within verification, and the stream sends `bars`, not
+`updatedBars`, so a same-minute late bar is no newer correction. `last_price` keeps the gap.)*
 
 Why traded bars only (Codex review of PR #52, owner go): Alpaca sends bars with no trades (`n: 0`,
 `docs/alpaca-notes.md`), and the feed accepts them (`test_zero_volume_bar_is_accepted`). Taking the

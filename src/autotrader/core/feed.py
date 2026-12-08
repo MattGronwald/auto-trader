@@ -226,16 +226,17 @@ class MarketFeed:
     def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
         """Close and end time (`ts + 1 min`) of the newest 1m bar with volume > 0, pending,
         verified or late (stream bar after its window was finalised); None if there is
-        none. An empty (volume 0) bar carries no trade. For the same minute the late
-        version wins over the verified one, as it is also the one stored."""
+        none. An empty (volume 0) bar carries no trade. For the same minute the verified
+        bar wins over a late one: REST is authoritative for a verified minute."""
         candidates = [b for b in self._pending.get(symbol, {}).values() if b.volume > 0]
-        late = self._late_trade.get(symbol)
-        if late is not None:
-            candidates.append(late)  # before history: `max` keeps the first of a tie
         for b in reversed(self._history.get((symbol, "1m"), ())):
             if b.volume > 0:
                 candidates.append(b)
                 break
+        late = self._late_trade.get(symbol)
+        if late is not None:
+            # Deliberately after the verified bar: `max` keeps the first of a tie.
+            candidates.append(late)
         if not candidates:
             return None
         newest = max(candidates, key=lambda b: b.ts)
