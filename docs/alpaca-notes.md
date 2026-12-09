@@ -241,7 +241,7 @@ Alpaca class blocks positions reads until it is listed); a position symbol must 
 | `filled` | `filled` |
 | `canceled`, `expired` | `canceled` (`expired` documented, not observed) |
 | `rejected` | `rejected` |
-| anything else (`held`, `suspended`, `replaced`, `done_for_day`, ...) | `UnknownOrderStatus` → incident `unknown_status` |
+| anything else (`held`, `suspended`, `replaced`, `done_for_day`, ...) | `UnknownOrderStatus`; the resolver's incident `unknown_status` at the bound, unless a later read clears it (SPEC §4.6) |
 
 A negative `filled_qty`, or `filled`/`partially_filled` without a positive one, contradicts itself
 and fails the read (a `BrokerError`, the row stays unsettled), not a fill of nothing.
