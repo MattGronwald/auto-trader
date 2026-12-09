@@ -773,7 +773,7 @@ class RiskEngine:
             )
             incidents[row.id] = reason
             # D20.5: the incident itself blocks only its own symbol (after a restart the
-            # skipped cash check still blocks every symbol, PLAN D20 note 2026-11-11)
+            # skipped cash check still blocks every symbol, PLAN D20 (5))
             if kind == "b":
                 failed.remove(row.id)
         # Shortfalls past their bound (spec 6.1). The ledger's guard wants the journal status
