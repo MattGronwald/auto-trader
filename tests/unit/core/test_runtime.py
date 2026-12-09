@@ -1299,7 +1299,8 @@ async def test_sync_step_logs_a_failure_and_never_raises() -> None:
 class QuotingSource(StreamingSource):
     """Delivers a quote per scripted symbol (bid, ask = bid + 0.01) at stream start, then the
     two live bars (at the symbol's bid, else 1) and idles. The bars are stamped with the minute
-    that just closed (its end is not ahead of the clock, D25), from `clock` (default wall time).
+    that just closed (its end is not ahead of the clock, D25), from `stamp_clock` (default: wall
+    time).
     `fail_history` makes the backfill raise (a market-data REST outage); `warm` returns three
     hours of 1m bars around 100 with a range, so the 5m ATR exists. `streamed` is set once
     `stream()` is entered."""
@@ -1310,12 +1311,12 @@ class QuotingSource(StreamingSource):
         *,
         fail_history: bool = False,
         warm: bool = False,
-        clock: Callable[[], datetime] | None = None,
+        stamp_clock: Callable[[], datetime] | None = None,
         forming: bool = False,
     ) -> None:
         super().__init__()
         self.forming = forming
-        self.clock = clock or (lambda: datetime.now(UTC))
+        self.stamp_clock = stamp_clock or (lambda: datetime.now(UTC))
         self.bids = bids or {}
         self.fail_history = fail_history
         self.warm = warm
@@ -1357,7 +1358,7 @@ class QuotingSource(StreamingSource):
         self, on_bar: Callable[[Bar], Awaitable[None]], on_quote: Callable[[Quote], Awaitable[None]]
     ) -> None:
         self.streamed = True
-        now = self.clock()
+        now = self.stamp_clock()
         for symbol, bid in self.bids.items():
             await on_quote(Quote(symbol=symbol, ts=now, bid=bid, ask=bid + 0.01))
         # The minute that just closed, as a live 1m bar arrives: its end (the last trade's
@@ -1839,7 +1840,7 @@ async def test_backfill_failure_disables_admission_and_keeps_exits(
         cfg,
         lock,
         control,
-        source=QuotingSource(fail_history=True, clock=lambda: now, forming=True),
+        source=QuotingSource(fail_history=True, stamp_clock=lambda: now, forming=True),
         connect_broker=sim_connect(sim),
         snapshot_s=0.05,  # readiness would get its chance to open within the test
         sync_s=0.01,

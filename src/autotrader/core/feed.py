@@ -290,7 +290,8 @@ class MarketFeed:
         """Refetch the full G5 window, persist it, warm history. Publishes no events.
 
         The window counts as known for late-bar classification only after all of it
-        loaded; on any failure the late path stays insert-only (see `_on_late_bar`)."""
+        loaded; after a failure, late bars for minutes this run has not finalised stay
+        insert-only and are ignored for `last_trade` (see `_on_late_bar`)."""
         now = self._clock()
         end = bucket_start(now, ONE_MINUTE)  # exclude the still forming minute
         start = end - self._depth
@@ -318,8 +319,9 @@ class MarketFeed:
         for higher in self._resampler.close_until(self._finalized_until + self._grace):
             self._append(higher)
         # Only now does the history speak for [start, ...): a failed backfill (the runtime
-        # logs it and keeps streaming) leaves older late bars insert-only, so they can't
-        # overwrite a finalised DB row of a previous run or count for `last_trade`.
+        # logs it and keeps streaming) leaves late bars for minutes this run has not
+        # finalised insert-only, so they can't overwrite a finalised DB row of a previous
+        # run or count for `last_trade`.
         self._known_from = start
 
     # --- live input ------------------------------------------------------------------
