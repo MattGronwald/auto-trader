@@ -2,7 +2,7 @@
 
 Only the Risk Engine holds a `Broker` (SPEC §0.1). All money and quantities are
 `Decimal`. Orders are `market` or `limit`: Alpaca crypto has no bracket/OCO orders
-(PLAN G2, confirmed 2026-10-11, docs/alpaca-notes.md), so stops are enforced
+(decisions.md G2, confirmed 2026-10-11, docs/alpaca-notes.md), so stops are enforced
 client-side by the Position Manager.
 """
 

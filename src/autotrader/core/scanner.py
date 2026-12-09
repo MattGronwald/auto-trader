@@ -1,4 +1,4 @@
-"""Signal Scanner (SPEC §4.2, PLAN D13/G14). Deterministic, no LLM.
+"""Signal Scanner (SPEC §4.2, decisions.md D13/G14). Deterministic, no LLM.
 
 On every `BarClosed` of the profile's signal timeframe: compute features for the symbol
 (`core/indicators.py`), evaluate each signal rule, pick the best hit (highest score,

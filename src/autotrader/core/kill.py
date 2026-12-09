@@ -1,4 +1,4 @@
-"""Kill-switch and pause state (SPEC §0.6, §4.11; PLAN G8).
+"""Kill-switch and pause state (SPEC §0.6, §4.11; decisions.md G8).
 
 Two independent kill triggers, either one is enough:
 - the kill file (`control.kill_file`; a bare `touch` works, no DB needed),

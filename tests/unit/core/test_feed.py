@@ -175,7 +175,7 @@ async def bar_count(sessions: async_sessionmaker[AsyncSession]) -> int:
 
 
 def test_backfill_depth_is_lookback_times_largest_timeframe_plus_one_bucket() -> None:
-    # PLAN G5: 50 x 4h ~ 9 days; one extra bucket so the oldest one is complete.
+    # decisions.md G5: 50 x 4h ~ 9 days; one extra bucket so the oldest one is complete.
     assert backfill_depth(["5m", "15m", "1h", "4h"], lookback=50) == timedelta(hours=4 * 51)
 
 

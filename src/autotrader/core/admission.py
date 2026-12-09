@@ -1,4 +1,4 @@
-"""Cycle Runner admission readiness (WP 1.5d-3; spec 2026-11-11 3.2-3.3, PLAN D21).
+"""Cycle Runner admission readiness (WP 1.5d-3; spec 2026-11-11 3.2-3.3, decisions.md D21).
 
 `AdmissionReadiness.ready()` says when the runner may open admission: (a) admission is not
 disabled (static: the broker can place orders, the backfill and `recover()` succeeded); (b) the

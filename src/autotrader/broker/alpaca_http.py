@@ -1,5 +1,5 @@
 """Alpaca REST transport, trading and market data (WP 1.6a spec 3.1, 3.2; WP 1.6c-1 spec 4.1;
-PLAN D22 (1), (5), (9)).
+decisions.md D22 (1), (5), (9)).
 
 `_AlpacaClient` holds the send, log and sanitize path both clients share. `AlpacaHttp`
 (trading) has two `httpx.AsyncClient`s: GETs use a keep-alive read client, `POST /orders` and

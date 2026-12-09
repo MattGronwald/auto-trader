@@ -1,4 +1,4 @@
-"""Cycle Runner (SPEC §4.3; PLAN D15; spec 2026-10-11-cycle-runner-design.md).
+"""Cycle Runner (SPEC §4.3; decisions.md D15; spec 2026-10-11-cycle-runner-design.md).
 
 One cycle per delivered `CandidateSignal` (the bus delivers at most once and never
 replays). The `CandidateSignal` handler only admits: freshness, gate, then under the

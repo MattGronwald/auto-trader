@@ -197,7 +197,7 @@ Every trading-API call (orders, account, positions, asset rules) goes through
 every request without a timeout; `TradingClient.__init__` exposes no timeout or retry setting, so
 neither can be changed without writing private attributes. It retries 429 and 504 (including
 POST). A retried `POST /orders` or a hang
-the engine's I/O budget cannot cut off defeats the "not sent" argument (SPEC §4.6, PLAN D22).
+the engine's I/O budget cannot cut off defeats the "not sent" argument (SPEC §4.6, decisions.md D22).
 Its sync calls also needed `to_thread`, which cannot be cancelled once running. Our transport
 has fixed timeouts, no retries, and no threads other than its own bounded DNS-lookup threads
 (below).
@@ -381,7 +381,7 @@ that, the trading path (exits included) does not depend on asyncio's default exe
   The peak is 13:00–16:00 UTC (US open overlapping Europe), the low 20:00–23:00 UTC. Weekends are roughly half as dense. BTC is fine on weekdays; ETH stays thin even at peak. The two-day figures above include a weekend, so they understate weekday quality.
 - **Quotes only arrive on book changes.** In a 65 s live probe: BTC 0–4 quotes, ETH 5, SOL 0.
 - **Consequences:**
-  - "No data for 60 s" can't tell a broken feed from a quiet market. The feed uses split health instead (PLAN D11).
+  - "No data for 60 s" can't tell a broken feed from a quiet market. The feed uses split health instead (decisions.md D11).
   - **Verify before finalising:** stream bars are only pending until one REST fetch per 5m window (all symbols) confirms the window. Missed minutes are merged in before higher timeframes are built; empty buckets become flat bars (G5).
   - **Strategy concern:** thin volume makes `vol_z`-style signals on this venue suspect. Check in WP 1.7 before relying on ETH/SOL.
 - **Library internals:** the live stream runs via `CryptoDataStream._run_forever()` (private; the public `run()` starts its own loop), and `connected()` reads the private `_running` flag. Re-check both on `alpaca-py` upgrades.
@@ -420,7 +420,7 @@ client (`AlpacaDataHttp` in `broker/alpaca_http.py`); `alpaca-py` is used for th
 - **`CFEE`/`FEE` posting time, paper and live.** Paper posted a `CFEE` per leg (re-query 2026-10-14), but when a record first becomes visible is unverified. Check live behaviour on the first live fills (Phase 5).
 - **Unexplained paper cash change of -19.84 USD** between the 2026-10-12 18:03Z and 2026-10-14 16:37Z snapshots, with the activities reconciling the earlier balance (re-query section). Re-check, and ask Alpaca if it persists.
 - **`until`'s inclusivity on the `FILL` activities read** (2026-12-05 follow-up probe above): included with `after` set, not in the 2026-12-04 `until`-only sample. Nothing depends on it (the time read's upper bound lies 5 min 10 s after `submitted_at`).
-- **Partly filled, then cancelled IOC orders, and multi-fill buys.** Whether the `FILL` `order_id` filter returns the fills of an order that ended `canceled` after a partial fill, and whether Alpaca rounds a multi-fill buy's coin fee per fill or once per order. Neither occurred in the paper history (fill activities probe above); the design handles both outcomes (the fallback time read, the per-fill ceiling). Both need real orders: 1.6d paper acceptance (PLAN D23 (5)).
+- **Partly filled, then cancelled IOC orders, and multi-fill buys.** Whether the `FILL` `order_id` filter returns the fills of an order that ended `canceled` after a partial fill, and whether Alpaca rounds a multi-fill buy's coin fee per fill or once per order. Neither occurred in the paper history (fill activities probe above); the design handles both outcomes (the fallback time read, the per-fill ceiling). Both need real orders: 1.6d paper acceptance (decisions.md D23 (5)).
 - **Exact cash rounding rule** (truncate vs round) at sizes where the difference exceeds one cent. One $10 sample can't settle it.
 - **Stop-limit behaviour** on crypto (trigger price source, gaps). Paper-test before deciding on a broker-side backup stop (PLAN §4, pre-live).
 - **Order placement beyond the 1.6a probes.** The probes (2026-11-12, one sample per symbol) showed exact-qty sells of the free holding closing cleanly on BTC, ETH and SOL, `qty` echoed unchanged for the entry and exit shapes, a duplicate client id refused with 422 without the existing order, and each order visible to the client-id lookup within 0.3 s. Still open: the `qty_available` mapping under a resting sell, and behaviour beyond one sample per symbol (1.6d paper acceptance).

@@ -1,4 +1,4 @@
-"""WP 1.2 Signal Scanner (SPEC §4.2, PLAN D13/G14)."""
+"""WP 1.2 Signal Scanner (SPEC §4.2, decisions.md D13/G14)."""
 
 import json
 import math

@@ -171,7 +171,7 @@ async def test_upsert_no_bars_is_noop(session: AsyncSession) -> None:
 
 
 async def test_upsert_backfill_sized_batch(session: AsyncSession) -> None:
-    # PR #4 review: 9 days of 1m bars x 3 symbols (PLAN G5 backfill) exceeded SQLite's
+    # PR #4 review: 9 days of 1m bars x 3 symbols (decisions.md G5 backfill) exceeded SQLite's
     # bind-parameter limit in a single INSERT.
     symbols = ("BTC/USD", "ETH/USD", "SOL/USD")
     bars = [bar(i, symbol=s) for s in symbols for i in range(9 * 1440)]

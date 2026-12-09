@@ -1,4 +1,4 @@
-"""Market data feed (SPEC §4.1, PLAN G5/G11/G13, D6/D11).
+"""Market data feed (SPEC §4.1, decisions.md G5/G11/G13, D6/D11).
 
 Persists 1m bars, resamples them to the profile's timeframes, keeps rolling in-memory
 history and announces each closed bar as `BarClosed`.
