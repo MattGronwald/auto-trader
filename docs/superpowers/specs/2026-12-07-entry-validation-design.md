@@ -131,9 +131,14 @@ pricing (5.10) use it instead of `last_price`. **(builder call:** the method nam
 *(2026-12-09, Codex review of PR #54: the candidates also include the newest traded stream bar that
 arrived after its window was finalised. Such a bar is persisted but reaches neither the pending bars
 nor the history, so `last_trade` returned an older bar with an age that could still pass. The feed
-now keeps it per symbol for `last_trade` only; signals are unchanged. For the same minute the
-REST-verified bar wins: REST is authoritative within verification, and the stream sends `bars`, not
-`updatedBars`, so a same-minute late bar is no newer correction. `last_price` keeps the gap.)*
+now keeps, per symbol and minute, the latest late version for `last_trade` only; signals are
+unchanged. A finalised minute (in the 1m history, of any volume) wins over a late bar: REST is
+authoritative within verification, so it is REST's bar where REST answered, and the stream sends
+`bars`, not `updatedBars`, so a same-minute late bar is no newer correction. A late bar counts only
+for a minute the history does not hold; an empty late repeat removes that minute's trade and an
+earlier late trade is the fallback (Codex re-review). The DB follows the same rule: the late path
+fills missing minutes and replaces earlier late versions, never a finalised row; a minute older than
+the in-memory window is only inserted if missing. `last_price` keeps the gap.)*
 
 Why traded bars only (Codex review of PR #52, owner go): Alpaca sends bars with no trades (`n: 0`,
 `docs/alpaca-notes.md`), and the feed accepts them (`test_zero_volume_bar_is_accepted`). Taking the
@@ -356,6 +361,10 @@ Feed (`last_trade`, 5.1):
 - only empty bars (or none) → `None`;
 - the newest traded bar is found in the verified history when it is not the last element, and
   among pending bars.
+- late bars (2026-12-09, Codex review and re-review of PR #54): a late traded bar for a minute the
+  history does not hold counts, with its timestamp; a finalised minute (even empty) wins and keeps
+  its DB row; an empty late repeat falls back to the earlier late trade; a late bar older than the
+  in-memory window only fills a missing DB row; late minutes are pruned and capped.
 
 Broker:
 - Alpaca `get_account` parses `non_marginable_buying_power`; a missing, malformed or negative value

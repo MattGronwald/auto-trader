@@ -15,6 +15,7 @@ from autotrader.core.bus import EventBus
 from autotrader.core.feed import (
     BACKFILL_DEADLINE_S,
     HISTORY_DEADLINE_S,
+    LATE_MINUTES_CAP,
     BarClosed,
     FeedConnected,
     FeedDisconnected,
@@ -1203,18 +1204,24 @@ async def test_an_older_late_bar_does_not_displace_a_newer_trade(
     assert feed.last_trade(BTC) == (104.0, T0 + 5 * M)
 
 
-async def test_the_verified_bar_wins_a_same_minute_tie_with_a_late_bar(
+async def test_the_finalised_bar_wins_a_same_minute_tie_with_a_late_bar(
     sessions: async_sessionmaker[AsyncSession], bus: EventBus
 ) -> None:
-    """REST is authoritative for a verified minute; the stream sends `bars`, not
-    `updatedBars`, so a late stream bar of that minute is no newer correction."""
+    """A finalised minute wins (REST is authoritative within verification); the stream
+    sends `bars`, not `updatedBars`, so a late stream bar of that minute is no newer
+    correction."""
     feed = await late_feed(sessions, bus, [vbar(3, 100, 1)])
-    await feed.on_bar(vbar(3, 101, 1))  # same minute as the verified bar
+    with capture_logs() as logs:
+        await feed.on_bar(vbar(3, 101, 1))  # same minute as the finalised bar
+    assert feed.late_bars == 1
+    assert [ln["event"] for ln in logs] == ["feed.late_bar", "feed.late_bar_ignored"]
     assert feed.last_trade(BTC) == (100.0, T0 + 4 * M)
+    assert (await stored_bar(sessions, 3)).close == 100  # the DB keeps the finalised row
     await feed.on_bar(vbar(4, 104, 1))  # a newer minute still wins
     assert feed.last_trade(BTC) == (104.0, T0 + 5 * M)
     await feed.on_bar(vbar(4, 105, 1))  # a repeat of the late 12:04: the last one kept
     assert feed.last_trade(BTC) == (105.0, T0 + 5 * M)
+    assert (await stored_bar(sessions, 4)).close == 105
 
 
 async def test_a_late_empty_bar_changes_no_trade(
@@ -1224,3 +1231,88 @@ async def test_a_late_empty_bar_changes_no_trade(
     await feed.on_bar(vbar(4, 104, 0))
     assert feed.late_bars == 1
     assert feed.last_trade(BTC) == (100.0, T0 + 4 * M)
+    assert (await stored_bar(sessions, 4)).volume == 0  # a missing minute is filled
+
+
+async def stored_bar(sessions: async_sessionmaker[AsyncSession], minute: int) -> Bar:
+    async with sessions() as s:
+        (row,) = await repo.get_bars(
+            s, BTC, "1m", since=T0 + minute * M, until=T0 + (minute + 1) * M
+        )
+    return row
+
+
+async def test_a_finalised_empty_minute_beats_a_late_trade_of_that_minute(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Codex re-review A: the verified empty 12:04 already covers that minute, so the
+    late traded 12:03 is the newest trade."""
+    feed = await late_feed(sessions, bus, [vbar(4, 99, 0)])
+    await feed.on_bar(vbar(3, 103, 1))
+    await feed.on_bar(vbar(4, 104, 1))
+    assert feed.last_trade(BTC) == (103.0, T0 + 4 * M)
+    row = await stored_bar(sessions, 4)
+    assert (row.close, row.volume) == (99, 0)  # the DB keeps the verified empty bar
+
+
+async def test_a_late_empty_repeat_falls_back_to_the_earlier_late_trade(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Codex re-review B: with no finalised bar for 12:03/12:04, an empty repeat of the
+    late 12:04 removes its trade, and the late 12:03 is the newest trade again."""
+    feed = await late_feed(sessions, bus, [])
+    await feed.on_bar(vbar(3, 103, 1))
+    await feed.on_bar(vbar(4, 104, 1))
+    assert feed.last_trade(BTC) == (104.0, T0 + 5 * M)
+    await feed.on_bar(vbar(4, 104, 0))
+    assert feed.last_trade(BTC) == (103.0, T0 + 4 * M)
+    assert (await stored_bar(sessions, 4)).volume == 0  # DB and last_trade agree
+    assert feed.late_bars == 3
+
+
+async def test_a_late_bar_older_than_memory_only_fills_a_missing_db_row(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Older than the in-memory window, a minute can't be classified: never overwrite
+    its DB row, never use it for risk pricing (it can't beat newer data anyway)."""
+    async with sessions() as s:
+        await repo.upsert_bars(s, [vbar(-30 * 60, 90, 1)])  # 30 h back: past backfill
+    feed = await late_feed(sessions, bus, [])
+    await feed.on_bar(vbar(-30 * 60, 95, 0))  # same minute: row kept
+    await feed.on_bar(vbar(-31 * 60, 80, 1))  # missing minute: inserted
+    assert feed.late_bars == 2
+    row = await stored_bar(sessions, -30 * 60)
+    assert (row.close, row.volume) == (90, 1)
+    assert (await stored_bar(sessions, -31 * 60)).close == 80
+    assert feed.last_trade(BTC) is None
+    assert feed.late_minutes(BTC) == 0
+
+
+async def test_late_minutes_are_pruned_once_they_can_never_win(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0 + 5 * M + GRACE)
+    feed = make_feed(FakeSource([vbar(0, 100, 1)]), sessions, bus, clock)
+    await feed.backfill()
+    for minute in (1, 2, 3):
+        await feed.on_bar(vbar(minute, 100 + minute, 1))
+    assert feed.late_minutes(BTC) == 3
+    await feed.on_bar(vbar(2, 102, 0))  # an empty repeat leaves no trade to keep
+    assert feed.late_minutes(BTC) == 2
+    # A finalised traded 12:07 makes every late minute (all before it) unable to win.
+    await feed.on_bar(vbar(7, 107, 1))
+    clock.now = T0 + 10 * M + GRACE
+    await feed.tick()
+    assert feed.late_minutes(BTC) == 0
+    assert feed.last_trade(BTC) == (107.0, T0 + 8 * M)
+
+
+async def test_late_minutes_are_capped_per_symbol(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    feed = await late_feed(sessions, bus, [])
+    n = LATE_MINUTES_CAP + 5
+    for minute in range(-n, 0):  # all late, newest last
+        await feed.on_bar(vbar(minute, 1000 + minute, 1))
+    assert feed.late_minutes(BTC) == LATE_MINUTES_CAP
+    assert feed.last_trade(BTC) == (999.0, T0)
