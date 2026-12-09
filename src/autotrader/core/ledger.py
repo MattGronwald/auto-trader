@@ -5,8 +5,8 @@ The Risk Engine's order sync reads each unsettled order's broker status and exec
 `Ledger.apply_all()` books them here, one `EventBus.publish_tx` unit per order: the fills
 (idempotent by `broker_fill_id`), the order's applied qty, status and settlement, the
 position (open, grow, reduce, close) and, when an entry settles, its cycle (D15: any fill
--> FILLED, a final zero fill -> EXPIRED). Pure journal code: the broker stays with the
-Risk Engine (SPEC 0.1).
+-> FILLED; a final zero fill -> REJECTED without a broker id, else EXPIRED). Pure journal
+code: the broker stays with the Risk Engine (SPEC 0.1).
 
 Status and fills are separate broker reads, so the fills may be ahead of the status: fills
 are applied as seen, and an order settles only on a final status whose `filled_qty`

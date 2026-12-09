@@ -85,6 +85,10 @@ opens, a candidate is dropped with `cycle.dropped`
 toward the scanner's per-symbol hourly limit (`max_candidates_per_symbol_per_hour`), so a symbol
 that signalled often while admission was closed can stay silent for up to an hour after it opens.
 
+`cycle.admission_suspended` (error): a cycle insert's commit was uncertain. Candidates drop with
+`admission suspended: commit uncertain` until a restart, and that cycle row can still appear in
+the journal; restart the core (`recover()` ends it `ERROR`).
+
 ### Admission disabled
 
 These disable admission until the next restart; the exits keep running. Each logs

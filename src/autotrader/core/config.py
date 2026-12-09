@@ -263,7 +263,8 @@ class RiskLimits(_Frozen):
     def _consistent(self) -> Self:
         if self.min_stop_atr >= self.max_stop_atr:
             raise ValueError("min_stop_atr must be below max_stop_atr")
-        # Our own entry allowance must never trip the price-sanity check (D14).
+        # Our own entry allowance alone must not trip the price-sanity check (D14). Rounding
+        # up to the per-asset price step is not covered (unknown at load): keep a step of margin.
         if self.entry_slippage_bps / 100 >= self.max_price_deviation_pct:
             raise ValueError("entry_slippage_bps must stay below max_price_deviation_pct")
         return self
