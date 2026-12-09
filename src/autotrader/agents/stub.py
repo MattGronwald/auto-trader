@@ -1,4 +1,4 @@
-"""Rule-based stand-in for the Decision Maker in Phase 1 (SPEC §12, PLAN D15).
+"""Rule-based stand-in for the Decision Maker in Phase 1 (SPEC §12, decisions.md D15).
 
 Module constants, not profile keys (owner decision, D15): this file is deleted when the
 LLM Decision Maker lands in Phase 2, and the profile hash stays unchanged.

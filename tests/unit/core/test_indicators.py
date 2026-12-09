@@ -1,4 +1,4 @@
-"""WP 1.1 indicators (PLAN D12).
+"""WP 1.1 indicators (decisions.md D12).
 
 Two kinds of checks: hand-computed reference values on tiny windows (n = 2/3, so every
 number below can be re-derived on paper), and hypothesis cross-checks of the vectorised

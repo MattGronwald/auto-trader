@@ -1,5 +1,5 @@
 """Alpaca REST transport, trading and market data (WP 1.6a spec 3.1, 3.2; WP 1.6c-1 spec 4.1;
-PLAN D22 (1), (5), (9)).
+decisions.md D22 (1), (5), (9)).
 
 `_AlpacaClient` holds the send, log and sanitize path both clients share. `AlpacaHttp`
 (trading) has two `httpx.AsyncClient`s: GETs use a keep-alive read client, `POST /orders` and
@@ -36,7 +36,7 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   path template, order id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's
   `message` for a non-2xx whose body carries one.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
-  the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN 1.6 row).
+  the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN §4).
 - Response-derived text is filtered before it reaches a log field or an exception message:
   Alpaca's `message` through `sanitize`, every other value through `_AlpacaClient.diag` (shown
   only if it fully matches the pattern for its kind, then the keys redacted). The request id

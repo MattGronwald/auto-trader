@@ -1,4 +1,4 @@
-"""Safe expression evaluator for config strings (PLAN.md G7).
+"""Safe expression evaluator for config strings (decisions.md G7).
 
 Profile strings such as `signal_rules[].expr`, `score`, `promote_if` and `applies_to` are
 parsed with `ast` and checked against a whitelist when the profile loads. Nothing is ever

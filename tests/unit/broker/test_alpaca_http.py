@@ -121,7 +121,7 @@ def test_the_transport_runs_on_the_versions_the_not_sent_proof_was_verified_on()
         "re-verify the ConnectError/ConnectTimeout/PoolTimeout raise sites (httpcore's anyio "
         "backend, plus our own in alpaca_dns.py and ClosingBackend) and the other "
         "facts in docs/alpaca-notes.md ('Why a connect failure proves \"not sent\"'; "
-        "WP 1.6a spec 3.2, PLAN D22). If one no longer holds, RequestNotSent is unsafe."
+        "WP 1.6a spec 3.2, decisions.md D22). If one no longer holds, RequestNotSent is unsafe."
     )
 
 

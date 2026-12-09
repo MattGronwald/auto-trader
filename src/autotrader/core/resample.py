@@ -1,4 +1,4 @@
-"""1m -> higher timeframes (PLAN G5).
+"""1m -> higher timeframes (decisions.md G5).
 
 Buckets are aligned to the UTC epoch (5m at :00/:05/..., 4h at 00/04/08/... UTC). A bucket
 closes when time passes its end plus `grace` (`close_until`) or when a 1m bar of a later

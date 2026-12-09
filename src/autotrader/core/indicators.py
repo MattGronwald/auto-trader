@@ -1,4 +1,4 @@
-"""Technical indicators for the signal scanner (WP 1.1, definitions in PLAN.md D12).
+"""Technical indicators for the signal scanner (WP 1.1, definitions in decisions.md D12).
 
 `compute_features(bars)` turns one symbol's bars of one timeframe into the feature dict that
 `core/expr.py` evaluates: keys are exactly `SIGNAL_FEATURES`, each value a list aligned with

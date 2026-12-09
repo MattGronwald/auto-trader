@@ -1,6 +1,6 @@
 # auto-trader
 
-Automated, agent-based crypto trading PoC — Alpaca paper trading first. See `SPEC.md` (what) and `PLAN.md` (how / in which order).
+Automated, agent-based crypto trading PoC — Alpaca paper trading first. See `SPEC.md` (what), `PLAN.md` (how / in which order) and `docs/decisions.md` (decision records).
 
 ## Quickstart
 
