@@ -20,7 +20,7 @@ Sources:
   - **sell BTC/USD:** fee in **USD**.
 - "Fees are currently calculated and **posted end of day**". Same-day queries may return nothing. Alpaca says real-time posting is planned.
 - Fees are retrievable only as account **activities** (`activity_type` `CFEE` / `FEE`). The docs don't say whether order or fill objects carry fees.
-- **Paper observation (fee checks 2026-10-11/12, re-query 2026-10-14):** paper posts one `CFEE` per leg. Queries on 2026-10-12 (~32 h after the buy, and right after the sell) returned none; the 2026-10-14 query returned both, dated 2026-10-12. The posting/visibility time is unverified; "posted end of day" is Alpaca's documented claim, not an observed paper rule. Live is unverified.
+- **Paper observation (fee checks 2026-10-11/12, re-query 2026-10-14):** paper posted one `CFEE` for each leg of that round trip (per leg vs per fill is not established; see the fill activities probe). Queries on 2026-10-12 (~32 h after the buy, and right after the sell) returned none; the 2026-10-14 query returned both, dated 2026-10-12. The posting/visibility time is unverified; "posted end of day" is Alpaca's documented claim, not an observed paper rule. Live is unverified.
 
 **Consequences:**
 1. **`SimBroker` mirrors this** (D10): coin-denominated buy fees rounded up to 1e-9, USD sell fees, dust. `FeeSchedule.buy_fee_asset` states the denomination (`AlpacaBroker`: `base`); risk sizing and expectancy use the matching cash-flow equation.
@@ -59,7 +59,7 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 | SOL/USD | 0.009084302 | 0.000000001 | 0.000000001 |
 
 - **The docs' BTC example (`0.0001` / `0.0001` / `1`) is outdated.** Use the API values.
-- `min_order_size` differs per asset and looks like **~1 USD at current prices**. This is inferred, not documented, so it likely moves with price. `AlpacaBroker` caches asset rules for 5 minutes (see "Trading transport"); the $10 buy minimum, not `min_order_size`, decides what is orderable.
+- `min_order_size` differs per asset and looks like **~1 USD at current prices**. This is inferred, not documented, so it likely moves with price. `AlpacaBroker` caches asset rules for 5 minutes (see "Trading transport"); for a buy the $10 minimum dominates (WP 1.6a probes, 2026-11-12, one sample per symbol). `min_order_size` is `AssetRules.min_qty` and still decides dust, check 7's minimum qty and exits.
 - **Notional limits.** No minimum notional is published, but paper refuses a **buy** worth under $10 (403, "cost basis must be >= minimal amount of order 10"), measured at qty × limit price; market sells of about $6 were accepted (WP 1.6a probes, 2026-11-12, one sample per symbol; "Order endpoint probes"). The maximum is $200,000 notional per order, stated on Alpaca's broker-API crypto page ("Trading Limits", https://docs.alpaca.markets/docs/broker/integration/crypto-trading-broker/), not on the trading-API crypto pages. `AlpacaBroker.asset_rules` returns `min_notional = 10` and `max_notional = 200000`, both buy-side at qty × limit price; the Risk Engine rejects an entry outside them (never shrinks), sells and full closes are exempt, and SimBroker applies both to buys only (D25). Re-verify both values on a live account before Phase 5.
 - `price_increment` is mapped into `AssetRules.price_increment` (WP 1.3) and used to round the marketable entry limit up.
 - **The API returns these as strings.** `AlpacaBroker` reads the JSON itself and requires them to be JSON strings, decoded as exact `Decimal`s (see "Trading transport"); the `alpaca-py` models would turn them into floats. `alpaca-py` (with `raw_data=True`) is used for the market-data stream only.
@@ -214,8 +214,8 @@ verification on, no cookies kept.
 **Rate limit and request budget.** Alpaca's trading API allows 200 requests per minute. The 2 s
 order-sync loop and the Position Manager call `asset_rules` per symbol, so uncached, three
 unsettled orders on three symbols already use about 180 of the 200. `AlpacaBroker` caches
-`asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); the $10 buy minimum, not
-`min_order_size`, decides what is orderable, so the cache is safe. 1.6d has to measure the real
+`asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); `min_order_size` (`min_qty`) is about $1
+and moves slowly with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. 1.6d has to measure the real
 request rate before enabling writes (PLAN §4).
 
 **Response values.** Decimals must be plain decimal strings (`-?digits(.digits)?`, the form every

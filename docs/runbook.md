@@ -835,8 +835,8 @@ admission's holdings check keeps failing.
 
 Meaning: the adapter fails the whole read closed rather than hide a holding: a row whose
 `asset_class` is missing or not one of `crypto`, `us_equity`, `us_option`, `crypto_perp`, a crypto
-symbol it cannot map to `BASE/QUOTE` or that is off the config's symbol pattern, or (Fable review
-2 M2) an impossible value (a negative qty, `qty_available` above `qty`, two rows for one symbol).
+symbol it cannot map to `BASE/QUOTE` or that is off the config's symbol pattern, or an impossible
+value (a negative qty, `qty_available` above `qty`, two rows for one symbol).
 No exit can be sent while it lasts; the kill switch and the manual pause still work.
 
 Recovery:
@@ -870,6 +870,8 @@ those coins. It publishes `ExternalHoldingSold` (`order_row_id`, `symbol`, `qty`
 part the symbol's carried coin-fee rounding allowance covered, so `qty = dust_consumed +
 allowance_consumed + external_qty`), logs `positions.external_sold`, and lists the sale in
 `flatten_result.external_sales` (with `allowance_consumed`, "0" for sales booked before WP 1.6b).
+
+A zero-fill external order settles silently (no event, nothing to account for).
 
 Account for it by hand: take the qty and proceeds from `flatten_result.external_sales` or from
 the event, and the cost basis from your own records of the purchase.
