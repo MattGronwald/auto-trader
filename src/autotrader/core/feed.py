@@ -1,8 +1,9 @@
 """Market data feed (SPEC §4.1, decisions.md G5/G11/G13, D6/D11).
 
 Persists 1m bars, resamples them to the profile's timeframes, keeps rolling in-memory
-history and announces each closed bar as `BarClosed` after persisting it (a failed event
-write is not retried: the bar stays persisted without its event).
+history and announces each closed bar as `BarClosed` after persisting it (1m) or appending
+it to history (aggregates, never persisted); a failed event write is not retried: the bar
+stays without its event.
 
 **Verify before finalising.** Alpaca's crypto feed is sparse (minutes without any bar
 are normal), so a missing minute in the stream can't be told apart from a minute
