@@ -209,8 +209,9 @@ class MarketFeed:
         # only (`last_trade`), never history or aggregates, so signals stay unchanged.
         self._late: dict[str, dict[datetime, Bar]] = {s: {} for s in symbols}
         self._finalized_until = bucket_start(clock(), self._window)
-        # Oldest minute the in-memory 1m history speaks for (the backfill start); before
-        # it, a late minute can't be classified as finalised or missing.
+        # Oldest minute the in-memory 1m history speaks for (the backfill start, set only
+        # once a backfill succeeded); before it, a late minute can't be classified as
+        # finalised or missing.
         self._known_from = self._finalized_until
         self._observed: dict[str, datetime] = {}  # latest bar end / quote time per symbol
         self._quotes: dict[str, Quote] = {}
@@ -286,11 +287,13 @@ class MarketFeed:
     # --- startup ---------------------------------------------------------------------
 
     async def backfill(self) -> None:
-        """Refetch the full G5 window, persist it, warm history. Publishes no events."""
+        """Refetch the full G5 window, persist it, warm history. Publishes no events.
+
+        The window counts as known for late-bar classification only after all of it
+        loaded; on any failure the late path stays insert-only (see `_on_late_bar`)."""
         now = self._clock()
         end = bucket_start(now, ONE_MINUTE)  # exclude the still forming minute
         start = end - self._depth
-        self._known_from = start
         # Same rule as tick(): a window is only final once its end + grace has passed.
         self._finalized_until = bucket_start(now - self._grace, self._window)
         fetched = await self._source.history(
@@ -314,6 +317,10 @@ class MarketFeed:
             log.info("feed.backfilled", symbol=symbol, bars=len(stored), since=start.isoformat())
         for higher in self._resampler.close_until(self._finalized_until + self._grace):
             self._append(higher)
+        # Only now does the history speak for [start, ...): a failed backfill (the runtime
+        # logs it and keeps streaming) leaves older late bars insert-only, so they can't
+        # overwrite a finalised DB row of a previous run or count for `last_trade`.
+        self._known_from = start
 
     # --- live input ------------------------------------------------------------------
 

@@ -1288,6 +1288,59 @@ async def test_a_late_bar_older_than_memory_only_fills_a_missing_db_row(
     assert feed.late_minutes(BTC) == 0
 
 
+async def test_a_failed_startup_history_request_keeps_finalised_rows_protected(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Restart whose backfill fails (the runtime logs it and keeps streaming): the
+    window is not known yet, so a late bar must not overwrite a finalised DB row nor
+    count for `last_trade` (Codex review of PR #54)."""
+    clock = Clock(T0 + 5 * M + GRACE)
+    first = make_feed(FakeSource([vbar(4, 99, 0)]), sessions, bus, clock)
+    await first.backfill()  # feed 1 finalised 12:04 as (99, volume 0) in the journal
+    source = FakeSource()
+    source.fail_history = True
+    second = make_feed(source, sessions, bus, clock)  # restart, shared journal
+    with pytest.raises(ConnectionError):
+        await second.backfill()
+    await second.on_bar(vbar(4, 104, 1))  # late 12:04
+    assert second.late_bars == 1
+    row = await stored_bar(sessions, 4)
+    assert (row.close, row.volume) == (99, 0)
+    assert second.last_trade(BTC) is None
+    assert second.late_minutes(BTC) == 0
+
+
+async def test_a_backfill_that_fails_after_the_fetch_keeps_late_bars_insert_only(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The REST fetch and upsert succeeded but the reload of a later symbol fails: the
+    window still counts as unknown (the failing symbol comes first, so BTC's history
+    stays empty)."""
+    eth = "ETH/USD"
+    clock = Clock(T0 + 5 * M + GRACE)
+    first = make_feed(FakeSource([vbar(4, 99, 0)]), sessions, bus, clock)
+    await first.backfill()
+    source = FakeSource([vbar(4, 99, 0)])
+    second = make_feed(source, sessions, bus, clock, symbols=(eth, BTC))
+    real_get_bars = repo.get_bars
+
+    async def get_bars(session: AsyncSession, symbol: str, *args: Any, **kw: Any) -> list[Bar]:
+        if symbol == eth:
+            raise OSError("db down")
+        return await real_get_bars(session, symbol, *args, **kw)
+
+    monkeypatch.setattr(repo, "get_bars", get_bars)
+    with pytest.raises(OSError):
+        await second.backfill()
+    monkeypatch.undo()
+    await second.on_bar(vbar(4, 104, 1))
+    row = await stored_bar(sessions, 4)
+    assert (row.close, row.volume) == (99, 0)
+    assert second.last_trade(BTC) is None
+
+
 async def test_late_minutes_are_pruned_once_they_can_never_win(
     sessions: async_sessionmaker[AsyncSession], bus: EventBus
 ) -> None:

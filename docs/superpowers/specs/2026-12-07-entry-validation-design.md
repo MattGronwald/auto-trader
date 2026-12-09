@@ -138,7 +138,9 @@ authoritative within verification, so it is REST's bar where REST answered, and 
 for a minute the history does not hold; an empty late repeat removes that minute's trade and an
 earlier late trade is the fallback (Codex re-review). The DB follows the same rule: the late path
 fills missing minutes and replaces earlier late versions, never a finalised row; a minute older than
-the in-memory window is only inserted if missing. `last_price` keeps the gap.)*
+the in-memory window is only inserted if missing. That window is known only after a successful
+backfill: after a failed one (the runtime keeps streaming) every late bar is insert-only and ignored
+for `last_trade`, so a restart cannot overwrite finalised rows. `last_price` keeps the gap.)*
 
 Why traded bars only (Codex review of PR #52, owner go): Alpaca sends bars with no trades (`n: 0`,
 `docs/alpaca-notes.md`), and the feed accepts them (`test_zero_volume_bar_is_accepted`). Taking the
@@ -365,6 +367,7 @@ Feed (`last_trade`, 5.1):
   history does not hold counts, with its timestamp; a finalised minute (even empty) wins and keeps
   its DB row; an empty late repeat falls back to the earlier late trade; a late bar older than the
   in-memory window only fills a missing DB row; late minutes are pruned and capped.
+  A failed startup backfill (history request or DB reload) keeps every late bar insert-only.
 
 Broker:
 - Alpaca `get_account` parses `non_marginable_buying_power`; a missing, malformed or negative value
