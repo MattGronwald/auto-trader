@@ -215,7 +215,7 @@ verification on, no cookies kept.
 order-sync loop and the Position Manager call `asset_rules` per symbol, so uncached, three
 unsettled orders on three symbols already use about 180 of the 200. `AlpacaBroker` caches
 `asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); `min_order_size` (`min_qty`) is about $1
-and moves slowly with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. 1.6d has to measure the real
+and likely moves with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. 1.6d has to measure the real
 request rate before enabling writes (PLAN §4).
 
 **Response values.** Decimals must be plain decimal strings (`-?digits(.digits)?`, the form every
