@@ -36,7 +36,7 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   path template, order id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's
   `message` for a non-2xx whose body carries one.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
-  the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN 1.6 row).
+  the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN §4).
 - Response-derived text is filtered before it reaches a log field or an exception message:
   Alpaca's `message` through `sanitize`, every other value through `_AlpacaClient.diag` (shown
   only if it fully matches the pattern for its kind, then the keys redacted). The request id
