@@ -31,6 +31,7 @@ ACCOUNT: dict[str, Any] = {
     "currency": "USD",
     "equity": "100000.55",
     "cash": "99000.10",
+    "non_marginable_buying_power": "99980.04",
     "crypto_tier": 1,
 }
 

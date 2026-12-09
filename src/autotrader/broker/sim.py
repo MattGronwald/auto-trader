@@ -24,6 +24,10 @@ Fill model, driven by `process_bar()`:
   slice too small for its rounded coin fee is rejected. `avg_entry_price` is the fill
   price (Alpaca's convention); cash is exact, never rounded to cents (spec section 3).
 - Spot only: sells can never exceed the position (no shorting).
+- Notional bounds (`AssetRules.min_notional` / `max_notional`, at qty x limit price, market:
+  last price) apply to buys only, as on Alpaca paper; sells, a full close included, face
+  `min_qty` but no notional bound (D25). `Account.buying_power` is cash minus the estimated
+  cost of open buys, floored at 0.
 - A full close is a `submit_order` sell of the full free qty (`Position.qty_available`):
   it may be off the `qty_increment` grid (Alpaca accepted the exact net qty on paper), and a
   remainder below `min_qty` is dust, rejected with `DustRemainder` (spec section 4). Whether
@@ -199,7 +203,11 @@ class SimBroker:
 
     async def get_account(self) -> Account:
         marked = sum((h.qty * self._last_price[s] for s, h in self._holdings.items()), Decimal(0))
-        return Account(equity=self.cash + marked, cash=self.cash)
+        return Account(
+            equity=self.cash + marked,
+            cash=self.cash,
+            buying_power=max(self.cash - self._reserved_cash(), Decimal(0)),
+        )
 
     async def get_positions(self) -> list[Position]:
         return [
@@ -494,9 +502,11 @@ class SimBroker:
         if order.qty < rules.min_qty:
             raise OrderRejected(f"qty {order.qty} below minimum quantity {rules.min_qty}")
         reference = order.limit_price if order.limit_price is not None else last
-        if order.qty * reference < rules.min_notional:
-            raise OrderRejected(f"notional below minimum {rules.min_notional}")
-        if order.side == "buy":
+        if order.side == "buy":  # exits are never held to the notional bounds
+            if order.qty * reference < rules.min_notional:
+                raise OrderRejected(f"notional below minimum {rules.min_notional}")
+            if rules.max_notional is not None and order.qty * reference > rules.max_notional:
+                raise OrderRejected(f"notional above maximum {rules.max_notional}")
             available = self.cash - self._reserved_cash()
             if self._estimated_cost(order, last, order.qty) > available:
                 raise OrderRejected(f"insufficient cash: {available} available")

@@ -86,8 +86,11 @@ async def register_strategy(
 _BAR_BATCH = 1000
 
 
-async def upsert_bars(session: AsyncSession, bars: Sequence[Bar]) -> None:
-    """Insert bars; an existing (symbol, timeframe, ts) is overwritten (backfill fixes)."""
+async def upsert_bars(
+    session: AsyncSession, bars: Sequence[Bar], *, overwrite: bool = True
+) -> None:
+    """Insert bars; an existing (symbol, timeframe, ts) is overwritten (backfill fixes),
+    or kept as it is with `overwrite=False` (only missing rows are filled)."""
     if not bars:
         return
     rows = [
@@ -107,10 +110,14 @@ async def upsert_bars(session: AsyncSession, bars: Sequence[Bar]) -> None:
     insert = pg_insert if dialect == "postgresql" else sqlite_insert
     for i in range(0, len(rows), _BAR_BATCH):
         stmt = insert(BarRow).values(rows[i : i + _BAR_BATCH])
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["symbol", "timeframe", "ts"],
-            set_={c: stmt.excluded[c] for c in ("o", "h", "l", "c", "v")},
-        )
+        keys = ["symbol", "timeframe", "ts"]
+        if overwrite:
+            stmt = stmt.on_conflict_do_update(
+                index_elements=keys,
+                set_={c: stmt.excluded[c] for c in ("o", "h", "l", "c", "v")},
+            )
+        else:
+            stmt = stmt.on_conflict_do_nothing(index_elements=keys)
         await session.execute(stmt)
     await session.commit()  # one transaction for the whole batch
 

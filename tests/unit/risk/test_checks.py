@@ -1,6 +1,8 @@
 """Pure risk checks (spec §4, §5). Base case: entry 100.1 (ask 100 + 10 bps), stop 98
 (d = 2.1), ATR 2, equity 1000 -> qty 2.997 bound by the 30 % position cap."""
 
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_FLOOR
 from decimal import Decimal as D
 from pathlib import Path
 from typing import Any
@@ -12,7 +14,13 @@ from hypothesis import strategies as st
 from autotrader.broker.base import AssetRules, FeeSchedule
 from autotrader.core.config import StrategyProfile, load_profile
 from autotrader.core.kill import ControlStatus
-from autotrader.risk.checks import check_entry, check_exit, entry_limit
+from autotrader.risk.checks import (
+    check_entry,
+    check_exit,
+    entry_limit,
+    last_trade_age_fault,
+    market_age_faults,
+)
 from autotrader.risk.types import (
     EntryIntent,
     ExitRequest,
@@ -27,6 +35,8 @@ PROFILE: StrategyProfile = load_profile(
     Path(__file__).resolve().parents[3] / "strategies" / "fast_momentum_v1.yaml"
 )
 BTC, ETH, SOL = "BTC/USD", "ETH/USD", "SOL/USD"
+NOW = datetime(2026, 10, 9, 12, 0, tzinfo=UTC)
+SEC = timedelta(seconds=1)
 RULES = AssetRules(
     min_qty=D("0.0001"),
     qty_increment=D("0.0001"),
@@ -45,10 +55,16 @@ INTENT = EntryIntent(
     size_fraction=D("1"),
 )
 PORTFOLIO = PortfolioState(
-    equity=D("1000"), cash=D("1000"), day_start_equity=D("1000"), hwm=D("1000")
+    equity=D("1000"),
+    cash=D("1000"),
+    buying_power=D("1000"),
+    day_start_equity=D("1000"),
+    hwm=D("1000"),
 )
 MARKET = MarketSnapshot(
     last_trade=D("100"),
+    last_trade_ts=NOW,
+    quote_ts=NOW,
     bid=D("99.98"),
     ask=D("100"),
     atr=D("2"),
@@ -68,6 +84,7 @@ def run(
     risk: dict[str, Any] | None = None,
     faults: tuple[str, ...] = (),
     journal_id: str = "0123abcd",
+    now: datetime = NOW,
 ) -> RiskDecision:
     profile = PROFILE.model_copy(update={"risk": PROFILE.risk.model_copy(update=risk or {})})
     return check_entry(
@@ -79,17 +96,23 @@ def run(
         mode_matches=mode_matches,
         faults=faults,
         journal_id=journal_id,
+        now=now,
     )
 
 
 def held(
-    symbol: str, qty: str = "1", value: str | None = "100", available: str | None = None
+    symbol: str,
+    qty: str = "1",
+    value: str | None = "100",
+    available: str | None = None,
+    price_ts: datetime | None = NOW,
 ) -> HeldPosition:
     return HeldPosition(
         symbol=symbol,
         qty=D(qty),
         qty_available=D(qty if available is None else available),
         market_value=None if value is None else D(value),
+        price_ts=price_ts,
         avg_entry_price=D("100"),
         min_qty=D("0.001"),
     )
@@ -362,6 +385,135 @@ def test_unpriced_dust_is_ignored_and_priced_dust_still_counts() -> None:
     assert not d.approved and "exposure" in d.reasons[0]
 
 
+@pytest.mark.parametrize(
+    ("price_ts", "fault"),
+    [
+        (None, "last trade timestamp missing"),
+        (NOW - 121 * SEC, "last trade 121.0 s old > 120 s"),
+        (NOW + 3 * SEC, "last trade timestamp 3.0 s ahead of clock"),
+    ],
+    ids=["missing", "old", "ahead"],
+)
+def test_held_position_age_in_check_8(price_ts: datetime | None, fault: str) -> None:
+    """Spec 5.10: a held mark failing the last-trade age rule is unpriced at check 8."""
+    d = run(portfolio={"positions": (held(ETH, price_ts=price_ts),)})
+    assert not d.approved
+    assert d.reasons == (f"held position {ETH} has no current price ({fault})",)
+    # As dust it is ignored and not counted: 300.01 counted would breach the exposure limit.
+    dust = held(ETH, qty="0.0005", value="300.01", price_ts=price_ts)
+    assert run(portfolio={"positions": (dust,)}).approved
+
+
+def test_last_trade_age_fault_is_the_held_mark_rule() -> None:
+    assert last_trade_age_fault(NOW - 120 * SEC, NOW, PROFILE.risk) is None
+    assert last_trade_age_fault(NOW + 2 * SEC, NOW, PROFILE.risk) is None
+    assert last_trade_age_fault(None, NOW, PROFILE.risk) == "last trade timestamp missing"
+
+
+# --- D25: price age, buying power, notional bounds -------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("market", "reason"),
+    [
+        ({"quote_ts": None}, "quote timestamp missing"),
+        ({"quote_ts": NOW - timedelta(seconds=60.1)}, "quote 60.1 s old > 60 s"),
+        ({"quote_ts": NOW - 60 * SEC}, None),  # exactly at the bound passes
+        ({"quote_ts": NOW + timedelta(seconds=2.5)}, "quote timestamp 2.5 s ahead of clock"),
+        ({"quote_ts": NOW + 2 * SEC}, None),  # within the skew tolerance
+        ({"last_trade_ts": None}, "last trade timestamp missing"),
+        ({"last_trade_ts": NOW - timedelta(seconds=120.1)}, "last trade 120.1 s old > 120 s"),
+        ({"last_trade_ts": NOW - 120 * SEC}, None),
+        (
+            {"last_trade_ts": NOW + timedelta(seconds=2.5)},
+            "last trade timestamp 2.5 s ahead of clock",
+        ),
+        ({"last_trade_ts": NOW + 2 * SEC}, None),
+        # Just past a strict bound: the shown age is rounded up, never down onto the bound.
+        ({"quote_ts": NOW - timedelta(seconds=60.01)}, "quote 60.1 s old > 60 s"),
+        ({"last_trade_ts": NOW - timedelta(seconds=120.01)}, "last trade 120.1 s old > 120 s"),
+        ({"quote_ts": NOW - timedelta(microseconds=60_000_001)}, "quote 60.1 s old > 60 s"),
+        ({"quote_ts": NOW + timedelta(seconds=2.01)}, "quote timestamp 2.1 s ahead of clock"),
+        (
+            {"last_trade_ts": NOW + timedelta(microseconds=2_000_001)},
+            "last trade timestamp 2.1 s ahead of clock",
+        ),
+        # Exact tenths render unchanged (no float artefact rounds them up a tenth).
+        ({"quote_ts": NOW - timedelta(seconds=61)}, "quote 61.0 s old > 60 s"),
+        ({"quote_ts": NOW - timedelta(seconds=60.3)}, "quote 60.3 s old > 60 s"),
+        ({"last_trade_ts": NOW - timedelta(seconds=120.7)}, "last trade 120.7 s old > 120 s"),
+        ({"quote_ts": NOW + timedelta(seconds=2.3)}, "quote timestamp 2.3 s ahead of clock"),
+    ],
+)
+def test_age_faults(market: dict[str, Any], reason: str | None) -> None:
+    d = run(market=market)
+    if reason is None:
+        assert d.approved, d.reasons
+    else:
+        assert not d.approved and d.reasons == (reason,)
+        assert d.pause is None
+
+
+def test_market_age_faults_lists_the_quote_first() -> None:
+    market = MARKET.model_copy(update={"quote_ts": None, "last_trade_ts": NOW - 200 * SEC})
+    assert market_age_faults(market, NOW, PROFILE.risk) == (
+        "quote timestamp missing",
+        "last trade 200.0 s old > 120 s",
+    )
+    assert market_age_faults(MARKET, NOW, PROFILE.risk) == ()
+
+
+def test_age_is_checked_before_the_book() -> None:
+    d = run(market={"quote_ts": NOW - 61 * SEC, "bid": D("100.01")})  # also crossed
+    assert d.reasons == ("quote 61.0 s old > 60 s",)
+
+
+def test_stale_flag_still_rejects_with_fresh_timestamps() -> None:
+    assert run(market={"stale": True}).reasons == ("symbol stale",)
+
+
+def test_buying_power_none_rejects_before_sizing() -> None:
+    d = run(portfolio={"buying_power": None})
+    assert not d.approved and d.reasons == ("buying power unavailable",)
+    assert d.qty is None and d.pause is None
+
+
+CASH_CAPPED = (D(200) / (D("100.1") * D("1.0025"))).quantize(D("0.0001"), rounding=ROUND_FLOOR)
+
+
+def test_buying_power_below_cash_bounds_the_cash_cap() -> None:
+    d = run(portfolio={"buying_power": D("200")})  # cash 1000
+    assert d.approved, d.reasons
+    assert d.adjusted["bound_by"] == "cash" and d.qty == CASH_CAPPED
+
+
+def test_cash_below_buying_power_bounds_it() -> None:
+    d = run(portfolio={"cash": D("200"), "buying_power": D("1000")})
+    assert d.approved, d.reasons
+    assert d.adjusted["bound_by"] == "cash" and d.qty == CASH_CAPPED
+
+
+def test_min_notional_boundary() -> None:
+    # Entry 100.00 (no slippage), position cap 3.0: 0.03334 x 3 -> 0.1000 x 100 = 10 exactly.
+    rules = {"rules": RULES.model_copy(update={"min_notional": D("10")})}
+    flat = {"entry_slippage_bps": D(0)}
+    d = run(intent={"size_fraction": D("0.03334")}, market=rules, risk=flat)
+    assert d.approved, d.reasons
+    assert d.qty == D("0.1000") and d.qty * D("100.00") == D("10")
+    d = run(intent={"size_fraction": D("0.03333")}, market=rules, risk=flat)
+    assert d.reasons == ("size 0.0999 below broker minimum",)
+
+
+def test_max_notional_rejects_not_shrinks() -> None:
+    # Base case: 2.997 x 100.10 = 299.9997.
+    at_bound = {"rules": RULES.model_copy(update={"max_notional": D("299.9997")})}
+    assert run(market=at_bound).approved
+    below = {"rules": RULES.model_copy(update={"max_notional": D("299")})}
+    d = run(market=below)
+    assert not d.approved and d.qty is None
+    assert d.reasons == ("notional 300.00 above broker maximum 299",)
+
+
 def test_exit_does_not_need_a_price() -> None:
     d = check_exit(
         ExitRequest(symbol=BTC, reason="stale"), [held(BTC, value=None)], mode_matches=True
@@ -421,6 +573,8 @@ def test_sizing_invariants() -> None:
     @given(
         equity=money,
         cash_share=st.decimals(min_value=D("0"), max_value=D("1"), places=3),
+        bp_share=st.decimals(min_value=D("0"), max_value=D("1"), places=3),
+        max_notional=st.none() | st.decimals(min_value=D("1"), max_value=D("1000000"), places=2),
         ask=st.decimals(min_value=D("10"), max_value=D("100000"), places=2),
         stop_atr=st.decimals(min_value=D("0.8"), max_value=D("3"), places=2),
         reward=st.decimals(min_value=D("1.5"), max_value=D("10"), places=2),
@@ -431,6 +585,8 @@ def test_sizing_invariants() -> None:
     def check(
         equity: D,
         cash_share: D,
+        bp_share: D,
+        max_notional: D | None,
         ask: D,
         stop_atr: D,
         reward: D,
@@ -445,7 +601,7 @@ def test_sizing_invariants() -> None:
             return
         distance = entry - stop
         tp = entry + reward * distance
-        cash = equity * cash_share
+        cash, buying_power = equity * cash_share, equity * bp_share
         d = run(
             intent={
                 "stop": stop,
@@ -453,8 +609,15 @@ def test_sizing_invariants() -> None:
                 "confidence": confidence,
                 "size_fraction": fraction,
             },
-            portfolio={"equity": equity, "cash": cash, "day_start_equity": equity, "hwm": equity},
+            portfolio={
+                "equity": equity,
+                "cash": cash,
+                "buying_power": buying_power,
+                "day_start_equity": equity,
+                "hwm": equity,
+            },
             market={
+                "rules": RULES.model_copy(update={"max_notional": max_notional}),
                 "bid": ask - D("0.01"),
                 "ask": ask,
                 "last_trade": ask,
@@ -483,7 +646,9 @@ def test_sizing_invariants() -> None:
         assert D(0) < net_loss <= budget + tiny
         assert D(d.adjusted["est_net_stop_loss"]) == net_loss
         assert qty * entry <= PROFILE.risk.max_position_pct / 100 * equity + tiny
-        assert qty * entry * (1 + taker) <= cash + tiny
+        assert qty * entry * (1 + taker) <= min(cash, buying_power) + tiny
+        if max_notional is not None:
+            assert qty * entry <= max_notional
         assert stop < entry < tp
         assert D(d.adjusted["expected_value"]) > 0
 

@@ -143,6 +143,18 @@ async def test_upsert_bars_inserts_and_overwrites(session: AsyncSession) -> None
     assert rows[1].close == 105.0
 
 
+async def test_upsert_bars_without_overwrite_only_fills_missing_rows(
+    session: AsyncSession,
+) -> None:
+    await repo.upsert_bars(session, [bar(0)])
+    # The feed's late path for a minute it cannot classify: never replace a stored row.
+    await repo.upsert_bars(session, [bar(0, close=105.0), bar(1, close=106.0)], overwrite=False)
+
+    rows = await repo.get_bars(session, "BTC/USD", "1m", since=T0)
+
+    assert [b.close for b in rows] == [bar(0).close, 106.0]
+
+
 async def test_get_bars_filters_symbol_and_window(session: AsyncSession) -> None:
     await repo.upsert_bars(session, [bar(i) for i in range(5)] + [bar(0, symbol="ETH/USD")])
 

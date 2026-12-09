@@ -252,6 +252,10 @@ class RiskLimits(_Frozen):
     # D16: adverse slippage assumed on a stop exit when sizing by net loss. Required, no
     # default; finite (pydantic rejects NaN/inf Decimals) and below 100 %.
     exit_slippage_bps: Annotated[Decimal, Field(ge=0, lt=10_000)]
+    # D25: entry freshness bounds in seconds. Required, no default. Strict so YAML `true` is
+    # not coerced to a 1 s bound; finite so an infinite bound cannot switch the check off.
+    max_quote_age_s: Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]
+    max_last_trade_age_s: Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]
     default_win_rate_prior: Annotated[Decimal, Field(gt=0, lt=1)]
     trailing: Trailing
 

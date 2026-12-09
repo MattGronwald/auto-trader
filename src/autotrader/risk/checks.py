@@ -1,10 +1,18 @@
-"""Pure Risk Engine checks (SPEC §4.5, spec 2026-10-11 §4-5). No I/O, no clock.
+"""Pure Risk Engine checks (SPEC §4.5, spec 2026-10-11 §4-5). No I/O; the caller passes
+the clock reading (`now`).
 
 `check_entry` evaluates the checks in order and stops at the first failure; that
 reason is what gets persisted. Order: 1 control and mode, the caller's fault reasons
 (first one wins), 2 market, 3 daily loss (a missing baseline rejects), 4 drawdown,
 5a unsettled sell on the symbol, 5 positions, 6 stop, 7-11 sizing and limits. The
 fault, baseline and unsettled-sell rejections never set a pause.
+Check 2 (D25, spec 2026-12-07 5.2): universe, stale flag, missing quote or last trade,
+then the age rule (`market_age_faults`: quote, then last trade; a missing timestamp, one
+more than `CLOCK_SKEW_TOLERANCE_S` ahead of `now`, or an age above the profile bound
+rejects), then the book. Check 7: buying power unavailable rejects before any sizing; the
+cash cap is `min(cash, buying_power)`; below the broker minimum (qty, buy notional) or
+above the broker's maximum notional rejects, never shrinks. Check 8 treats a holding whose
+mark fails the last-trade age rule as unpriced.
 `check_exit` is reduce-only (G1): it never looks at control state,
 pauses or rate limits, so a stop-out can't be blocked. It sizes from the free qty
 (`qty_available`, held minus open sells), so it never asks to sell what a pending sell
@@ -13,10 +21,11 @@ client ids carry the journal id (`at-{jid}-c{cycle}-e`, `resolve.entry_client_id
 """
 
 from collections.abc import Sequence
+from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from autotrader.broker.base import BrokerOrder, FeeSchedule
-from autotrader.core.config import StrategyProfile
+from autotrader.core.config import RiskLimits, StrategyProfile
 from autotrader.core.kill import ControlStatus
 from autotrader.risk.resolve import entry_client_id
 from autotrader.risk.types import (
@@ -32,6 +41,42 @@ from autotrader.risk.types import (
 _BPS = Decimal(10_000)
 _PCT = Decimal(100)
 WIN_RATE_MARGIN = Decimal("0.10")  # SPEC §4.5 #11: confidence capped at win rate + 10 pp
+# A feed timestamp up to this far ahead of the engine clock counts as age 0 (D25); further
+# ahead rejects. A module constant, not config (spec 2026-12-07 5.2).
+CLOCK_SKEW_TOLERANCE_S = 2.0
+
+
+def _tenths_up(delta: timedelta) -> Decimal:
+    """`delta` in seconds, rounded up to 0.1 s. From integer microseconds, so an exact
+    tenth (61.0 s, 60.3 s) stays exact; both age bounds are strict, so a reason shown
+    with this figure never reads as if it rejected at the bound (60.01 s -> 60.1)."""
+    micros = Decimal(delta // timedelta(microseconds=1)).scaleb(-6)
+    return micros.quantize(Decimal("0.1"), rounding=ROUND_CEILING)
+
+
+def _age_fault(name: str, ts: datetime | None, now: datetime, bound_s: float) -> str | None:
+    if ts is None:
+        return f"{name} timestamp missing"
+    age = (now - ts).total_seconds()
+    if -age > CLOCK_SKEW_TOLERANCE_S:
+        return f"{name} timestamp {_tenths_up(ts - now)} s ahead of clock"
+    if age > bound_s:  # at the bound passes
+        return f"{name} {_tenths_up(now - ts)} s old > {bound_s:g} s"
+    return None
+
+
+def last_trade_age_fault(ts: datetime | None, now: datetime, limits: RiskLimits) -> str | None:
+    """The last-trade age rule alone (check 2, and held marks in check 8)."""
+    return _age_fault("last trade", ts, now, limits.max_last_trade_age_s)
+
+
+def market_age_faults(market: MarketSnapshot, now: datetime, limits: RiskLimits) -> tuple[str, ...]:
+    """Every age fault of the snapshot's prices: the quote's, then the last trade's."""
+    faults = (
+        _age_fault("quote", market.quote_ts, now, limits.max_quote_age_s),
+        last_trade_age_fault(market.last_trade_ts, now, limits),
+    )
+    return tuple(f for f in faults if f is not None)
 
 
 def _reject(reason: str, pause: Pause | None = None) -> RiskDecision:
@@ -70,6 +115,7 @@ def check_entry(
     control: ControlStatus,
     mode_matches: bool,
     journal_id: str,
+    now: datetime,
     faults: tuple[str, ...] = (),
 ) -> RiskDecision:
     limits = profile.risk
@@ -89,6 +135,8 @@ def check_entry(
     bid, ask, last_trade = market.bid, market.ask, market.last_trade
     if bid is None or ask is None or last_trade is None:
         return _reject("no quote or last trade")
+    if age := market_age_faults(market, now, limits):  # before the book (spec 5.2)
+        return _reject(age[0])
     # Second line behind the feed's own filter: never size off a crossed or empty book.
     # A locked book (bid == ask) is a valid price.
     if bid <= 0 or ask <= 0 or last_trade <= 0 or bid > ask:
@@ -132,7 +180,7 @@ def check_entry(
             f"{limits.max_stop_atr} x ATR {market.atr}"
         )
     return _size_and_finish(
-        intent, portfolio, market, profile, entry, distance, last_trade, journal_id
+        intent, portfolio, market, profile, entry, distance, last_trade, journal_id, now
     )
 
 
@@ -145,22 +193,29 @@ def _size_and_finish(
     distance: Decimal,
     last_trade: Decimal,
     journal_id: str,
+    now: datetime,
 ) -> RiskDecision:
     limits, rules = profile.risk, market.rules
     taker = market.fees.taker_bps / _BPS
     # 7. size (G4 + cash cap, D14). D16: the risk budget bounds the estimated *net* loss
     # at the stop (fees on both legs + exit slippage), not just the price distance.
     # Positive: stop < entry (check 6), 0 <= fee < 100 % (FeeSchedule), 0 <= slip < 100 %.
+    # D25: buying power bounds the cash cap; unknown, it rejects before any cap is computed.
+    if portfolio.buying_power is None:
+        return _reject("buying power unavailable")
     unit_loss = -net_pnl_per_unit(entry, intent.stop, market.fees, limits.exit_slippage_bps)
     caps = {
         "risk": limits.risk_per_trade_pct / _PCT * portfolio.equity / unit_loss,
         "position": limits.max_position_pct / _PCT * portfolio.equity / entry,
-        "cash": portfolio.cash / (entry * (1 + taker)),
+        "cash": min(portfolio.cash, portfolio.buying_power) / (entry * (1 + taker)),
     }
     bound_by = min(caps, key=caps.__getitem__)
     qty = _step(intent.size_fraction * caps[bound_by], rules.qty_increment, ROUND_FLOOR)
+    # Both notional bounds are buy-side, at qty x limit price (Alpaca's rule, D25).
     if qty < rules.min_qty or qty * entry < rules.min_notional:
         return _reject(f"size {qty} below broker minimum")
+    if rules.max_notional is not None and qty * entry > rules.max_notional:  # reject, no shrink
+        return _reject(f"notional {qty * entry:.2f} above broker maximum {rules.max_notional}")
     # A coin buy fee shrinks the held qty; below min_qty a FULLY filled position would be
     # dust (not exitable, frees its slot). Fee rounded up to the qty step: never
     # under-estimated. A small partial IOC fill can still leave dust (the ledger writes it off at
@@ -170,17 +225,19 @@ def _size_and_finish(
         if net < rules.min_qty:
             return _reject(f"net qty {net} after coin fee below broker minimum {rules.min_qty}")
     notional = qty * entry
-    # 8. exposure (reject, never shrink). An unpriced (no or stale feed price) non-dust
-    # holding makes the sum unknowable; cost basis would undercount, so reject. Dust is
-    # ignored when unpriced and counted when priced.
+    # 8. exposure (reject, never shrink). An unpriced non-dust holding (no or stale feed
+    # price, or a mark failing the last-trade age rule at `now`, spec 2026-12-07 5.10) makes
+    # the sum unknowable; cost basis would undercount, so reject. Dust is ignored when
+    # unpriced (an aged mark included) and counted when priced.
+    marks = Decimal(0)
     for pos in portfolio.positions:
-        if pos.market_value is None and not pos.is_dust:
-            return _reject(f"held position {pos.symbol} has no current price")
-    exposure = (
-        sum((p.market_value for p in portfolio.positions if p.market_value is not None), Decimal(0))
-        + sum((o.notional for o in portfolio.open_entries), Decimal(0))
-        + notional
-    )
+        aged = None if pos.market_value is None else last_trade_age_fault(pos.price_ts, now, limits)
+        if pos.market_value is not None and aged is None:
+            marks += pos.market_value
+        elif not pos.is_dust:
+            reason = f"held position {pos.symbol} has no current price"
+            return _reject(reason if aged is None else f"{reason} ({aged})")
+    exposure = marks + sum((o.notional for o in portfolio.open_entries), Decimal(0)) + notional
     if exposure > limits.max_gross_exposure_pct / _PCT * portfolio.equity:
         return _reject(f"exposure {exposure} > {limits.max_gross_exposure_pct} % of equity")
     # 9. order rate (entries only; exits never count)

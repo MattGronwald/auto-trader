@@ -881,6 +881,35 @@ async def test_account_values_are_exact_decimals() -> None:
     await b.aclose()
 
 
+async def test_account_parses_buying_power() -> None:
+    r = account_router()
+    r.add("GET", "/v2/account", 200, ACCOUNT)
+    b = await connect(r)
+    assert (await b.get_account()).buying_power == Decimal("99980.04")
+    await b.aclose()
+
+
+_MISSING = object()
+
+
+@pytest.mark.parametrize("bad", [_MISSING, None, 99980.04, "abc", "1e3", "-1"], ids=repr)
+async def test_bad_buying_power_reads_as_none(bad: object) -> None:
+    raw = {k: v for k, v in ACCOUNT.items() if k != "non_marginable_buying_power"}
+    if bad is not _MISSING:
+        raw["non_marginable_buying_power"] = bad
+    r = account_router(raw)
+    r.add("GET", "/v2/account", 200, raw)
+    b = await connect(r)
+    with capture_logs() as logs:
+        account = await b.get_account()
+    assert account.buying_power is None
+    assert (account.equity, account.cash) == (Decimal("100000.55"), Decimal("99000.10"))
+    (line,) = [x for x in logs if x["event"] == "broker.buying_power_unavailable"]
+    assert "request_id" in line
+    assert "99980.04" not in repr(line) and "abc" not in repr(line)
+    await b.aclose()
+
+
 async def test_fee_schedule_follows_account_crypto_tier() -> None:
     tier1 = await connect(account_router())
     assert tier1.fee_schedule() == FeeSchedule(
@@ -961,7 +990,8 @@ async def test_asset_rules_from_raw_strings() -> None:
     assert rules == AssetRules(
         min_qty=Decimal("0.00001357"),
         qty_increment=Decimal("0.000000001"),
-        min_notional=Decimal(0),  # Alpaca states no minimum notional (only a $200k max)
+        min_notional=Decimal(10),  # probed 2026-11-12: paper refuses buys under $10
+        max_notional=Decimal(200_000),
         price_increment=Decimal("0.000000001"),
     )
     assert r.unrouted == []

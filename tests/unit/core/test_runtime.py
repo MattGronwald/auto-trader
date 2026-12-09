@@ -109,7 +109,9 @@ class StreamingSource:
 
 class FakeBroker:
     async def get_account(self) -> Account:
-        return Account(equity=Decimal("100000"), cash=Decimal("100000"))
+        return Account(
+            equity=Decimal("100000"), cash=Decimal("100000"), buying_power=Decimal("100000")
+        )
 
     async def get_positions(self) -> list[Any]:
         return []
@@ -359,7 +361,7 @@ async def test_stream_death_does_not_also_log_shutdown_failed(
 Stage = Literal["guard", "snapshot", "check"]
 STAGES: tuple[Stage, ...] = ("guard", "snapshot", "check")
 GUARD = CashGuard(generation=(0, 0), unsettled=False)
-ACCOUNT = Account(equity=Decimal("1000"), cash=Decimal("1000"))
+ACCOUNT = Account(equity=Decimal("1000"), cash=Decimal("1000"), buying_power=Decimal("1000"))
 
 
 class FakeStep:
@@ -1296,9 +1298,12 @@ async def test_sync_step_logs_a_failure_and_never_raises() -> None:
 
 class QuotingSource(StreamingSource):
     """Delivers a quote per scripted symbol (bid, ask = bid + 0.01) at stream start, then the
-    two live bars (at the symbol's bid, else 1) and idles. `fail_history` makes the backfill
-    raise (a market-data REST outage); `warm` returns three hours of 1m bars around 100 with a
-    range, so the 5m ATR exists. `streamed` is set once `stream()` is entered."""
+    two live bars (at the symbol's bid, else 1) and idles. The bars are stamped with the minute
+    that just closed (its end is not ahead of the clock, D25), from `stamp_clock` (default: wall
+    time).
+    `fail_history` makes the backfill raise (a market-data REST outage); `warm` returns three
+    hours of 1m bars around 100 with a range, so the 5m ATR exists. `streamed` is set once
+    `stream()` is entered."""
 
     def __init__(
         self,
@@ -1306,8 +1311,12 @@ class QuotingSource(StreamingSource):
         *,
         fail_history: bool = False,
         warm: bool = False,
+        stamp_clock: Callable[[], datetime] | None = None,
+        forming: bool = False,
     ) -> None:
         super().__init__()
+        self.forming = forming
+        self.stamp_clock = stamp_clock or (lambda: datetime.now(UTC))
         self.bids = bids or {}
         self.fail_history = fail_history
         self.warm = warm
@@ -1349,10 +1358,16 @@ class QuotingSource(StreamingSource):
         self, on_bar: Callable[[Bar], Awaitable[None]], on_quote: Callable[[Quote], Awaitable[None]]
     ) -> None:
         self.streamed = True
-        now = datetime.now(UTC)
+        now = self.stamp_clock()
         for symbol, bid in self.bids.items():
             await on_quote(Quote(symbol=symbol, ts=now, bid=bid, ask=bid + 0.01))
-        ts = now.replace(second=0, microsecond=0)
+        # The minute that just closed, as a live 1m bar arrives: its end (the last trade's
+        # timestamp, D25) is not ahead of the clock.
+        # `forming` stamps the current minute instead (it ends up to 1 min ahead of the
+        # clock): never inside an already finalised window, so the feed announces it.
+        ts = now.replace(second=0, microsecond=0) - (
+            timedelta(0) if self.forming else timedelta(minutes=1)
+        )
         for symbol in ("BTC/USD", "ETH/USD"):
             price = self.bids.get(symbol, 1.0)
             await on_bar(
@@ -1770,9 +1785,35 @@ async def _wait_for_settled_sell(cfg: AppConfig) -> None:
             await asyncio.sleep(0.01)
 
 
+def _pin_feed_clock(monkeypatch: pytest.MonkeyPatch, clock: Callable[[], datetime]) -> None:
+    """The core's feed reads `clock` (window finalising, grace, price age), like the source."""
+
+    class ClockedFeed(MarketFeed):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            kw.setdefault("clock", clock)
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(runtime, "MarketFeed", ClockedFeed)
+
+
+# Positions in a 5m window: first second, the grace edge (20 s), end of the first minute,
+# mid-window and the last second. The source's just-closed minute is late (finalised) from
+# 12:00:20 to 12:00:59, which a wall-clock run hit in about 13 % of all seconds; this test
+# needs the live bars announced, so its source stamps the forming minute.
+PINNED_NOWS = [
+    datetime(2026, 12, 9, 12, 0, 1, tzinfo=UTC),
+    datetime(2026, 12, 9, 12, 0, 20, tzinfo=UTC),
+    datetime(2026, 12, 9, 12, 0, 59, tzinfo=UTC),
+    datetime(2026, 12, 9, 12, 2, 30, tzinfo=UTC),
+    datetime(2026, 12, 9, 12, 4, 59, tzinfo=UTC),
+]
+
+
+@pytest.mark.parametrize("now", PINNED_NOWS, ids=lambda d: d.strftime("%H:%M:%S"))
 async def test_backfill_failure_disables_admission_and_keeps_exits(
-    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch, now: datetime
 ) -> None:
+    _pin_feed_clock(monkeypatch, lambda: now)
     sim = make_sim()
     await seed_position(cfg, sim)  # opened 2026-10-19: the time exit is overdue
     cycles = await _count(cfg, m.Cycle)
@@ -1799,7 +1840,7 @@ async def test_backfill_failure_disables_admission_and_keeps_exits(
         cfg,
         lock,
         control,
-        source=QuotingSource(fail_history=True),
+        source=QuotingSource(fail_history=True, stamp_clock=lambda: now, forming=True),
         connect_broker=sim_connect(sim),
         snapshot_s=0.05,  # readiness would get its chance to open within the test
         sync_s=0.01,

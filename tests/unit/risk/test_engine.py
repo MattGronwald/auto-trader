@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_FLOOR
 from decimal import Decimal as D
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar, cast
@@ -97,15 +98,28 @@ class FakeView:
     stale: bool = False
     prices: dict[str, float] = field(default_factory=dict)  # last prices besides BTC
     stale_symbols: frozenset[str] = frozenset()
+    # Pinned timestamps per symbol; an unpinned one is the clock's reading at call time
+    # (fresh), NOW without a clock. `make_engine_` hands the view the engine's clock.
+    quote_ts_by: dict[str, datetime] = field(default_factory=dict)
+    trade_ts_by: dict[str, datetime] = field(default_factory=dict)
+    clock: Callable[[], datetime] | None = None
+
+    def _ts(self, pinned: dict[str, datetime], symbol: str) -> datetime:
+        if symbol in pinned:
+            return pinned[symbol]
+        return NOW if self.clock is None else self.clock()
 
     def history(self, symbol: str, timeframe: str) -> list[Bar]:
         return list(self.bars) if symbol == BTC and timeframe == "5m" else []
 
     def quote(self, symbol: str) -> Quote | None:
-        return self.q if symbol == BTC else None
+        if self.q is None or symbol != BTC:
+            return None
+        return self.q.model_copy(update={"ts": self._ts(self.quote_ts_by, symbol)})
 
-    def last_price(self, symbol: str) -> float | None:
-        return self.last if symbol == BTC else self.prices.get(symbol)
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
+        price = self.last if symbol == BTC else self.prices.get(symbol)
+        return None if price is None else (price, self._ts(self.trade_ts_by, symbol))
 
     def is_stale(self, symbol: str) -> bool:
         return self.stale or symbol in self.stale_symbols
@@ -120,7 +134,7 @@ class BrokenView(FakeView):
     def quote(self, symbol: str) -> Quote | None:
         raise RuntimeError("feed broken")
 
-    def last_price(self, symbol: str) -> float | None:
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None:
         raise RuntimeError("feed broken")
 
     def is_stale(self, symbol: str) -> bool:
@@ -200,17 +214,21 @@ def make_engine_(
     order_visibility_allowance_s: float = 60.0,
     order_resolution_timeout_s: float = 80.0,
 ) -> RiskEngine:
+    clock = clock or Clock(NOW)
+    view = view or FakeView()
+    if view.clock is None:  # unpinned feed timestamps follow the engine clock (fresh)
+        view.clock = clock
     engine = cls(
         broker,
         profile=PROFILE,
         strategy_id=1,
         mode="paper",
         gate=gate,
-        market=view or FakeView(),
+        market=view,
         sessions=sessions,
-        ledger=ledger or Ledger(EventBus(sessions), sessions, clock=clock or Clock(NOW)),
+        ledger=ledger or Ledger(EventBus(sessions), sessions, clock=clock),
         trading_day_tz=tz,
-        clock=clock or Clock(NOW),
+        clock=clock,
         io_timeout_s=io_timeout_s,
         monotonic=time.monotonic if monotonic is None else monotonic,
         order_visibility_allowance_s=order_visibility_allowance_s,
@@ -1215,8 +1233,8 @@ async def test_broker_holdings_raises_on_a_broker_error_and_timeout(
 ETH = "ETH/USD"
 
 
-async def _holding_eth() -> SimBroker:
-    broker = SimBroker(
+async def _holding_eth(cls: type[SimBroker] = SimBroker) -> SimBroker:
+    broker = cls(
         cash=D("1000"),
         fees=FEES,
         slippage_bps=D(0),
@@ -1282,6 +1300,136 @@ async def test_entry_exposure_counts_reserved_qty(
     view = FakeView(prices={ETH: 400.0})  # at its free qty ETH would count 0: entry fits
     result = await make_engine_(broker, sessions, gate, view=view).check(intent(cycle_id))
     assert not result.decision.approved and "exposure" in result.decision.reasons[0]
+
+
+# --- entry price age, buying power (D25, spec 2026-12-07 5.3, 5.5, 5.10) ----------------
+
+
+class SlowAccount(SimBroker):
+    """`get_account` takes 8 s of wall clock; BTC's quote arrives meanwhile, stamped at
+    the new time."""
+
+    clock: Clock | None = None
+    view: FakeView | None = None
+
+    async def get_account(self) -> Account:
+        if self.clock is not None and self.view is not None:
+            self.clock.now += timedelta(seconds=8)
+            self.view.quote_ts_by[BTC] = self.clock.now
+        return await super().get_account()
+
+
+async def test_quote_arriving_during_a_slow_gather_is_not_ahead(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    """Spec 5.3: ages are measured at `snap_wall`, read after the snapshot is built, not
+    at the gather's start (the quote would be 8 s ahead of that)."""
+    broker = _sim(SlowAccount)
+    assert isinstance(broker, SlowAccount)
+    clock, view = Clock(NOW), FakeView()
+    broker.clock, broker.view = clock, view
+    result = await make_engine_(broker, sessions, gate, view=view, clock=clock).check(
+        intent(cycle_id)
+    )
+    assert result.decision.approved, result.decision.reasons
+    assert result.status == "new"
+
+
+class BtcRulesTakeTenSeconds(SimBroker):
+    """Once armed, the entry symbol's `asset_rules` (awaited after the holdings are
+    marked) takes 10 s of wall clock; ETH's (awaited before the mark) takes none.
+    `eth_min_qty` turns the ETH holding into dust."""
+
+    clock: Clock | None = None
+    eth_min_qty: D | None = None
+
+    async def asset_rules(self, symbol: str) -> AssetRules:
+        rules = await super().asset_rules(symbol)
+        if self.clock is not None and symbol == BTC:
+            self.clock.now += timedelta(seconds=10)
+        if self.eth_min_qty is not None and symbol == ETH:
+            rules = rules.model_copy(update={"min_qty": self.eth_min_qty})
+        return rules
+
+
+@pytest.mark.parametrize(
+    ("mark_age_s", "eth_min_qty", "reason"),
+    [
+        (115, None, "last trade 125.0 s old > 120 s"),  # 115 s at marking, 125 s at check 8
+        (105, None, None),  # 115 s at check 8: counted, entry fits
+        (115, D("2"), None),  # dust with the aged mark: ignored
+    ],
+    ids=["ages-past-bound", "fresh", "aged-dust"],
+)
+async def test_held_mark_ages_between_marking_and_check_8(
+    mark_age_s: int,
+    eth_min_qty: D | None,
+    reason: str | None,
+    sessions: async_sessionmaker[AsyncSession],
+    gate: ControlGate,
+    cycle_id: int,
+) -> None:
+    """Spec 5.10: the held mark's age is judged at check 8 (`snap_wall`), not at marking."""
+    broker = await _holding_eth(BtcRulesTakeTenSeconds)
+    assert isinstance(broker, BtcRulesTakeTenSeconds)
+    clock = Clock(NOW)
+    broker.clock, broker.eth_min_qty = clock, eth_min_qty
+    view = FakeView(prices={ETH: 100.0}, trade_ts_by={ETH: NOW - timedelta(seconds=mark_age_s)})
+    result = await make_engine_(broker, sessions, gate, view=view, clock=clock).check(
+        intent(cycle_id)
+    )
+    if reason is None:
+        assert result.decision.approved, result.decision.reasons
+    else:
+        assert result.decision.reasons == (f"held position {ETH} has no current price ({reason})",)
+        assert await orders(sessions) == []
+
+
+class BuyingPowerBroker(SimBroker):
+    """Reports `buying_power` instead of the simulated one (cash unchanged)."""
+
+    buying_power: D | None = None
+
+    async def get_account(self) -> Account:
+        account = await super().get_account()
+        return account.model_copy(update={"buying_power": self.buying_power})
+
+
+async def test_reduced_buying_power_bounds_the_engine_size(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    broker = _sim(BuyingPowerBroker)
+    assert isinstance(broker, BuyingPowerBroker)
+    broker.buying_power = D("200")  # cash stays 1000
+    result = await make_engine_(broker, sessions, gate).check(intent(cycle_id))
+    assert result.decision.approved, result.decision.reasons
+    assert result.decision.adjusted["bound_by"] == "cash"
+    expected = (D(200) / (D("100.1") * D("1.0025"))).quantize(D("0.0001"), rounding=ROUND_FLOOR)
+    assert result.decision.qty == expected
+
+
+async def test_snapshot_survives_unavailable_buying_power(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    broker = _sim(BuyingPowerBroker)  # buying_power None: unavailable
+    engine = make_engine_(broker, sessions, gate)
+    account = await engine.snapshot_equity()
+    assert account.buying_power is None
+    assert [s.ts for s in await snapshots(sessions)][-1] == NOW  # the row is written
+    result = await engine.check(intent(cycle_id))
+    assert result.decision.reasons == ("buying power unavailable",)
+    assert await orders(sessions) == []
+
+
+async def test_fresh_empty_bar_does_not_refresh_last_trade_age(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    """Traded bar 11:57-11:58, then an empty bar 11:59-12:00: `last_trade` gives the traded
+    bar's end (Task 2's rule), so at 12:00:10 the last trade is 130 s old (spec 8)."""
+    clock = Clock(NOW + timedelta(seconds=10))
+    view = FakeView(trade_ts_by={BTC: NOW - timedelta(minutes=2)})  # quote fresh (unpinned)
+    result = await make_engine_(sim, sessions, gate, view=view, clock=clock).check(intent(cycle_id))
+    assert result.decision.reasons == ("last trade 130.0 s old > 120 s",)
 
 
 # --- ambiguous exits: a retry re-reads the position and cannot oversell -----------------
@@ -1433,7 +1581,7 @@ class BudgetEatingGate:
     async def status(self, now: datetime | None = None) -> ControlStatus:
         self.calls += 1
         if self.calls == 2:
-            self.mono.t += 100.0
+            self.mono.t += 10.0  # the whole 10 s budget; the snapshot stays well under 60 s old
         return ControlStatus(killed=False, reasons=())
 
 
@@ -1442,8 +1590,11 @@ async def test_budget_spent_before_submit_is_not_submitted_and_never_reaches_bro
 ) -> None:
     mono = Mono()
     engine = make_engine_(sim, sessions, BudgetEatingGate(mono), io_timeout_s=10, monotonic=mono)
-    result = await engine.check(intent(cycle_id))
+    with capture_logs() as logs:
+        result = await engine.check(intent(cycle_id))
     assert result.decision.approved and result.status == "not_submitted"
+    (not_sub,) = [e for e in logs if e["event"] == "risk.order_not_submitted"]
+    assert not_sub["reason"] == "budget spent"  # `_submit`'s branch, not the age re-check
     (row,) = await orders(sessions)
     assert (row.status, row.broker_order_id) == ("not_submitted", None)
     assert sim._orders == {}  # nothing reached the broker
@@ -2339,6 +2490,56 @@ async def test_unsettled_external_sell_blocks_its_symbol(
     assert allowed.decision.approved and allowed.status == "new"
 
 
+async def test_close_then_reentry_is_blocked_until_both_settle(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    # (a) own close in flight: unsettled sell + still-open position.
+    async with sessions() as s:
+        sell = await repo.insert_order(
+            s,
+            cycle_id=None,
+            client_order_id=None,
+            symbol=BTC,
+            mode="paper",
+            type_="market",
+            side="sell",
+            qty=D("1"),
+            limit_price=None,
+            stop_price=None,
+            tp_price=None,
+            status="pending",
+            now=NOW,
+        )
+        position = m.Position(
+            symbol=BTC,
+            side="long",
+            qty=D("1"),
+            entry_price=D("100"),
+            opened_at=NOW,
+            fees=D(0),
+            dust_consumed=D(0),
+        )
+        s.add(position)
+        await s.commit()
+    engine = make_engine_(sim, sessions, gate)
+    first = await engine.check(intent(cycle_id))
+    assert first.decision.reasons == ("unsettled sell on BTC/USD",)
+    # (b) the sell settled, the position is still open: the journal's open symbol blocks.
+    async with sessions() as s:
+        await s.execute(update(m.Order).where(m.Order.id == sell.id).values(settled_at=NOW))
+        await s.commit()
+    second = await engine.check(intent(await new_cycle(sessions)))
+    assert second.decision.reasons == ("BTC/USD already has a position or open entry order",)
+    # (c) the position closed too: re-entry is approved.
+    async with sessions() as s:
+        await s.execute(
+            update(m.Position).where(m.Position.id == position.id).values(closed_at=NOW)
+        )
+        await s.commit()
+    third = await engine.check(intent(await new_cycle(sessions)))
+    assert third.decision.approved and third.status == "new"
+
+
 class CrossingBroker(SimBroker):
     """`get_account` moves the engine clock to `to` before it returns (a slow read that
     crosses the day boundary)."""
@@ -2692,3 +2893,91 @@ async def test_exit_goes_through_while_entry_submit_is_blocked(
     await _assert_not_submitted(run, case, sessions)
     (sell,) = [o for o in await orders(sessions) if o.side == "sell"]
     assert (sell.symbol, sell.status) == (ETH, "new")
+
+
+# --- pre-submit price age re-check (D25, spec 2026-12-07 5.3) ----------------------------
+
+
+async def _aged_before_submit(
+    sessions: async_sessionmaker[AsyncSession],
+    cycle_id: int,
+    *,
+    quote_age_s: float = 0.0,
+    trade_age_s: float = 0.0,
+    advance_s: float = 6.0,
+    step_back_s: float = 0.0,
+    refresh_quote: bool = False,
+) -> tuple[OrderResult, SimBroker, list[MutableMapping[str, Any]]]:
+    """A healthy entry gather with BTC's feed stamps pinned `*_age_s` before NOW; at the
+    pre-submit gate call the monotonic clock advances `advance_s`, the wall clock steps back
+    `step_back_s`, and the quote's stamp is optionally refreshed to the clock's reading."""
+    broker = await _holding_eth()
+    gate, mono, clock = RecheckGate(), Mono(), Clock(NOW)
+    view = FakeView(
+        prices={ETH: 100.0},
+        quote_ts_by={BTC: NOW - timedelta(seconds=quote_age_s)},
+        trade_ts_by={BTC: NOW - timedelta(seconds=trade_age_s)},
+    )
+    engine = make_engine_(broker, sessions, gate, view=view, clock=clock, monotonic=mono)
+
+    async def age() -> None:
+        mono.t += advance_s
+        clock.now -= timedelta(seconds=step_back_s)
+        if refresh_quote:
+            view.quote_ts_by[BTC] = clock.now
+
+    gate.on_recheck = age
+    with capture_logs() as logs:
+        result = await engine.check(intent(cycle_id))
+    return result, broker, logs
+
+
+async def _assert_aged_not_submitted(
+    result: OrderResult,
+    broker: SimBroker,
+    logs: list[MutableMapping[str, Any]],
+    sessions: async_sessionmaker[AsyncSession],
+    reason: str,
+) -> None:
+    assert result.decision.approved and result.status == "not_submitted"
+    assert [o for o in broker._orders.values() if o.order.symbol == BTC] == []
+    (row,) = [o for o in await orders(sessions) if o.symbol == BTC]
+    assert (row.status, row.broker_order_id) == ("not_submitted", None)
+    (dec,) = [d for d in await decisions(sessions) if d.kind == "entry"]
+    assert dec.approved  # the approved decision stays persisted
+    (late,) = [e for e in logs if e["event"] == "risk.entry_not_submitted"]
+    assert late["reasons"] == [reason]
+
+
+async def test_snapshot_ages_past_the_bound_before_submit(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(sessions, cycle_id, quote_age_s=55)
+    await _assert_aged_not_submitted(result, broker, logs, sessions, "quote 61.0 s old > 60 s")
+
+
+async def test_wall_clock_step_back_does_not_rescue_an_aged_snapshot(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(
+        sessions, cycle_id, quote_age_s=55, step_back_s=30
+    )
+    await _assert_aged_not_submitted(result, broker, logs, sessions, "quote 61.0 s old > 60 s")
+
+
+async def test_fresher_feed_quote_does_not_rescue_an_old_snapshot(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(
+        sessions, cycle_id, quote_age_s=55, refresh_quote=True
+    )
+    await _assert_aged_not_submitted(result, broker, logs, sessions, "quote 61.0 s old > 60 s")
+
+
+async def test_last_trade_ages_past_the_bound_before_submit(
+    sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    result, broker, logs = await _aged_before_submit(sessions, cycle_id, trade_age_s=115)
+    await _assert_aged_not_submitted(
+        result, broker, logs, sessions, "last trade 121.0 s old > 120 s"
+    )

@@ -2,9 +2,9 @@
 
 `check()` gathers state under the entry lock, runs the pure `check_entry`, persists the
 decision, applies a pause side effect on rejection, writes the order row, asks the
-control gate and re-checks engine health right before submitting, then submits. `exit()` is
-reduce-only and ignores kill/pause; it sells the free qty through `submit_order` like an
-entry does. Every order carries a journal-namespaced client
+control gate and re-checks engine health and the sized snapshot's price age right before
+submitting, then submits. `exit()` is reduce-only and ignores kill/pause; it sells the free
+qty through `submit_order` like an entry does. Every order carries a journal-namespaced client
 id (`risk/resolve.py`); an entry fails closed without the journal id, an exit goes out without
 a client id (logged). Any failure while gathering rejects (fail closed).
 
@@ -96,8 +96,11 @@ this process, or one older than `2 x snapshot_interval_s`) and `cash reconciliat
 (`cash_fault`, initially `not yet reconciled`; cleared by `cash_reconciled()`; a sticky fault,
 `CommitUncertain`, holds until restart and is never downgraded). After the pre-submit gate
 re-check, `check()` reads `health_faults()` again, plus `trading day changed` when the engine
-clock's trading day differs from the gather's (spec 2026-11-09 6.1): any of them leaves the
-order row `not_submitted` (`risk.entry_not_submitted`) and nothing is sent. Exits ignore all.
+clock's trading day differs from the gather's (spec 2026-11-09 6.1), plus the price-age faults
+(`market_age_faults`) of the gather's snapshot aged by the monotonic time since its build
+(D25: no re-read of the feed, so a wall-clock step back or a fresher quote cannot rescue it):
+any of them leaves the order row `not_submitted` (`risk.entry_not_submitted`) and nothing
+is sent. Exits ignore all.
 
 Each locked section has ONE budget of `io_timeout_s`, measured from taking its lock and
 shared by its network/gate awaits only (gate.status, get_account, get_positions, each
@@ -151,7 +154,7 @@ from autotrader.core.tradingday import day_start, next_day_start
 from autotrader.core.types import Bar, Quote
 from autotrader.journal import repo
 from autotrader.journal.models import Order
-from autotrader.risk.checks import check_entry, check_exit
+from autotrader.risk.checks import check_entry, check_exit, market_age_faults
 from autotrader.risk.resolve import IncidentReason, exit_client_id, mismatches, owns
 from autotrader.risk.types import (
     FINAL,
@@ -218,12 +221,27 @@ class Accounting(Protocol):
 class RiskMarketView(Protocol):
     def history(self, symbol: str, timeframe: str) -> list[Bar]: ...
     def quote(self, symbol: str) -> Quote | None: ...
-    def last_price(self, symbol: str) -> float | None: ...
+    def last_trade(self, symbol: str) -> tuple[float, datetime] | None: ...
     def is_stale(self, symbol: str) -> bool: ...
 
 
 class Gate(Protocol):
     async def status(self, now: datetime | None = None) -> ControlStatus: ...
+
+
+@dataclass(frozen=True)
+class _Gathered:
+    """What `_gather_entry` read. `snap_wall` / `snap_mono`: the wall and monotonic clocks
+    read right after the market snapshot was built (spec 2026-12-07 5.3); the snapshot's
+    ages are measured at `snap_wall`, not at the gather's start."""
+
+    control: ControlStatus
+    portfolio: PortfolioState
+    market: MarketSnapshot
+    faults: tuple[str, ...]
+    jid: str
+    snap_wall: datetime
+    snap_mono: float
 
 
 @dataclass(frozen=True)
@@ -373,9 +391,7 @@ class RiskEngine:
             deadline = self._monotonic() + self._io_timeout
             now = self._clock()
             try:
-                control, portfolio, market, faults, jid = await self._gather_entry(
-                    intent.symbol, now, deadline
-                )
+                gathered = await self._gather_entry(intent.symbol, now, deadline)
             except Exception as e:  # fail closed: unknown state must not allow an entry
                 log.exception("risk.state_unavailable", symbol=intent.symbol)
                 decision = RiskDecision(
@@ -385,13 +401,14 @@ class RiskEngine:
                 return OrderResult(decision)
             decision = check_entry(
                 intent,
-                portfolio,
-                market,
+                gathered.portfolio,
+                gathered.market,
                 profile=self._profile,
-                control=control,
+                control=gathered.control,
                 mode_matches=self._mode == self._broker.mode(),
-                faults=faults,
-                journal_id=jid,
+                faults=gathered.faults,
+                journal_id=gathered.jid,
+                now=gathered.snap_wall,  # the decision row keeps the gather's `now`
             )
             await self._persist(intent.cycle_id, "entry", decision, now)
             if not decision.approved or decision.order is None:
@@ -440,6 +457,14 @@ class RiskEngine:
                         if day_start(self._clock(), self._tz) != day_start(now, self._tz)
                         else ()
                     ),
+                    # The snapshot's age at its own gather reading plus the monotonic time
+                    # since (a wall-clock step back or a fresher live quote cannot rescue it).
+                    *market_age_faults(
+                        gathered.market,
+                        gathered.snap_wall
+                        + timedelta(seconds=self._monotonic() - gathered.snap_mono),
+                        self._profile.risk,
+                    ),
                 )
                 if late:
                     await self._set_status(row.id, "not_submitted")
@@ -451,9 +476,7 @@ class RiskEngine:
             finally:
                 self._in_flight.difference_update(claimed)
 
-    async def _gather_entry(
-        self, symbol: str, now: datetime, deadline: float
-    ) -> tuple[ControlStatus, PortfolioState, MarketSnapshot, tuple[str, ...], str]:
+    async def _gather_entry(self, symbol: str, now: datetime, deadline: float) -> _Gathered:
         """Only the network/gate awaits are budgeted; a timeout raises out of here and
         `check()` turns it into the persisted `state unavailable` rejection. The health
         faults are read first, before the order sync; the gather runs fully either way."""
@@ -519,6 +542,7 @@ class RiskEngine:
         portfolio = PortfolioState(
             equity=account.equity,
             cash=account.cash,
+            buying_power=account.buying_power,
             day_start_equity=baseline,
             hwm=hwm,
             positions=held,
@@ -552,16 +576,22 @@ class RiskEngine:
             trading_day_tz=self._tz,
         )
         atr = features["atr14"][-1] if features["atr14"] else None
+        trade = self._market.last_trade(symbol)
+        price, trade_ts = trade if trade is not None else (None, None)
         market = MarketSnapshot(
-            last_trade=_dec(self._market.last_price(symbol)),
+            last_trade=_dec(price),
+            last_trade_ts=trade_ts,
             bid=_dec(quote.bid if quote else None),
             ask=_dec(quote.ask if quote else None),
+            quote_ts=quote.ts if quote else None,
             atr=_dec(atr),
             stale=self._market.is_stale(symbol),
             rules=rules,
             fees=fees,
         )
-        return control, portfolio, market, faults, jid
+        # Same synchronous step as the snapshot, no await between (spec 2026-12-07 5.3).
+        snap_wall, snap_mono = self._clock(), self._monotonic()
+        return _Gathered(control, portfolio, market, faults, jid, snap_wall, snap_mono)
 
     async def sync_orders(self) -> SyncResult:
         """Broker view of every unsettled order for the ledger (spec 4.2), then the order
@@ -961,14 +991,17 @@ class RiskEngine:
         return tuple(held)
 
     async def _held_positions(self, deadline: float) -> tuple[HeldPosition, ...]:
-        """Broker positions priced from the feed, for entries and snapshots.
-        `market_value` stays None without a fresh feed price (never the cost basis):
-        check 8 then rejects."""
+        """Broker positions priced from the feed's last trade, for entries and snapshots.
+        `market_value` and `price_ts` (the traded bar's end) are set together; both stay
+        None without a feed price or while the symbol is stale (never the cost basis).
+        No age rule here: check 8 judges the mark's age at the entry decision (spec
+        2026-12-07 5.10); the snapshot path applies none."""
         priced = []
         for p in await self._broker_positions(deadline):
-            price = _dec(self._market.last_price(p.symbol))
+            trade = self._market.last_trade(p.symbol)
+            price, ts = (_dec(trade[0]), trade[1]) if trade is not None else (None, None)
             if price is not None and not self._market.is_stale(p.symbol):
-                p = p.model_copy(update={"market_value": p.qty * price})
+                p = p.model_copy(update={"market_value": p.qty * price, "price_ts": ts})
             priced.append(p)
         return tuple(priced)
 

@@ -42,11 +42,17 @@ class HeldPosition(_Frozen):
     # Free to sell: held minus the remainders of open sells. Exits size from it; a holding
     # whose open sells reserve it all is not dust, the exit is refused instead.
     qty_available: Dec
-    # qty x the feed's last price; None when the feed has no price or the symbol is stale,
-    # and always None for exits, which read the broker only. Entries fail closed (check 8).
+    # qty x the feed's last trade (newest traded 1m bar's close); None when the feed has
+    # none or the symbol is stale, and always None for exits, which read the broker only.
+    # Entries fail closed on a non-dust holding without one (check 8).
     market_value: Dec | None
+    # End of the bar `market_value` came from, set with it (None when unpriced). Check 8
+    # judges its age at the entry decision (D25, spec 2026-12-07 5.10); nothing else does.
+    price_ts: AwareDatetime | None = None
     avg_entry_price: Dec  # cost basis: informational exposure estimate only, never a limit
-    min_qty: Dec  # below it the position is dust: unsellable, ignored by the checks
+    # below it the position is dust: unsellable; check 8 ignores it when unpriced and
+    # counts it when priced
+    min_qty: Dec
 
     @property
     def is_dust(self) -> bool:
@@ -61,6 +67,8 @@ class OpenEntry(_Frozen):
 class PortfolioState(_Frozen):
     equity: Dec
     cash: Dec
+    # What a new buy can spend (D25); None = unavailable, check 7 then rejects.
+    buying_power: Dec | None
     day_start_equity: Dec | None  # None: no trusted baseline; check_entry then rejects
     hwm: Dec
     positions: tuple[HeldPosition, ...] = ()
@@ -73,9 +81,15 @@ class PortfolioState(_Frozen):
 
 
 class MarketSnapshot(_Frozen):
+    """The entry symbol's prices, each with the timestamp of the object it came from
+    (D25): `quote_ts` is the quote's `ts`, `last_trade_ts` the end of the newest traded 1m
+    bar whose close is `last_trade`. None = missing; check 2 rejects."""
+
     last_trade: Dec | None
+    last_trade_ts: AwareDatetime | None
     bid: Dec | None
     ask: Dec | None
+    quote_ts: AwareDatetime | None
     atr: Dec | None
     stale: bool
     rules: AssetRules

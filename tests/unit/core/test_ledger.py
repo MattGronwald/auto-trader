@@ -23,7 +23,6 @@ from autotrader.broker.base import (
     BrokerOrder,
     FeeSchedule,
     Fill,
-    OrderRejected,
 )
 from autotrader.broker.sim import FillPlan, SimBroker
 from autotrader.core.bus import CommitUncertain, DomainEvent, EventBus
@@ -1559,7 +1558,7 @@ async def test_the_cash_tolerance_is_two_cents_per_fill(
         await s.commit()
     expected = D("899.75") - extra_fills * D("0.01")
 
-    broker = Account(equity=D(0), cash=expected - D(off))
+    broker = Account(equity=D(0), cash=expected - D(off), buying_power=None)
     assert await check(ledger, broker) == result
 
 
@@ -1593,6 +1592,14 @@ _trades = st.lists(
 )
 
 
+async def _open(sessions: async_sessionmaker[AsyncSession], symbol: str = BTC) -> bool:
+    async with sessions() as s:
+        found = await s.scalar(
+            select(m.Position.id).where(m.Position.symbol == symbol, m.Position.closed_at.is_(None))
+        )
+    return found is not None
+
+
 async def _replay(url: str, trades: list[tuple[int, str, float, float]], fee_asset: str) -> None:
     engine = make_engine(url)
     sessions = make_sessionmaker(engine)
@@ -1615,10 +1622,13 @@ async def _replay(url: str, trades: list[tuple[int, str, float, float]], fee_ass
             held = await sim.get_positions()
             if not held or held[0].qty < RULES.min_qty:
                 continue  # all dust: nothing to close
-            try:
-                await place(sessions, sim, "close", str(held[0].qty), exit_reason="time")
-            except OrderRejected:
-                break  # below min notional: open but not closable; one trade per symbol
+            if held[0].qty * D(str(price_in)) < RULES.min_notional and not await _open(sessions):
+                # Sells are exempt from min_notional, so a small open position is closed below.
+                # Slivers whose net qty is dust leave no open ledger position (DustLeft), and a
+                # close of their summed dust would book as `sell_without_position` (production
+                # sells it via `PositionManager._sell_external`, external=True): stop there.
+                break
+            await place(sessions, sim, "close", str(held[0].qty), exit_reason="time")
             i += 1
             sim.process_bar(bar(i, price_out))
             await ledger.apply_all(await sync(sessions, sim))
@@ -1652,6 +1662,36 @@ def test_the_ledger_reproduces_broker_cash_and_holdings(
         url = f"sqlite+aiosqlite:///{tmp}/ledger.db"
         upgrade(url)  # sync: Alembic runs its own event loop
         asyncio.run(_replay(url, trades, fee_asset))
+
+
+@pytest.mark.parametrize("fees", [QUOTE, BASE], ids=["quote-fee", "base-fee"])
+async def test_a_small_open_position_closes_below_min_notional(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger, fees: FeeSchedule
+) -> None:
+    """A partial buy leaves a real open position worth less than the buy minimum; its full
+    close (sells are exempt from min_notional) books cash and holdings like the broker."""
+    sim = make_sim(fees)
+    sim.script(BTC, "buy", FillPlan((D("0.25"), "cancel")))
+    await place(sessions, sim, "buy", "0.02")  # 0.005 BTC fill, about 0.50 USD
+    sim.process_bar(bar(1))
+    sim.process_bar(bar(2))  # the scripted cancel
+    await ledger.apply_all(await sync(sessions, sim))
+    held = await sim.get_positions()
+    assert held[0].qty >= RULES.min_qty and held[0].qty * 100 < RULES.min_notional
+    assert await _open(sessions)
+
+    await place(sessions, sim, "close", str(held[0].qty), exit_reason="time")
+    sim.process_bar(bar(3, 101))
+    await ledger.apply_all(await sync(sessions, sim))
+
+    assert await sim.get_positions() == []
+    assert not await _open(sessions)
+    async with sessions() as s:
+        booked = list(await s.scalars(select(m.Fill)))
+        assert await s.get(m.SymbolDust, BTC) is None
+        assert await repo.get_control(s, PAUSED_KEY) is None
+    assert [f.side for f in booked] == ["buy", "sell"]
+    assert D("1000") + sum((_cash_effect(f) for f in booked), D(0)) == sim.cash
 
 
 class FailingRowLedger(Ledger):
