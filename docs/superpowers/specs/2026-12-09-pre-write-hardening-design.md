@@ -3,7 +3,11 @@
 Date: 2026-12-09. Status: approach and decisions approved by the owner in chat (`docs/decisions.md` D28); this
 written spec is in review. Revised 2026-12-09 after a builder check and the Fable review (owner
 go): feed skew tolerance 60 s instead of 2 s (D28 (7)), `unreadable_order` recovery, partial
-positions in `exit()`, unannounced-minute tracking, admission M1 rule, acceptance cases. Choices that D28 does not fix are marked **(builder call)**.
+positions in `exit()`, unannounced-minute tracking, admission M1 rule, acceptance cases. Revised again
+after the Codex review of PR #57 (owner go): a delivery worker for feed events, an exit-side
+effective quote timestamp, the type (b) creation guard for `unreadable_order`, stage-specific
+status evidence, the startup cash gate in the acceptance case, positions reads per step kind
+(kill-only flatten), and the rate estimate in HTTP requests. Choices that D28 does not fix are marked **(builder call)**.
 
 ## 1. Why
 
@@ -71,17 +75,20 @@ Change:
   `FeedDisconnected` stay direct **(builder call:** they are published from `tick` before any
   feed work and carry no history; queue them too if that is simpler).
 - Enqueueing is synchronous (no await), so the queue order is the order in which the feed
-  decided on the events. Draining runs at the start of `tick` (before connection handling, so a
-  reconnect does not reorder) and after each enqueue in `on_bar` / `_finalize_due` /
-  `_check_age` / `_mark_fresh` / `on_quote`, always **after** the feed lock is released (a
-  post-outage backlog never holds up bar handling). A drain takes its own `_drain_lock`, never
-  the feed lock (so `on_quote` never waits out a REST verification of up to 8 s); a drain that
-  finds the lock held returns at once, since the holder loops until the queue is empty or a
-  publish fails, and the next drain (at the latest the next 1 s tick) retries. Two drains never
-  publish the same head event. A drain never raises into `on_bar`, `on_quote` or `tick`
-  (`CancelledError` excepted) **(builder call)**. A failed drain logs `feed.publish_failed` (warning, the event
-  type, symbol and queue length) at most once per 60 s while the queue stays non-empty, and
-  `feed.publish_recovered` once it empties.
+  decided on the events. Delivery is **one independently scheduled worker task** owned by the
+  feed (started and stopped with it, supervised like the other `run core` loops), the only
+  caller of `publish()` for feed events. Producers (`on_bar`, `on_quote`, `tick`,
+  `_finalize_due`, `_check_age`, `_mark_fresh`) only append to the queue and set an
+  `asyncio.Event`; they never await a publish. The reason: alpaca-py's stream reader awaits
+  each handler before it reads the next message (`_consume` → `await self._dispatch`), so a
+  handler that drained the queue and stalled on an event write or a backlog would hold every
+  later quote, and with it the Position Manager's bid; releasing the feed lock does not help.
+  The worker publishes from the head and pops only after `publish()` returned; on a failure it
+  keeps the event and retries after a short back-off (1 s, **builder call**), never raising
+  into anything. It logs `feed.publish_failed` (warning: event type, symbol, queue length) at
+  most once per 60 s while the queue stays non-empty, and `feed.publish_recovered` once it
+  empties. At shutdown the `stream`/`bus.close` steps keep their order; queued events left at the
+  deadline are dropped with a log line (as a restart drops them).
 - `_finalize_due` step 3 first appends the whole closed batch to history (all 1m minutes, then
   every aggregate `add`/`close_until` returned), enqueues their events in today's order, sets
   `_finalized_until = due_end`, then drains. History, resampler and `_finalized_until` advance
@@ -111,6 +118,11 @@ Change:
 The 1m `BarClosed` of a stream bar in `on_bar` keeps its timing (announced when it first
 arrives, before verification); only its delivery goes through the queue.
 
+Acceptance, delivery: with a `publish()` held open (not failing), a later stream quote still
+updates the stored quote and the Position Manager's trusted bid, and the feed tick still runs
+(staleness checks, finalising) before the write is released; the held event and those behind it
+are delivered in order once it is.
+
 Acceptance (PLAN §4): two symbols close the same window and one event write fails (the first
 `publish` of the batch, and separately one in the middle); after the retry both symbols' 1m and
 higher histories hold that window exactly once, both event streams deliver it exactly once, in
@@ -120,7 +132,7 @@ cancellation between commit and enqueue) persists the event twice and delivers i
 accepted (the scanner filters history to `≤ bar_ts` and suppresses an obsolete bar). Also:
 - a failed `on_bar` publish is delivered on the next drain; a failed `SymbolFresh` keeps its
   place ahead of the bars behind it;
-- an `on_quote` enqueue during a tick's drain keeps order and publishes nothing twice;
+- an enqueue while the worker is publishing keeps order and publishes nothing twice;
 - a failed `on_bar` DB write: the minute is written and announced by the finalise tick; a
   failed write in the middle of merge step 1: the minutes accepted before it are announced;
 - the idempotence guard skips a minute already in the 1m history and logs it.
@@ -152,11 +164,19 @@ in verification is dropped alone, as an invalid bar is (§4.1). The rule is on a
 its end: whether Alpaca's latest-bar endpoint can return the minute still forming is not
 recorded, and such a bar must not be refused on every refresh. Price age is clamped:
 `_observe(min(t, now))` for a bar's end and a quote's `ts`, so neither a forming bar nor a quote
-up to 60 s ahead reads fresher than now **(builder call)**.
+up to 60 s ahead reads fresher than now **(builder call)**. That alone does not cover the exit
+path: `PositionManager._trusted_bid` ages the raw `Quote.ts`, so a quote stamped 60 s ahead
+would stay trusted for `stale_alert_s` (60 s) plus its lead after receipt. The feed therefore
+stores each quote with its receipt time, and exit freshness uses the quote's effective
+timestamp `min(Quote.ts, received_at)`: a lagging host keeps a usable bid at once, and the bid
+expires `stale_alert_s` after receipt at the latest. Entry validation (check 2 and the
+pre-submit re-check) keeps the raw `Quote.ts` and its 2 s rule.
 
 Acceptance: per source, a quote and a bar at `now + 60 s` are accepted and beyond it refused;
 the frozen-quote regression (a quote 1 h ahead no longer blocks later quotes); the clamp; a host
-clock 30 s behind keeps quotes, bids and stops working.
+clock 30 s behind keeps quotes, bids and stops working; a quote stamped 60 s ahead, with the
+symbol kept fresh by bars and no newer quote, is a trusted bid at once and no longer one 60 s
+after its receipt.
 
 ## 4. Order reads
 
@@ -188,6 +208,15 @@ Change:
   `UnknownOrderStatus` removes the row (so one malformed answer between not-found reads cannot
   end as `unreadable_order` instead of `not_found`), and it is pruned to unsettled rows like
   `_status_unknown` (`_resolve`).
+- Evidence follows the read stage that produced it. Today `_status_unknown` is cleared only
+  when the whole `_read_order` succeeds (`engine.py` `_read`, the `else` branch), so a row
+  whose direct status now decodes but whose `order_fills` stays malformed keeps an old
+  unmapped-status marker and would end `unknown_status` (which `repair fills-missing` does not
+  take). Change: a `get_order` that decodes clears `_status_unknown` for the row at once, even
+  if the executions read that follows fails; a `MalformedResponse` from `order_fills` then adds
+  the row to `_unreadable`. Likewise a malformed `get_order` does not clear `_status_unknown`
+  (no decoded status), and `unknown_status` keeps its precedence at the bound only while its
+  marker stands.
 - `_decide` at the bound: `unknown_status` first (today), then `unreadable_order` for a row in
   `_unreadable`, then today's outcome. The type (b) rules are unchanged: all entries reject until
   the bound, then only the row's symbol.
@@ -196,12 +225,18 @@ Change:
   incident book (today only `fills_missing` rows book, `ledger.py` `_Deferred`; every other
   incident defers until an operator repair, D20.10), and the booking unit that settles the row
   clears it with `OrderIncidentCleared`, the existing path. `_reread_incidents` re-reads due
-  `unreadable_order` rows every 30 s like `fills_missing` rows. Every place keyed on
-  `fills_missing` must take the new kind (the builder greps for the rest): the ledger's booking
-  exemption (`ledger.py` `_book`, the `_Deferred` guard); in `_read`, the `open_missing` set that
-  decides which incident rows are due and which keep their `_fills_missing_read_at` stamp (left
-  out, an `unreadable_order` row loses its stamp every pass and is re-read every 2 s); the
-  Position Manager comment that only `fills_missing` self-clears; `repair.py` (below).
+  `unreadable_order` rows every 30 s like `fills_missing` rows. The **booking, re-read and
+  clearing** rules are shared with `fills_missing`; **creation is not**. Places that take the
+  new kind (the builder greps for the rest): the ledger's booking exemption (`ledger.py`
+  `_book`, the `_Deferred` guard); in `_read`, the `open_missing` set that decides which incident
+  rows are due and which keep their `_fills_missing_read_at` stamp (left out, an
+  `unreadable_order` row loses its stamp every pass and is re-read every 2 s); the Position
+  Manager comment that only `fills_missing` self-clears; `repair.py` (below). The place that must
+  **not** take it: `Ledger._incident`'s write guard. For `fills_missing` it requires a final
+  journal status and the decision's broker order id; an `unreadable_order` decision is type (b),
+  carries the resolution clock it observed, and its row may still be `new` (malformed reads
+  prevented every status update), so it keeps the type (b) guard (`resolve_since == clock`).
+  Applying the `fills_missing` guard would write no incident at the bound, silently.
   Consequences:
   - a readable re-read of a still-open order books its fills but keeps the incident until the
     row settles (the unsettled row holds its symbol anyway);
@@ -224,7 +259,15 @@ Change:
   `_reread_incidents`, not only `MalformedResponse`).
 
 Acceptance: one test per `MalformedResponse` source (and that an `asset_rules` failure is not
-a candidate); before the bound all entries reject, after it only the row's symbol; a clean
+a candidate); a persistently malformed read of a linked row still `new` produces exactly one
+durable `unreadable_order` incident at the bound, and a decision carrying an outdated resolution
+clock writes none; a direct read that decodes after an unmapped status, followed by malformed
+executions reads, ends `unreadable_order` (repairable for a final sell), not `unknown_status`;
+in a core that has reconciled (cash fault clear), all entries reject before the bound and only the
+row's symbol after it, while after a restart with the same unsettled row the startup cash fault
+stays set (the cash check skips while a row is unsettled, D20 (5)) and admission stays closed for
+every symbol even once the incident is recorded, so the test cannot pass by weakening startup
+reconciliation; a clean
 re-read books and the settling unit clears the incident; re-reads every 30 s, not every pass;
 `OrderNotFound` after a malformed read ends `not_found`; a restart inside the window forgets
 `_unreadable`; `repair fills-missing` on an `unreadable_order` sell row, refused on a buy row.
@@ -327,9 +370,16 @@ Today, with a pending flatten, every 1 s Position Manager step reads `get_positi
 admission opens the holdings check reads it on every 1 s `admission.ready` tick until it passes.
 
 Change:
-- One `sellable_positions()` read per Position Manager step: `_control_phase` passes its read to
-  `_flat_check`; `_flat_check` reads only when the control phase did not get one (no flatten,
-  or the read failed). The flat verdict keeps today's order (fill generation `g1`, then the
+- At most one `sellable_positions()` read per Position Manager step, by step kind:
+  - ordinary step (no kill-flatten, no flatten request): none (exits keep their own read);
+  - kill with `kill.flatten` true and no flatten request: one, in `_control_phase`, for
+    `_sell_external` (it finds broker holdings the journal has no position for; it must stay);
+    no flat check runs (there is no request to complete);
+  - flatten request (with or without a kill): one, in `_control_phase`, shared with
+    `_flat_check`.
+  A failed read is kept as "unavailable" for the rest of the step: no external sale, the flat
+  check reports `holdings: "unavailable"` (never flat), and the next step reads again; there is
+  no second read in the same step. The flat verdict keeps today's order (fill generation `g1`, then the
   holdings read, then the journal reads): when the control phase's read is reused, `_flat_check`'s
   `g1` is read before that read **(builder call)**. A step that sent an external sale cannot read
   flat anyway (its read showed the holding), so moving `g1` earlier only costs a step that would
@@ -340,17 +390,25 @@ Change:
   are immediate. Ticks skipped on an unsettled guard do not count.
 
 Estimate for the PLAN §4 scenario (pending flatten, three unsettled orders, one failing exit,
-one open `fills_missing` row), per minute: 60 (positions, one per step) + 90 (status polls) +
-the failing exit's attempts, each one positions read plus its POST (backoff 1, 2, 4 … capped at
-30 s: about 2 per minute in steady state, up to about 12 in its first minute) + 2
-(`fills_missing` re-read) + 2 (snapshot: account and positions) + cancels of open entries
-(`cancel_open_entries`, only while such rows exist) ≈ 160/min steady state, up to about 180 in
-the failing exit's first minute. That is at the 160/min (80 %) target: the 1.6d-2 measurement
-decides whether slower status polls during a flatten are needed. No queue is added anywhere on
-the entry path.
+one open `fills_missing` row), counted in **trading-API HTTP requests per minute** (the unit of
+Alpaca's 200/min and of the 160/min gate; a "pass" or "read" may be several requests):
+- positions: 60 (one per step);
+- status polls: 90 (one `get_order` per unsettled linked row per 2 s pass);
+- the failing exit: one positions read plus its POST per attempt (backoff 1, 2, 4 … capped at
+  30 s): about 4 in steady state, up to about 24 in its first minute;
+- the `fills_missing` re-read every 30 s: per pass `get_order` + the activities read by order id
+  (≥ 1 page) + the time-window fallback when the first read is short (≥ 1 page): ≥ 6;
+- snapshot: 2 (account, positions); `asset_rules` is cached 5 min (≤ 1 per symbol per 5 min);
+- before admission opens, the throttled holdings check: ≤ 6; cancels of open entries
+  (`cancel_open_entries`) only while such rows exist.
+Total ≈ 162 in steady state, up to about 190 in the failing exit's first minute, before extra
+activity pages. That is at or above the 160/min target: the 1.6d-2 measurement counts individual
+HTTP requests (not passes) and decides whether slower status polls during a flatten are needed.
+No queue is added anywhere on the entry path.
 
-Acceptance: exactly one `get_positions` per Position Manager step with a pending flatten (and
-none without one); `g1` read before the shared read; the holdings throttle (first read after
+Acceptance: `get_positions` calls per Position Manager step, not counting each exit's own sizing
+read: 0 on an ordinary step, 1 on a kill-only flatten step (and an external holding is still
+sold), 1 on a flatten-request step, 1 when that read fails (and the step is not flat); `g1` read before the shared read; the holdings throttle (first read after
 `T_b` and after a reset immediate, then at most every 10 s after a failed or short read).
 
 ## 7. Admission and shutdown (D28 (9))
