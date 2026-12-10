@@ -1,7 +1,7 @@
 # Pre-write hardening design (WP 1.6d-1)
 
 Date: 2026-12-09. Status: approach and decisions approved by the owner in chat (`docs/decisions.md` D28); this
-written spec is in review. Revised 2026-12-09 after a builder check and the Fable review (owner
+written spec merged in PR #57. Revised 2026-12-09 after a builder check and the Fable review (owner
 go): feed skew tolerance 60 s instead of 2 s (D28 (7)), `unreadable_order` recovery, partial
 positions in `exit()`, unannounced-minute tracking, admission M1 rule, acceptance cases. Revised again
 after the Codex review of PR #57 (owner go): a delivery worker for feed events, an exit-side
