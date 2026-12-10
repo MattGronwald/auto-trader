@@ -7,7 +7,9 @@ positions in `exit()`, unannounced-minute tracking, admission M1 rule, acceptanc
 after the Codex review of PR #57 (owner go): a delivery worker for feed events, an exit-side
 effective quote timestamp, the type (b) creation guard for `unreadable_order`, stage-specific
 status evidence, the startup cash gate in the acceptance case, positions reads per step kind
-(kill-only flatten), and the rate estimate in HTTP requests. Choices that D28 does not fix are marked **(builder call)**.
+(kill-only flatten), and the rate estimate in HTTP requests. Codex re-review: connection events
+queued too, shutdown drains the worker after the last producer, a replayed quote keeps its
+first receipt time, first-minute exit count. Choices that D28 does not fix are marked **(builder call)**.
 
 ## 1. Why
 
@@ -67,13 +69,13 @@ announces them again, appends them to the 1m history twice and re-adds them to t
 doubling the volume of a still-open higher bucket.
 
 Change:
-- Every event the feed publishes (`BarClosed`, `SymbolFresh`, `SymbolStale`) goes through one
-  in-memory FIFO queue on the feed (`_outbox`), never straight to the bus. Enqueue, then drain:
-  publish from the head, pop only after `publish()` returned; the first failure stops the
-  drain and leaves that event and everything behind it queued. Order across symbols and event
-  types is kept (a `SymbolFresh` still precedes the bars that follow it). `FeedConnected` /
-  `FeedDisconnected` stay direct **(builder call:** they are published from `tick` before any
-  feed work and carry no history; queue them too if that is simpler).
+- Every event the feed publishes (`BarClosed`, `SymbolFresh`, `SymbolStale`, `FeedConnected`,
+  `FeedDisconnected`) goes through one in-memory FIFO queue on the feed (`_outbox`), never
+  straight to the bus. Order across symbols and event types is kept (a `SymbolFresh` still
+  precedes the bars that follow it; a connection transition keeps its place among the bars).
+  The connection transitions are queued too: `EventBus.publish` holds the bus lock for its whole
+  DB write (`bus.py`), so a `tick` publishing `FeedConnected` directly while the worker is stuck
+  inside a publish would wait on that lock before reaching finalising and the staleness checks.
 - Enqueueing is synchronous (no await), so the queue order is the order in which the feed
   decided on the events. Delivery is **one independently scheduled worker task** owned by the
   feed (started and stopped with it, supervised like the other `run core` loops), the only
@@ -87,8 +89,15 @@ Change:
   keeps the event and retries after a short back-off (1 s, **builder call**), never raising
   into anything. It logs `feed.publish_failed` (warning: event type, symbol, queue length) at
   most once per 60 s while the queue stays non-empty, and `feed.publish_recovered` once it
-  empties. At shutdown the `stream`/`bus.close` steps keep their order; queued events left at the
-  deadline are dropped with a log line (as a restart drops them).
+  empties.
+- Shutdown order (`runtime.py` teardown): the worker is **not** stopped with the supervised
+  loops. Today the teardown runs `source.stop` → `supervisor.stop` → the in-flight `stream`
+  handler → `bus.close`, so a worker stopped with the loops could miss the last `BarClosed` the
+  stream handler enqueues, and the bus would then close cleanly with that event still queued.
+  New order: finish the producers (`source.stop`, the supervised loops including the feed tick,
+  the in-flight stream handler), then a new step drains and stops the worker within the remaining
+  budget, then `bus.close`. Events still queued at the deadline are dropped with
+  `feed.events_dropped` (error, count), as a restart drops them.
 - `_finalize_due` step 3 first appends the whole closed batch to history (all 1m minutes, then
   every aggregate `add`/`close_until` returned), enqueues their events in today's order, sets
   `_finalized_until = due_end`, then drains. History, resampler and `_finalized_until` advance
@@ -114,6 +123,11 @@ Change:
 - Queued events are lost on a restart, as events are today: the backfill rebuilds history but
   announces nothing. The queue is unbounded in code; a DB outage adds about
   `symbols × (1 + timeframes)` events per minute.
+
+Acceptance, worker: a disconnect and reconnect while the worker is blocked inside a publish
+does not delay the tick's finalising or staleness checks, and the transitions are delivered in
+order afterwards; the existing shutdown test with a bar in flight (`test_runtime.py`) also
+checks that the bar's `BarClosed` is delivered before the bus closes.
 
 The 1m `BarClosed` of a stream bar in `on_bar` keeps its timing (announced when it first
 arrives, before verification); only its delivery goes through the queue.
@@ -169,14 +183,18 @@ path: `PositionManager._trusted_bid` ages the raw `Quote.ts`, so a quote stamped
 would stay trusted for `stale_alert_s` (60 s) plus its lead after receipt. The feed therefore
 stores each quote with its receipt time, and exit freshness uses the quote's effective
 timestamp `min(Quote.ts, received_at)`: a lagging host keeps a usable bid at once, and the bid
-expires `stale_alert_s` after receipt at the latest. Entry validation (check 2 and the
+expires `stale_alert_s` after receipt at the latest. `_accept_quote` accepts an equal
+timestamp (e.g. the same book returned again by REST); a quote identical to the stored one
+(same `ts`, bid and ask) keeps the stored first `received_at`, so a replay is not a new
+observation and cannot extend the bid's trust. Entry validation (check 2 and the
 pre-submit re-check) keeps the raw `Quote.ts` and its 2 s rule.
 
 Acceptance: per source, a quote and a bar at `now + 60 s` are accepted and beyond it refused;
 the frozen-quote regression (a quote 1 h ahead no longer blocks later quotes); the clamp; a host
 clock 30 s behind keeps quotes, bids and stops working; a quote stamped 60 s ahead, with the
 symbol kept fresh by bars and no newer quote, is a trusted bid at once and no longer one 60 s
-after its receipt.
+after its receipt; the same with the identical quote replayed at +45 s (still untrusted at
++60 s).
 
 ## 4. Order reads
 
@@ -395,14 +413,15 @@ Alpaca's 200/min and of the 160/min gate; a "pass" or "read" may be several requ
 - positions: 60 (one per step);
 - status polls: 90 (one `get_order` per unsettled linked row per 2 s pass);
 - the failing exit: one positions read plus its POST per attempt (backoff 1, 2, 4 … capped at
-  30 s): about 4 in steady state, up to about 24 in its first minute;
+  30 s): about 4 in steady state; in its first minute immediate failures send at 0, 1, 3, 7, 15
+  and 31 s (the next at 61 s), 6 attempts, 12 requests;
 - the `fills_missing` re-read every 30 s: per pass `get_order` + the activities read by order id
   (≥ 1 page) + the time-window fallback when the first read is short (≥ 1 page): ≥ 6;
 - snapshot: 2 (account, positions); `asset_rules` is cached 5 min (≤ 1 per symbol per 5 min);
 - before admission opens, the throttled holdings check: ≤ 6; cancels of open entries
   (`cancel_open_entries`) only while such rows exist.
-Total ≈ 162 in steady state, up to about 190 in the failing exit's first minute, before extra
-activity pages. That is at or above the 160/min target: the 1.6d-2 measurement counts individual
+Total ≈ 162 in steady state, about 170 in the failing exit's first minute, before extra
+activity pages and cancels (listed separately above). That is at or above the 160/min target: the 1.6d-2 measurement counts individual
 HTTP requests (not passes) and decides whether slower status polls during a flatten are needed.
 No queue is added anywhere on the entry path.
 
