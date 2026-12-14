@@ -746,7 +746,7 @@ async def test_a_fill_landing_between_the_flat_check_reads_delays_completion(
         await h.sync()
 
     racing(h).callback = ack_fill_and_book
-    racing(h).fire_on_call = 2  # the flat check's holdings read
+    racing(h).fire_on_call = 1  # the step's one holdings read, shared with the flat check
     await h.pm.step()
     assert await pending_request(h) is not None
     (entry,) = await all_orders(h)
@@ -793,7 +793,7 @@ async def test_a_changed_generation_blocks_a_completion_that_looks_flat(
             await s.commit()
 
     racing(h).callback = settle_a_local_order
-    racing(h).fire_on_call = 2
+    racing(h).fire_on_call = 1
     await h.pm.step()
     assert await pending_request(h) is not None
     assert await event_payloads(sessions, "FlattenCompleted") == []
@@ -813,7 +813,7 @@ async def test_a_completion_never_overwrites_a_cancelled_request(
         await cancel_flatten(sessions, now=h.clock.now)
 
     racing(h).callback = cancel
-    racing(h).fire_on_call = 2
+    racing(h).fire_on_call = 1
     await h.pm.step()
     result = await result_of(h)
     assert result is not None
@@ -832,7 +832,7 @@ async def test_a_pending_refresh_never_overwrites_a_cancel_record(
         await cancel_flatten(sessions, now=h.clock.now)
 
     racing(h).callback = cancel
-    racing(h).fire_on_call = 1  # cannot trade: the flat check is the only read
+    racing(h).fire_on_call = 1  # the step's one holdings read
     await h.pm.step()
     result = await result_of(h)
     assert result is not None and result["cancelled"] is True
@@ -908,7 +908,7 @@ async def test_a_failed_holdings_read_reports_holdings_unavailable(
     await ask_flatten(h)
     with capture_logs() as logs:
         await h.pm.step()
-    assert len(named(logs, "positions.flatten_read_failed")) == 2  # external sales, flat check
+    assert len(named(logs, "positions.flatten_read_failed")) == 1  # one shared read
     result = await result_of(h)
     assert result is not None and result["flat"] is False
     assert result["remaining"]["holdings"] == "unavailable"
@@ -963,6 +963,140 @@ async def test_kill_only_flatten_sells_parsed_holdings_despite_an_unparsed_row(
     assert (sell.external, sell.exit_reason) == (True, "kill")
     assert isinstance(h.engine, CountingReads) and h.engine.reads == 1
     assert await result_of(h) is None
+
+
+# --- one positions read per step (WP 1.6d-1 spec 6) -------------------------------------
+
+
+def counting(h: Harness) -> CountingReads:
+    assert isinstance(h.engine, CountingReads)
+    return h.engine
+
+
+async def test_ordinary_step_reads_no_positions(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, engine_cls=CountingReads)
+    pid = await h.open_position(BTC)
+    h.quote(BTC, 100.0)
+    await h.pm.step()
+    assert (await h.position(pid)).exit_trigger is None
+    assert counting(h).reads == 0
+
+
+async def test_kill_only_flatten_step_reads_once_and_still_sells_external(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, config=app_config(kill_flatten=True), engine_cls=CountingReads)
+    pid = await h.open_position(BTC)
+    await hold_externally(h, ETH)
+    h.controls.latest = KILLED
+    await h.pm.step()
+    assert counting(h).reads == 1  # the position's own exit read is not a sellable read
+    assert (await h.position(pid)).exit_trigger == "kill"
+    (sell,) = await h.sells(ETH)
+    assert (sell.external, sell.exit_reason) == (True, "kill")
+
+
+async def test_kill_without_kill_flatten_reads_no_positions(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, engine_cls=CountingReads)
+    await hold_externally(h, ETH)
+    h.controls.latest = KILLED
+    await h.pm.step()
+    assert counting(h).reads == 0
+    assert await h.sells(ETH) == []
+
+
+class OrderSpy(CountingReads):
+    """Records `holdings` in `calls` at each holdings read; the test patches the journal
+    calls it orders against to record their own names."""
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.calls: list[str] = []
+
+    async def sellable_positions(self) -> Sellable:
+        self.calls.append("holdings")
+        return await super().sellable_positions()
+
+
+def spy_on(monkeypatch: pytest.MonkeyPatch, calls: list[str], name: str) -> None:
+    original = getattr(repo, name)
+
+    async def recorded(*args: Any, **kw: Any) -> Any:
+        calls.append(name)
+        return await original(*args, **kw)
+
+    monkeypatch.setattr(repo, name, recorded)
+
+
+@pytest.mark.parametrize("trigger", ["kill", "flatten"])
+async def test_latch_is_written_before_the_holdings_read(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+) -> None:
+    h = Harness(sessions, bus, config=app_config(kill_flatten=True), engine_cls=OrderSpy)
+    assert isinstance(h.engine, OrderSpy)
+    await h.open_position(BTC)
+    spy_on(monkeypatch, h.engine.calls, "latch_exit")
+    if trigger == "kill":
+        h.controls.latest = KILLED
+    else:
+        await ask_flatten(h)
+    await h.pm.step()
+    assert h.engine.calls == ["latch_exit", "holdings"]
+
+
+async def test_flatten_request_step_reads_once(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, engine_cls=CountingReads)
+    await ask_flatten(h)
+    await h.pm.step()
+    assert counting(h).reads == 1  # shared by the external sales and the flat check
+    assert await pending_request(h) is None
+    assert len(await event_payloads(sessions, "FlattenCompleted")) == 1
+
+
+class CountingDown(CountingReads):
+    async def sellable_positions(self) -> Sellable:
+        self.reads += 1
+        raise RuntimeError("broker down")
+
+
+async def test_failed_shared_read_is_not_retried_and_the_step_is_not_flat(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, engine_cls=CountingDown)
+    await ask_flatten(h)
+    with capture_logs() as logs:
+        await h.pm.step()
+    assert counting(h).reads == 1
+    assert len(named(logs, "positions.flatten_read_failed")) == 1
+    result = await result_of(h)
+    assert result is not None and result["flat"] is False
+    assert result["remaining"]["holdings"] == "unavailable"
+    assert await pending_request(h) is not None
+    assert await event_payloads(sessions, "FlattenCompleted") == []
+
+
+async def test_generation_is_read_before_the_shared_holdings_read(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(sessions, bus, engine_cls=OrderSpy)
+    assert isinstance(h.engine, OrderSpy)
+    await h.open_position(BTC)
+    await ask_flatten(h)
+    spy_on(monkeypatch, h.engine.calls, "order_fill_generation")
+    await h.pm.step()
+    # the position is still open, so no completion re-reads the generation
+    assert h.engine.calls == ["order_fill_generation", "holdings"]
 
 
 async def test_a_failed_cancel_never_stops_the_position_loop(

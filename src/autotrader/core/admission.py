@@ -9,8 +9,9 @@ the one-sided holdings check passed after `T_b`. (b) comes first, then (c) and (
 decided by a private event counter that `T_b` and every step start draw from, never by the
 clock (a clock that does not move would make a step start equal `T_b`); the injected monotonic
 clock only times the `cycle.admission_waiting` log (after `waiting_after_s`, then every
-`WAITING_REPEAT_S`). A cash fault seen set again before admission opens forgets `T_b` and the
-holdings result, so (c) and (d) must hold again after the next clear observation.
+`WAITING_REPEAT_S`) and the holdings-check retry (`HOLDINGS_RETRY_S`). A cash fault seen set
+again before admission opens forgets `T_b` and the holdings result, so (c) and (d) must hold
+again after the next clear observation.
 
 The holdings check: per symbol with an open journal position or a `symbol_dust` balance,
 `open qty + dust <= broker total qty` (a larger broker holding is legitimate and not checked). It
@@ -22,9 +23,13 @@ generation with nothing left unsettled, an order that settled during the check, 
 next tick re-runs it). A shortfall logs
 `admission.holdings_short` once per figures; a raising read logs
 `admission.holdings_read_failed` once per failure streak (the waiting log names `holdings check
-not completed`). A pass is tied to the generation it passed on: before saying ready, the tracker
-reads the guard once more, and after that read it decides with no await until `return True`
-(the fault and the latest report are re-read there), and a moved generation re-runs the check.
+not completed`). After a short or raising check the next one waits `HOLDINGS_RETRY_S` (10 s) on
+the monotonic clock, so the broker is read at most every 10 s until the check passes (WP 1.6d-1
+spec 6); the first check after `T_b` and the first after a reset run at once, and a skipped or
+discarded check (unsettled guard, moved generation) starts no wait. A pass is tied to the
+generation it passed on: before saying ready, the tracker reads the guard once more, and after
+that read it decides with no await until `return True` (the fault and the latest report are
+re-read there), and a moved generation re-runs the check.
 So an exit placed after a cached pass must settle first only if it is in the journal by that
 final guard read: the read closes its session and so yields to the loop a few turns before the
 decision, and an exit committed in that gap is not seen. That gap is milliseconds, the exit
@@ -47,6 +52,7 @@ from autotrader.journal import repo
 log = structlog.get_logger(__name__)
 
 WAITING_REPEAT_S = 600.0  # cycle.admission_waiting repeats this often while admission is closed
+HOLDINGS_RETRY_S = 10.0  # the holdings check re-reads at most this often after a short/failed read
 
 _NO_STEP = "no position manager step since the cash check"
 _NOT_EVALUATED = "positions not evaluated"
@@ -113,6 +119,7 @@ class AdmissionReadiness:
         self._skipped = False  # the last holdings check was skipped on an unsettled guard
         self._logged_short: dict[str, tuple[Decimal, Decimal, Decimal]] = {}
         self._read_failing = False
+        self._holdings_next: float | None = None  # no holdings check before (throttle)
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -134,6 +141,7 @@ class AdmissionReadiness:
         self._passed = None
         self._short = []
         self._skipped = False
+        self._holdings_next = None
 
     def _eligible(self) -> bool:
         """(c) on the latest report: a step that started after `T_b` and is complete."""
@@ -158,7 +166,11 @@ class AdmissionReadiness:
         elif self._t_b is None:
             self._t_b = self._next_seq()
         note: str | None = None  # the holdings entry of the waiting log when a pass is cached
-        if self._t_b is not None and self._passed is None:
+        if (
+            self._t_b is not None
+            and self._passed is None
+            and (self._holdings_next is None or now >= self._holdings_next)
+        ):
             await self._check_holdings()
         if self._t_b is not None and self._passed is not None:
             try:
@@ -196,6 +208,7 @@ class AdmissionReadiness:
         except Exception as e:
             self._skipped = False
             self._read_failed(e)
+            self._holdings_next = self._clock() + HOLDINGS_RETRY_S
             return
         self._read_failing = False
         if g2.unsettled or g1.generation != g2.generation:
@@ -221,8 +234,11 @@ class AdmissionReadiness:
                 )
                 self._logged_short[symbol] = figures
         self._short = sorted(short)
-        if not short:
+        if short:
+            self._holdings_next = self._clock() + HOLDINGS_RETRY_S
+        else:
             self._passed = g2.generation
+            self._holdings_next = None
 
     async def _waiting(self, now: float, note: str | None) -> None:
         """Log `cycle.admission_waiting` once `waiting_after_s` has passed, then every
