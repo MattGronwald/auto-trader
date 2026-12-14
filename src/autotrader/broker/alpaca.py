@@ -33,7 +33,8 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   decoded (from the submit ack it first logs
   `alpaca.ack_status_unknown` with the broker order id); a mapped status contradicted by
   `filled_qty` (`filled` with none, any negative) raises `_Answered`, a `BrokerError` (Codex
-  P2-2), so the read fails and the row stays unsettled; from the submit ack that and an
+  P2-2), so the read fails (an order read as `MalformedResponse`, below) and the row stays
+  unsettled; from the submit ack that and an
   over-filled qty first log `alpaca.ack_invalid` with the broker order id. The submit ack must
   echo the order (client id, symbol, side, type, TIF, qty, limit price);
   a difference logs `alpaca.ack_mismatch` with the broker order id and raises `_Answered`.
@@ -50,7 +51,7 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
   strange order under our client id stays a mismatch, not a failed lookup).
 - Order writes (`submit_order`, `cancel_order`) are refused before any I/O unless
-  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d; paper only: the
+  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d-2; paper only: the
   constructor refuses it unless the client's base URL is `PAPER_URL`, and `mode()` follows
   the same URL).
   Reads of one order work from 1.6a on (`repair link`).

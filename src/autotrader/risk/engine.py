@@ -29,9 +29,10 @@ broker id; the ledger's type (a) writes require it), and (b) rows whose `get_ord
 `OrderNotFound` or `UnknownOrderStatus`, or whose direct read (`get_order` or `order_fills`)
 raised `MalformedResponse` (clock `resolve_since`, persisted at the first miss and kept until a
 successful read). A row is looked up by its own journal-namespaced client id: a match
-links a type (a) row; a row without ownership proof or with a mismatching hit becomes an
-incident at once; otherwise the row becomes an incident once `order_resolution_timeout_s` has
-passed since `submitted_at` (a) or `resolve_since` (b). A lookup the budget did not reach is
+links a type (a) row; a row without ownership proof (except the type (b) case under "Unknown
+status" below) or with a mismatching hit becomes an incident at once; otherwise the row
+becomes an incident once `order_resolution_timeout_s` has passed since `submitted_at` (a) or
+`resolve_since` (b). A lookup the budget did not reach is
 "not looked up", never a zero match. Incident rows are never read by the read step and never
 resolved; they hold their symbol until an operator repairs them, except an open self-clearing
 row (`SELF_CLEARING_INCIDENTS`: `fills_missing` and `unreadable_order`, below), which the sync

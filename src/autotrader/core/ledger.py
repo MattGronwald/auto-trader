@@ -1128,7 +1128,8 @@ class Ledger:
         # exit sold `qty_available`, the broker's whole holding, residue included. Known
         # exception, unreachable in practice: a close on a buy's settle, an entry whose every
         # fill nets to 0 after its per-fill coin fee estimate (rounded up to 1e-9) while Alpaca
-        # rounds once per order, so the broker may still hold up to (n-1) * 1e-9 (1.6d item).
+        # rounds once per order, so the broker may still hold up to (n-1) * 1e-9 (1.6d-2 paper
+        # acceptance).
         if position.qty == 0:
             return None
         allowance = await _own_allowance(session, position, quantum)
