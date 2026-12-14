@@ -5,6 +5,7 @@ servers on 127.0.0.1 (`loopback.py`) for what only the real httpx/httpcore stack
 """
 
 import asyncio
+import gc
 import importlib.metadata
 import io
 import socket
@@ -15,14 +16,17 @@ import typing
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
+import certifi
 import httpcore
 import httpx
 import pytest
 import structlog
 from structlog.testing import capture_logs
 
+from autotrader.broker import base
 from autotrader.broker.alpaca_dns import ThreadResolver
 from autotrader.broker.alpaca_http import (
     DATA_LIMITS,
@@ -35,12 +39,13 @@ from autotrader.broker.alpaca_http import (
     AlpacaDataHttp,
     AlpacaHttp,
     ClosingBackend,
+    _ClosingStream,
     sanitize,
     wire_decimal,
 )
-from autotrader.broker.base import BrokerError, RequestNotSent
+from autotrader.broker.base import BrokerError, RequestNotSent, close_quietly
 from autotrader.core.logging import configure_logging
-from tests.unit.broker.loopback import KeepAliveHttp, SilentTls, free_port
+from tests.unit.broker.loopback import HeldTls, KeepAliveHttp, SilentTls, free_port, self_signed
 
 KEY, SECRET = "KEYID-not-a-real-key-7", "SECRET-not-a-real-secret-9"
 Handler = (
@@ -244,6 +249,107 @@ async def test_a_closed_client_is_request_not_sent() -> None:  # review I7
     assert seen == []
 
 
+async def test_cancelled_call_logs_one_alpaca_http_line() -> None:  # spec 2026-12-09 5.4
+    started = asyncio.Event()
+
+    async def handler(r: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    h = http(handler)
+    with capture_logs() as logs:
+        task = asyncio.create_task(h.get("/orders/{id}", "/orders/o-1", order_id="o-1"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    (line,) = [x for x in logs if x["event"] == "alpaca.http"]
+    assert (line["error"], line["request_id"], line["log_level"]) == ("Cancelled", None, "warning")
+    assert (line["method"], line["path"], line["order_id"]) == ("GET", "/orders/{id}", "o-1")
+    assert isinstance(line["elapsed_ms"], int)
+    await h.aclose()
+
+
+class _FailingTls(httpcore.AsyncNetworkStream):
+    """A TCP stream whose handshake fails and whose own close raises as well."""
+
+    closes = 0
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        raise AssertionError("unused")
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        raise AssertionError("unused")
+
+    async def aclose(self) -> None:
+        self.closes += 1
+        raise OSError("close failed")
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("handshake failed")
+
+
+async def test_start_tls_keeps_the_original_exception_when_aclose_raises() -> None:
+    inner = _FailingTls()
+    with pytest.raises(httpcore.ConnectError, match="handshake failed"):
+        await _ClosingStream(inner).start_tls(ssl.create_default_context())
+    assert inner.closes == 1
+
+
+async def test_close_quietly_returns_at_the_deadline_when_cancellation_cleanup_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # Codex: `wait_for` would wait for the cancelled close's nested `finally`
+    read_go, write_go = asyncio.Event(), asyncio.Event()
+    write_entered = asyncio.Event()
+
+    async def read_close() -> None:
+        await read_go.wait()
+
+    async def write_close() -> None:
+        write_entered.set()
+        await write_go.wait()
+        raise RuntimeError("late write close failed")
+
+    h = http(lambda r: httpx.Response(200, json={}))
+    real_read, real_write = h._read.aclose, h._write.aclose
+    monkeypatch.setattr(h._read, "aclose", read_close)
+    monkeypatch.setattr(h._write, "aclose", write_close)
+    loop_errors: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _, ctx: loop_errors.append(ctx))
+
+    with capture_logs() as logs:
+        start = time.monotonic()
+        await close_quietly(h.aclose, timeout_s=0.05, event="test.close_failed")
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.25
+        async with asyncio.timeout(1):  # the cancelled task hangs in `aclose`'s nested `finally`
+            await write_entered.wait()
+        assert len(base._abandoned_closes) == 1
+        (line,) = [x for x in logs if x["event"] == "test.close_failed"]
+        assert line["error"] == "TimeoutError"
+        read_go.set()
+        write_go.set()  # the abandoned task finishes and raises
+        (task,) = base._abandoned_closes
+        async with asyncio.timeout(5):
+            while not task.done() or base._abandoned_closes:
+                await asyncio.sleep(0)
+    late = [x for x in logs if x["event"] == "test.close_failed"][1:]
+    assert [x["error"] for x in late] == ["RuntimeError"]  # consumed and logged, not raised
+    del task
+    gc.collect()
+    loop.set_exception_handler(None)
+    assert loop_errors == []  # no "Task exception was never retrieved"
+    await real_read()
+    await real_write()
+
+
 def test_sanitize_removes_format_characters_before_redacting() -> None:
     # A secret split by a zero-width space (category Cf) is still a secret once joined.
     split = SECRET[:5] + "\u200b" + SECRET[5:]
@@ -369,6 +475,38 @@ async def test_writes_open_a_fresh_connection_reads_reuse_one() -> None:
         assert srv.connections == 5
         await h.aclose()
     assert h.closed
+
+
+async def test_connect_phase_request_after_close_is_not_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # spec 2026-12-09 5.4 (M7)
+    """A GET held in its TLS handshake when the clients close: once the handshake completes,
+    nothing of the request reaches the server and the caller gets a broker error."""
+    tls, ca = self_signed(tmp_path)
+    monkeypatch.setattr(certifi, "where", lambda: str(ca))  # the clients trust only `ca`
+    async with HeldTls(tls) as srv:
+        h = AlpacaHttp(base_url=f"https://127.0.0.1:{srv.port}/v2", key_id=KEY, secret_key=SECRET)
+        task = asyncio.create_task(h.get("/account", "/account"))
+        async with asyncio.timeout(10):
+            await srv.hello.wait()  # the client is in `start_tls`
+        await h.aclose()
+        srv.release.set()  # the handshake completes after the close
+        with pytest.raises(RequestNotSent, match="ConnectError"):
+            async with asyncio.timeout(10):
+                await task
+    assert srv.inner.heads == []  # no HTTP request bytes reached the server
+
+
+@pytest.mark.parametrize("resolver", [False, True])
+async def test_a_tcp_connect_finished_after_close_began_is_refused(resolver: bool) -> None:
+    async with KeepAliveHttp() as srv:
+        dns = ThreadResolver(max_in_flight=1, thread_name="t") if resolver else None
+        backend = ClosingBackend(dns, is_closed=lambda: True)
+        with pytest.raises(httpcore.ConnectError, match="client closed during connect"):
+            await backend.connect_tcp("127.0.0.1", srv.port, timeout=5)
+        if dns is not None:
+            dns.close()
+    assert srv.heads == []
 
 
 # --- DNS on the trading clients' own threads (WP 1.6c-1 spec 4.1) ---------------------------

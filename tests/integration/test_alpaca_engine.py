@@ -77,7 +77,7 @@ class Spy(AlpacaBroker):
 
 def spy(router: Router) -> Spy:
     http = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=router.transport)
-    broker = Spy(http, paper=True, fees=FEE_TIERS[1], orders_enabled=True)
+    broker = Spy(http, fees=FEE_TIERS[1], orders_enabled=True)
     broker.raised = []
     return broker
 

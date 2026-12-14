@@ -3,10 +3,10 @@
 REST goes through our own client (`alpaca_http.AlpacaDataHttp`, WP 1.6c-1): no retries,
 fixed timeouts, one `alpaca.http` log line per request. alpaca-py is used for the stream only.
 Each public call has one total deadline over all its requests (`latest` `LATEST_DEADLINE_S`,
-`history` its `deadline` keyword); an expiry logs one `alpaca.http` line itself (`_send` logs
-none for a cancelled request). After a failed call, calls of the same kind (`history`; `latest`
-per symbol) fail fast for `DATA_BACKOFF_S` without a request; the backfill (`backoff=False`)
-is exempt (spec 4.2).
+`history` its `deadline` keyword); an expiry logs one `alpaca.http` line itself
+(`DeadlineExceeded`), after the `Cancelled` line `_send` logs if it cut a request in flight.
+After a failed call, calls of the same kind (`history`; `latest` per symbol) fail fast for
+`DATA_BACKOFF_S` without a request; the backfill (`backoff=False`) is exempt (spec 4.2).
 
 Shapes (docs/alpaca-notes.md, "Market data" 2026-10-11 and 2026-12-06):
 - REST (v1beta3): `GET /crypto/us/bars` returns `{"bars": {symbol: [bar, ...]},

@@ -59,7 +59,7 @@ CHANGED: dict[str, str] = {  # one wrong value per ack field (the E-entry probe'
 
 async def broker(router: Router, *, orders_enabled: bool = True, **kw: Any) -> AlpacaBroker:
     http = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=router.transport)
-    return AlpacaBroker(http, paper=True, fees=FEE_TIERS[1], orders_enabled=orders_enabled, **kw)
+    return AlpacaBroker(http, fees=FEE_TIERS[1], orders_enabled=orders_enabled, **kw)
 
 
 def settings(**kw: Any) -> Settings:
@@ -356,10 +356,20 @@ async def test_the_client_id_lookup_works_while_writes_are_disabled() -> None:
     assert r.unrouted == []
 
 
-def test_orders_enabled_with_a_live_account_is_refused() -> None:
+async def test_orders_enabled_on_a_live_url_client_raises() -> None:  # spec 2026-12-09 5.2
     http = AlpacaHttp(base_url=LIVE_URL, key_id=KEY, secret_key=SECRET)
+    assert http.is_paper is False
     with pytest.raises(BrokerError, match="paper accounts only"):
-        AlpacaBroker(http, paper=False, fees=FEE_TIERS[1], orders_enabled=True)
+        AlpacaBroker(http, fees=FEE_TIERS[1], orders_enabled=True)
+    await http.aclose()
+
+
+async def test_mode_follows_the_base_url() -> None:  # spec 2026-12-09 5.2
+    for url, mode in ((PAPER_URL, "paper"), (LIVE_URL, "live"), (f"{PAPER_URL}/", "live")):
+        http = AlpacaHttp(base_url=url, key_id=KEY, secret_key=SECRET)
+        assert http.is_paper is (mode == "paper")
+        assert AlpacaBroker(http, fees=FEE_TIERS[1]).mode() == mode
+        await http.aclose()
 
 
 async def test_connect_never_enables_writes() -> None:
@@ -866,6 +876,92 @@ async def test_connect_closes_the_clients_when_validation_fails_or_is_cancelled(
         await task
     assert len(recorded) == 2
     assert all(h.closed for h in recorded)
+
+
+class _CloseFails(AlpacaHttp):
+    """`aclose` hangs (`how == "hang"`) or raises; records every instance."""
+
+    how = "hang"
+    instances: list["_CloseFails"]
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        _CloseFails.instances.append(self)
+
+    async def aclose(self) -> None:
+        await super().aclose()  # the clients close for real; then the close misbehaves
+        if _CloseFails.how == "hang":
+            await asyncio.Event().wait()
+        raise RuntimeError("close failed")
+
+
+@pytest.fixture
+def close_fails(monkeypatch: pytest.MonkeyPatch) -> type[_CloseFails]:
+    _CloseFails.instances = []
+    monkeypatch.setattr(alpaca, "AlpacaHttp", _CloseFails)
+    return _CloseFails
+
+
+def _account_fails(kind: str) -> Router:
+    r = Router()
+    if kind == "500":
+        r.add("GET", "/v2/account", 500, {"message": "internal"})
+    else:
+        r.add("GET", "/v2/account", raises=httpx.ReadTimeout)
+    return r
+
+
+@pytest.mark.parametrize("kind", ["500", "ReadTimeout"])
+async def test_connect_failed_account_read_with_a_hanging_close_raises_the_original_error(
+    kind: str, close_fails: type[_CloseFails]
+) -> None:  # spec 2026-12-09 5.4, builder call 13
+    close_fails.how = "hang"
+    router = _account_fails(kind)
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        async with asyncio.timeout(1):  # far below a hang; the bound is 0.05 s
+            await AlpacaBroker.connect(settings(), transport=router.transport, close_s=0.05)
+    assert kind in str(e.value) and "close" not in str(e.value)
+    (line,) = [x for x in logs if x["event"] == "alpaca.close_failed"]
+    assert line["error"] == "TimeoutError"
+    assert all(h.closed for h in close_fails.instances)
+
+
+@pytest.mark.parametrize("kind", ["500", "ReadTimeout"])
+async def test_connect_failed_account_read_with_a_raising_close_raises_the_original_error(
+    kind: str, close_fails: type[_CloseFails]
+) -> None:  # spec 2026-12-09 5.4, builder call 13
+    close_fails.how = "raise"
+    router = _account_fails(kind)
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        await AlpacaBroker.connect(settings(), transport=router.transport, close_s=0.05)
+    assert kind in str(e.value) and "close" not in str(e.value)
+    (line,) = [x for x in logs if x["event"] == "alpaca.close_failed"]
+    assert line["error"] == "RuntimeError"
+
+
+async def test_a_cancelled_connect_with_a_hanging_close_still_propagates_the_cancel(
+    close_fails: type[_CloseFails],
+) -> None:  # spec 2026-12-09 5.4
+    close_fails.how = "hang"
+    started = asyncio.Event()
+
+    async def blocking(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    task = asyncio.create_task(
+        AlpacaBroker.connect(settings(), transport=httpx.MockTransport(blocking), close_s=0.05)
+    )
+    await started.wait()
+    with capture_logs() as logs:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(1):
+                await task
+    (line,) = [x for x in logs if x["event"] == "alpaca.close_failed"]
+    assert line["error"] == "TimeoutError"
+    assert all(h.closed for h in close_fails.instances)
 
 
 async def test_satisfies_broker_protocol() -> None:
@@ -1466,7 +1562,7 @@ async def test_cancellation_is_not_swallowed() -> None:
     http = AlpacaHttp(
         base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=httpx.MockTransport(blocking)
     )
-    task = asyncio.create_task(AlpacaBroker(http, paper=True, fees=FEE_TIERS[1]).get_account())
+    task = asyncio.create_task(AlpacaBroker(http, fees=FEE_TIERS[1]).get_account())
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

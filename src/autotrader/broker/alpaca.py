@@ -50,7 +50,9 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
   strange order under our client id stays a mismatch, not a failed lookup).
 - Order writes (`submit_order`, `cancel_order`) are refused before any I/O unless
-  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d; paper only).
+  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d; paper only: the
+  constructor refuses it unless the client's base URL is `PAPER_URL`, and `mode()` follows
+  the same URL).
   Reads of one order work from 1.6a on (`repair link`).
 - `order_fills` (WP 1.6b) reads the order's `FILL` activities by order id: paged, at most
   1,000 fills, every field validated; the fee is our estimate (`estimate_fee`), the activity
@@ -88,6 +90,7 @@ from autotrader.broker.alpaca_http import (
     wire_decimal,
 )
 from autotrader.broker.base import (
+    BROKER_CLOSE_S,
     COIN_FEE_QUANTUM,
     Account,
     AssetRules,
@@ -107,6 +110,7 @@ from autotrader.broker.base import (
     PartialPositions,
     Position,
     UnknownOrderStatus,
+    close_quietly,
     estimate_fee,
 )
 from autotrader.core.config import Settings
@@ -273,15 +277,16 @@ class AlpacaBroker:
         self,
         http: AlpacaHttp,
         *,
-        paper: bool,
         fees: FeeSchedule,
         orders_enabled: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        if orders_enabled and not paper:
+        """Paper or live follows the client's base URL (`http.is_paper`, spec 2026-12-09 5.2),
+        so `orders_enabled` on a client built for any other URL than `PAPER_URL` raises."""
+        if orders_enabled and not http.is_paper:
             raise BrokerError("order writes are enabled for paper accounts only")
         self._http = http
-        self._paper = paper
+        self._paper = http.is_paper
         self._fees = fees
         self._orders_enabled = orders_enabled
         self._monotonic = monotonic
@@ -291,13 +296,19 @@ class AlpacaBroker:
 
     @classmethod
     async def connect(
-        cls, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
+        cls,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        close_s: float = BROKER_CLOSE_S,
     ) -> "AlpacaBroker":
         """Build a broker from settings and check the account can trade crypto.
 
         `transport` is for tests. Live mode additionally requires ALLOW_LIVE=1 (SPEC §12), on
         top of the same check at config load. Both checks run before any client exists; if
-        the account check fails or is cancelled, both clients are closed before re-raising.
+        the account check fails or is cancelled, both clients are closed, for at most
+        `close_s` (`close_quietly`: a close that hangs or raises is logged as
+        `alpaca.close_failed`), before the original error is re-raised.
         Order writes stay off: nothing here can enable them (spec 3.8).
         """
         paper = settings.alpaca_paper
@@ -331,9 +342,9 @@ class AlpacaBroker:
                     "update FEE_TIERS from the docs"
                 )
         except BaseException:
-            await http.aclose()
+            await close_quietly(http.aclose, timeout_s=close_s, event="alpaca.close_failed")
             raise
-        return cls(http, paper=paper, fees=FEE_TIERS[tier])
+        return cls(http, fees=FEE_TIERS[tier])
 
     async def aclose(self) -> None:
         """Close both HTTP clients (the runtime's teardown and `cli_repair` call it)."""

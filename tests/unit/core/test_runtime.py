@@ -1687,6 +1687,50 @@ async def test_a_failing_or_timed_out_startup_check_closes_the_broker() -> None:
     assert gated.closed  # outcome only, no timing assert
 
 
+class FailingAccountHangingClose(FailingAccount):
+    async def aclose(self) -> None:
+        await asyncio.Event().wait()
+
+
+async def test_check_broker_failure_closes_within_the_bound_and_keeps_the_original_error() -> (
+    None
+):  # spec 2026-12-09 5.4, builder call 13
+    with capture_logs() as logs, pytest.raises(BrokerError, match="account read failed"):
+        async with asyncio.timeout(1):  # far below a hang; the bound is 0.05 s
+            await runtime._check_broker(
+                sim_connect(FailingAccountHangingClose()), Settings(_env_file=None), close_s=0.05
+            )
+    (line,) = [x for x in logs if x["event"] == "core.broker_close_failed"]
+    assert line["error"] == "TimeoutError"
+
+
+class _Stub:
+    async def stop(self) -> None:
+        return None
+
+    async def close(self, budget_s: float = 0.0) -> None:
+        return None
+
+    async def dispose(self) -> None:
+        return None
+
+
+async def test_broker_close_gets_a_1_s_floor_after_the_deadline() -> None:  # spec 5.4
+    control, _ = make_control(timeout_s=0.0)
+    control.begin("stop")  # the deadline has passed before the broker step starts
+    closed = asyncio.Event()
+
+    async def close() -> None:
+        await asyncio.sleep(0.02)  # needs a little time; the floor gives it up to 1 s
+        closed.set()
+
+    stub: Any = _Stub()
+    result = await runtime._teardown(
+        control, stub, None, None, None, stub, stub, broker_close=lambda: close
+    )
+    assert closed.is_set() and "broker" not in result
+
+
 async def test_a_forced_broker_close_makes_the_exit_unclean(
     cfg: AppConfig, lock: JournalLock
 ) -> None:

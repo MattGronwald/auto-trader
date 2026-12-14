@@ -61,9 +61,10 @@ WP 1.5a (spec 2026-10-14):
   (`feed.events_dropped`).
 - Broker ownership (WP 1.6a spec 3.5, 3.7): `connect()` and the account read of the startup
   check run under one `BROKER_CHECK_S` timeout and close the broker's clients on their own
-  failure; once the check returns, a holder keeps the broker's `aclose` (not the broker:
-  SPEC §0.1) and teardown calls it in its `broker` step (after `bus.close`, before
-  `engine.dispose`) on every path.
+  failure, each within `BROKER_CLOSE_S` (a hanging or raising close never replaces the
+  original error); once the check returns, a holder keeps the broker's `aclose` (not the
+  broker: SPEC §0.1) and teardown calls it in its `broker` step (after `bus.close`, before
+  `engine.dispose`, with a `BROKER_CLOSE_S` floor past the deadline) on every path.
 """
 
 import asyncio
@@ -78,7 +79,7 @@ from typing import Any, Protocol
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from autotrader.broker.base import Account
+from autotrader.broker.base import BROKER_CLOSE_S, Account, close_quietly
 from autotrader.core.admission import AdmissionReadiness, journal_holdings
 from autotrader.core.bus import CommitUncertain, EventBus
 from autotrader.core.config import AppConfig, Settings, StrategyProfile
@@ -646,7 +647,10 @@ async def _teardown(
         if close is not None:
             await close()
 
-    await bounded("broker", close_broker())
+    # Like `engine.dispose` below, a floor even after the deadline (spec 2026-12-09 5.4): a
+    # forced teardown still closes the broker's connections. Both floors fit the watchdog's
+    # 5 s grace.
+    await bounded("broker", close_broker(), floor_s=BROKER_CLOSE_S)
     # A floor even after the deadline (inside the watchdog's 5 s grace): a forced teardown
     # still disposes the journal's pool (dry run, spec revision 2026-10-14). That holds at this
     # moment only: a task abandoned earlier (an uncancelled `check()`) may reopen a connection
@@ -667,18 +671,26 @@ async def _teardown(
 
 
 async def _check_broker(
-    connect_broker: BrokerConnect, settings: Settings, timeout_s: float = BROKER_CHECK_S
+    connect_broker: BrokerConnect,
+    settings: Settings,
+    timeout_s: float = BROKER_CHECK_S,
+    close_s: float = BROKER_CLOSE_S,
 ) -> Any:
     """Connect and read the account under one overall timeout. `connect()` closes what it
     created on its own failure; if `get_account` fails, times out or is cancelled, the
-    broker is closed here before re-raising (WP 1.6a spec 3.5, 3.7)."""
-    async with asyncio.timeout(timeout_s):
-        broker = await connect_broker(settings)
-        try:
+    broker is closed here before re-raising (WP 1.6a spec 3.5, 3.7). That close runs outside
+    the timeout and for at most `close_s` (`close_quietly`): a close that hangs or raises is
+    logged as `core.broker_close_failed` and never replaces the original error (spec
+    2026-12-09 5.4)."""
+    broker: Any = None
+    try:
+        async with asyncio.timeout(timeout_s):
+            broker = await connect_broker(settings)
             account = await broker.get_account()
-        except BaseException:
-            await broker.aclose()
-            raise
+    except BaseException:
+        if broker is not None:
+            await close_quietly(broker.aclose, timeout_s=close_s, event="core.broker_close_failed")
+        raise
     fees = broker.fee_schedule()
     log.info(
         "core.broker_connected",
