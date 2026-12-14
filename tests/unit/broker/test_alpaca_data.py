@@ -690,6 +690,25 @@ async def test_latest_deadline_covers_both_requests(
     assert len(paths) == 2
 
 
+async def test_deadline_cut_data_get_logs_cancelled_then_deadline_exceeded(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:  # spec 2026-12-09 5.4, builder call 14
+    monkeypatch.setattr(alpaca_data, "LATEST_DEADLINE_S", 0.05)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()  # the bar request hangs past the deadline
+        raise AssertionError("unreachable")
+
+    with capture_logs() as logs, pytest.raises(BrokerError, match=r"^alpaca data latest exceeded"):
+        await make(handler).latest("BTC/USD")
+    lines = http_lines(logs)
+    assert [(x["api"], x["error"]) for x in lines] == [
+        ("data", "Cancelled"),
+        ("data", "DeadlineExceeded"),
+    ]
+    assert lines[0]["request_id"] is None and lines[0]["path"] == lines[1]["path"]
+
+
 async def test_a_result_finished_past_the_deadline_is_a_deadline_failure(
     make: Make, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -779,8 +798,9 @@ async def test_a_deadline_expiry_logs_one_alpaca_http_line(make: Make) -> None:
         await make(handler).history(BOTH, T0, T0 + timedelta(hours=1), deadline=0.25)
 
     assert str(exc.value) == "alpaca data history exceeded 0.25 s"
-    first, expiry = http_lines(logs)
+    first, cut, expiry = http_lines(logs)
     assert first["api"] == "data" and first["status"] == 200
+    assert cut["error"] == "Cancelled" and cut["path"] == "/crypto/us/bars"  # builder call 14
     assert expiry["log_level"] == "warning" and expiry["api"] == "data"
     assert expiry["method"] == "GET" and expiry["path"] == "/crypto/us/bars"
     assert expiry["error"] == "DeadlineExceeded" and expiry["deadline_s"] == 0.25

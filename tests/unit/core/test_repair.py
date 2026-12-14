@@ -839,3 +839,55 @@ async def test_fills_missing_read_cancellation_propagates(r: Rig) -> None:
         await prepare_fills_missing(r.sessions, row, cancelled)
     assert await repairs(r.sessions) == []
     assert (await tr.order(r.sessions, row)).fills_override is False
+
+
+async def test_fills_missing_flags_an_unreadable_order_sell_row(r: Rig) -> None:
+    """WP 1.6d-1 spec 4.1: a final `unreadable_order` sell row takes the same repair."""
+    row = await missing_row(r.sessions, incident="unreadable_order")
+    plan = await prepare_fills_missing(r.sessions, row, status_of())
+    await do(r, plan)
+    assert (await tr.order(r.sessions, row)).fills_override is True
+    (event,) = await repairs(r.sessions)
+    assert event["action"] == "fills_missing"
+
+
+async def test_fills_missing_refuses_an_unreadable_order_buy_row(r: Rig) -> None:
+    row = await missing_row(r.sessions, side="buy", incident="unreadable_order")
+    with pytest.raises(RepairRefused) as refused:
+        await prepare_fills_missing(r.sessions, row, status_of())
+    assert str(refused.value) == BUY_FILLS_MISSING
+    assert await repairs(r.sessions) == []
+
+
+async def test_fills_missing_commit_refuses_an_unreadable_order_row_cleared_since_prepare(
+    r: Rig,
+) -> None:
+    row = await missing_row(r.sessions, incident="unreadable_order")
+    plan = await prepare_fills_missing(r.sessions, row, status_of())
+    async with r.sessions() as s:  # the sync loop cleared the incident in between
+        await s.execute(
+            update(m.Order).where(m.Order.id == row).values(incident=None, incident_at=None)
+        )
+        await s.commit()
+    with pytest.raises(RepairRefused, match="row changed since"):
+        await do(r, plan)
+    assert (await tr.order(r.sessions, row)).fills_override is False
+
+
+async def test_link_and_not_submitted_refuse_an_unreadable_order_row(r: Rig) -> None:
+    """The row is linked (not in `LINKABLE_INCIDENTS`) and its order exists."""
+    cid = await own_cid(r.sessions, 1)
+    oid = await submit(r.sim, cid)
+    row = await tr.insert_row(r.sessions, cid=cid, status="new", broker_order_id=oid)
+    async with r.sessions() as s:
+        await s.execute(
+            update(m.Order)
+            .where(m.Order.id == row)
+            .values(incident="unreadable_order", incident_at=NOW)
+        )
+        await s.commit()
+    with pytest.raises(RepairRefused, match="not linkable"):
+        await prepare_link(r.sessions, row, oid, lookup_of(r.sim))
+    with pytest.raises(RepairRefused, match="needs no broker id"):
+        await prepare_not_submitted(r.sessions, row)
+    assert await repairs(r.sessions) == []

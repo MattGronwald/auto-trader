@@ -24,21 +24,36 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   `_slash_symbol`; a position's symbol must then match `BASE/QUOTE` (it goes into the
   `/assets/{symbol}` path, which `asset_rules` checks too). The positions body must be a JSON
   array of objects that each carry a known `asset_class` (an empty array means flat, so a
-  `{}` or an unclassed or unknown-class row fails the read; Codex P2-1 and round 2). A status
+  `{}` or an unclassed or unknown-class row fails the read; Codex P2-1 and round 2). One
+  exception (spec 5.1): a crypto row whose symbol cannot be mapped is skipped, and the read
+  raises `PartialPositions` (a `BrokerError`) carrying the parsed rows and the skipped count;
+  `alpaca.position_unparsed` (error) is logged at most once per `POSITION_UNPARSED_LOG_S`,
+  never with the raw symbol. Every other fault still fails the whole read. A status
   outside the spec 3.4 table raises `UnknownOrderStatus`, checked before `filled_qty` is
   decoded (from the submit ack it first logs
   `alpaca.ack_status_unknown` with the broker order id); a mapped status contradicted by
   `filled_qty` (`filled` with none, any negative) raises `_Answered`, a `BrokerError` (Codex
-  P2-2), so the read fails and the row stays unsettled. The submit ack must echo the
-  order (client id, symbol, side, type, TIF, qty, limit price);
+  P2-2), so the read fails (an order read as `MalformedResponse`, below) and the row stays
+  unsettled; from the submit ack that and an
+  over-filled qty first log `alpaca.ack_invalid` with the broker order id. The submit ack must
+  echo the order (client id, symbol, side, type, TIF, qty, limit price);
   a difference logs `alpaca.ack_mismatch` with the broker order id and raises `_Answered`.
+- `MalformedResponse` (a `BrokerError`: the broker answered about this order and the answer
+  cannot be used) is raised only by `get_order`, `get_order_by_client_id` and `order_fills`:
+  for a 2xx that fails validation (unparsed, wrong shape, a contradicting state, another
+  order, a bad decimal; from `order_fills` also the page cap, differing reads and a malformed
+  activity) and for a 404 whose body is not a JSON object. Timeouts, 5xx, 429, 401 and other
+  4xx stay a plain `BrokerError`. A 404 is "not found" only with a JSON object body
+  (`OrderNotFound` / `None`); `cancel_order` raises a plain `BrokerError` for any other 404.
   `crypto_tier` must be a JSON integer (`true` and `"1"` are refused).
   Order ids (ack, `get_order_by_client_id`, and every id `get_order` / `cancel_order` put
   into a path) must be Alpaca's UUID form (`_ORDER_ID`, Codex P2-3).
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
   strange order under our client id stays a mismatch, not a failed lookup).
 - Order writes (`submit_order`, `cancel_order`) are refused before any I/O unless
-  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d; paper only).
+  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d-2; paper only: the
+  constructor refuses it unless the client's base URL is `PAPER_URL`, and `mode()` follows
+  the same URL).
   Reads of one order work from 1.6a on (`repair link`).
 - `order_fills` (WP 1.6b) reads the order's `FILL` activities by order id: paged, at most
   1,000 fills, every field validated; the fee is our estimate (`estimate_fee`), the activity
@@ -76,6 +91,7 @@ from autotrader.broker.alpaca_http import (
     wire_decimal,
 )
 from autotrader.broker.base import (
+    BROKER_CLOSE_S,
     COIN_FEE_QUANTUM,
     Account,
     AssetRules,
@@ -84,6 +100,7 @@ from autotrader.broker.base import (
     BrokerOrderView,
     FeeSchedule,
     Fill,
+    MalformedResponse,
     Mode,
     OrderAck,
     OrderMethodsUnavailable,
@@ -91,8 +108,10 @@ from autotrader.broker.base import (
     OrderRejected,
     OrderState,
     OrderStatus,
+    PartialPositions,
     Position,
     UnknownOrderStatus,
+    close_quietly,
     estimate_fee,
 )
 from autotrader.core.config import Settings
@@ -117,6 +136,8 @@ FEE_TIERS: dict[int, FeeSchedule] = {
     }.items()
 }
 ASSET_RULES_TTL_S = 300.0
+# `alpaca.position_unparsed` is logged at most once per this many seconds (spec 5.1).
+POSITION_UNPARSED_LOG_S = 60.0
 # `order_fills` (spec 6): `page_token` is the last activity id; 10 data pages are 1,000 fills.
 FILLS_PATH = "/account/activities/FILL"
 FILLS_PAGE_SIZE = 100
@@ -208,6 +229,11 @@ _MAPPED_STATUSES = frozenset(
 )
 
 
+# `_state`'s two quantity contradictions; `_ack` recognises them to log `alpaca.ack_invalid`.
+_OVERFILLED = "filled_qty exceeds qty"
+_FILLED_SHORT = "filled order reports less than its qty"
+
+
 class _Answered(BrokerError):
     """A `BrokerError` whose message already names the request id; `_parsing` passes it
     through by type, so the id is never appended twice."""
@@ -252,29 +278,38 @@ class AlpacaBroker:
         self,
         http: AlpacaHttp,
         *,
-        paper: bool,
         fees: FeeSchedule,
         orders_enabled: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        if orders_enabled and not paper:
+        """Paper or live follows the client's base URL (`http.is_paper`, spec 2026-12-09 5.2),
+        so `orders_enabled` on a client built for any other URL than `PAPER_URL` raises."""
+        if orders_enabled and not http.is_paper:
             raise BrokerError("order writes are enabled for paper accounts only")
         self._http = http
-        self._paper = paper
+        self._paper = http.is_paper
         self._fees = fees
         self._orders_enabled = orders_enabled
         self._monotonic = monotonic
         self._rules: dict[str, tuple[float, AssetRules]] = {}
+        # Monotonic time of the last `alpaca.position_unparsed` line (None = none yet).
+        self._unparsed_logged_at: float | None = None
 
     @classmethod
     async def connect(
-        cls, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
+        cls,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        close_s: float = BROKER_CLOSE_S,
     ) -> "AlpacaBroker":
         """Build a broker from settings and check the account can trade crypto.
 
         `transport` is for tests. Live mode additionally requires ALLOW_LIVE=1 (SPEC §12), on
         top of the same check at config load. Both checks run before any client exists; if
-        the account check fails or is cancelled, both clients are closed before re-raising.
+        the account check fails or is cancelled, both clients are closed, for at most
+        `close_s` (`close_quietly`: a close that hangs or raises is logged as
+        `alpaca.close_failed`), before the original error is re-raised.
         Order writes stay off: nothing here can enable them (spec 3.8).
         """
         paper = settings.alpaca_paper
@@ -308,9 +343,9 @@ class AlpacaBroker:
                     "update FEE_TIERS from the docs"
                 )
         except BaseException:
-            await http.aclose()
+            await close_quietly(http.aclose, timeout_s=close_s, event="alpaca.close_failed")
             raise
-        return cls(http, paper=paper, fees=FEE_TIERS[tier])
+        return cls(http, fees=FEE_TIERS[tier])
 
     async def aclose(self) -> None:
         """Close both HTTP clients (the runtime's teardown and `cli_repair` call it)."""
@@ -345,11 +380,40 @@ class AlpacaBroker:
                 "unexpected alpaca positions response: not a list of positions with a "
                 f"known asset_class (request {result.request_id})"
             ) from None
-        with _parsing("positions", result.request_id):
-            positions = [_position(p) for p in raw if p.get("asset_class") == "crypto"]
+        rid = result.request_id
+        skipped: list[str] = []  # each skip's message; it withholds the raw symbol
+        positions: list[Position] = []
+        with _parsing("positions", rid):
+            for p in raw:
+                if p.get("asset_class") != "crypto":
+                    continue
+                # Spec 5.1: a crypto row whose (string) symbol cannot be mapped is skipped,
+                # so one off-pattern row no longer fails every exit. Anything else in a row
+                # still fails the whole read.
+                try:
+                    symbol = _safe_symbol(_str(p["symbol"]))
+                except BrokerError as e:
+                    skipped.append(str(e))
+                    continue
+                positions.append(_position(p, symbol))
             if len({p.symbol for p in positions}) != len(positions):
                 raise ValueError("two positions for one symbol")
-            return positions
+        if skipped:
+            self._log_unparsed(len(skipped), rid)
+            raise PartialPositions(
+                tuple(positions), len(skipped), f": {skipped[0]} (request {rid})"
+            ) from None
+        return positions
+
+    def _log_unparsed(self, skipped: int, request_id: str | None) -> None:
+        """`alpaca.position_unparsed` at most once per `POSITION_UNPARSED_LOG_S`; it names
+        the count and the request id, never a raw symbol (response data)."""
+        now = self._monotonic()
+        last = self._unparsed_logged_at
+        if last is not None and now - last < POSITION_UNPARSED_LOG_S:
+            return
+        self._unparsed_logged_at = now
+        log.error("alpaca.position_unparsed", skipped=skipped, request_id=request_id)
 
     async def asset_rules(self, symbol: str) -> AssetRules:
         _check_symbol(symbol)
@@ -414,7 +478,12 @@ class AlpacaBroker:
         if 200 <= result.status < 300:
             return
         if result.status == 404:
-            raise OrderNotFound(f"{order_id} (request {rid})")
+            # Only a JSON object is Alpaca's "not found"; any other 404 body proves nothing.
+            if result.parsed and isinstance(result.body, dict):
+                raise OrderNotFound(f"{order_id} (request {rid})")
+            raise BrokerError(
+                f"alpaca cancel_order returned an unusable 404 (request {rid})"
+            ) from None
         raise BrokerError(f"alpaca cancel_order returned {result.status} (request {rid})")
 
     async def get_order(self, order_id: str) -> OrderStatus:
@@ -422,9 +491,13 @@ class AlpacaBroker:
         result = await self._http.get("/orders/{id}", f"/orders/{order_id}", order_id=order_id)
         rid = result.request_id
         if result.status == 404:
-            raise OrderNotFound(f"{order_id} (request {rid})")
-        raw = _body(result, "get_order")
-        with _parsing("get_order", rid):
+            if result.parsed and isinstance(result.body, dict):
+                raise OrderNotFound(f"{order_id} (request {rid})")
+            raise MalformedResponse(
+                f"alpaca get_order returned an unusable 404 (request {rid})"
+            ) from None
+        raw = _body(result, "get_order", MalformedResponse)
+        with _parsing("get_order", rid, MalformedResponse):
             # UUID hex is case-insensitive: `_ORDER_ID` accepts an upper-case id (set by SQL)
             # and Alpaca answers in lower case (Fable review 2 nit).
             if _str(raw["id"]).lower() != order_id.lower():
@@ -445,11 +518,15 @@ class AlpacaBroker:
             "/orders:by_client_order_id",
             params={"client_order_id": client_order_id},
         )
-        if result.status == 404:
-            return None
-        raw = _body(result, "get_order_by_client_id")
         rid = result.request_id
-        with _parsing("get_order_by_client_id", rid):
+        if result.status == 404:
+            if result.parsed and isinstance(result.body, dict):
+                return None
+            raise MalformedResponse(
+                f"alpaca get_order_by_client_id returned an unusable 404 (request {rid})"
+            ) from None
+        raw = _body(result, "get_order_by_client_id", MalformedResponse)
+        with _parsing("get_order_by_client_id", rid, MalformedResponse):
             order_id = _str(raw["id"])
             _check_order_id(order_id)  # it goes into a path (`get_order`) and log lines
             state, filled = self._state(raw, rid)
@@ -501,9 +578,9 @@ class AlpacaBroker:
                 params["page_token"] = token
             result = await self._http.get(FILLS_PATH, FILLS_PATH, order_id=order_id, params=params)
             rid = result.request_id
-            page = _body_or_empty(result, "order_fills")
+            page = _body_or_empty(result, "order_fills", MalformedResponse)
             for raw in page:
-                with _parsing("order_fills", rid):
+                with _parsing("order_fills", rid, MalformedResponse):
                     if not isinstance(raw, dict):
                         raise TypeError("activity is not an object")
                     other = raw.get("order_id")
@@ -514,7 +591,7 @@ class AlpacaBroker:
                 fills.append(self._activity_fill(raw, order_id, rid))
             if len(page) < FILLS_PAGE_SIZE or page_no == FILLS_TIME_MAX_PAGES:
                 break  # the cap: no further page is requested, so the last id is not needed
-            with _parsing("order_fills", rid):
+            with _parsing("order_fills", rid, MalformedResponse):
                 last = page[-1]["id"]
                 if not isinstance(last, str) or _ACTIVITY_ID.fullmatch(last) is None:
                     raise ValueError("unexpected activity id")
@@ -535,10 +612,10 @@ class AlpacaBroker:
                 params["page_token"] = token
             result = await self._http.get(FILLS_PATH, FILLS_PATH, order_id=order_id, params=params)
             rid = result.request_id
-            page = _body_or_empty(result, "order_fills")
+            page = _body_or_empty(result, "order_fills", MalformedResponse)
             if page_no > FILLS_MAX_PAGES:
                 if page:
-                    raise BrokerError(
+                    raise MalformedResponse(
                         f"alpaca order_fills: more than {FILLS_PAGE_SIZE * FILLS_MAX_PAGES} "
                         f"fills for one order (request {rid})"
                     )
@@ -554,7 +631,7 @@ class AlpacaBroker:
 
         `Fill.order_id` is the requested spelling (the ledger's identity check is case-
         sensitive, the id compare here is not)."""
-        with _parsing("order_fills", rid):
+        with _parsing("order_fills", rid, MalformedResponse):
             if not isinstance(raw, dict):
                 raise TypeError("activity is not an object")
             if raw["activity_type"] != "FILL":
@@ -585,7 +662,7 @@ class AlpacaBroker:
 
     def _writes_enabled(self) -> None:
         if not self._orders_enabled:
-            raise OrderMethodsUnavailable("AlpacaBroker order writes are disabled until WP 1.6d")
+            raise OrderMethodsUnavailable("AlpacaBroker order writes are disabled until WP 1.6d-2")
 
     def _state(self, raw: Any, request_id: str | None) -> tuple[OrderState, Decimal]:
         """The order's state and `filled_qty` from a response body. The status is classified
@@ -602,12 +679,12 @@ class AlpacaBroker:
         if qty is not None:
             ordered = _positive(qty)
             if filled > ordered:
-                raise ValueError("filled_qty exceeds qty")
+                raise ValueError(_OVERFILLED)
             # `filled` means completely filled: one short of its qty would settle the row with
             # executions still unbooked (Codex round 3, PR #43). A partly filled order that
             # ended `canceled` reads as before.
             if status == "filled" and filled != ordered:
-                raise ValueError("filled order reports less than its qty")
+                raise ValueError(_FILLED_SHORT)
         return state, filled
 
     def _ack(self, order: BrokerOrder, result: HttpResult) -> OrderAck:
@@ -655,6 +732,17 @@ class AlpacaBroker:
                 raise _Answered(f"alpaca ack does not match the order (request {rid})")
             try:
                 status, _ = self._state(raw, rid)
+            except (_Answered, ValueError) as e:
+                # The exception type says nothing; the operator needs the order id. A bad
+                # decimal or a missing key is not a contradiction and logs nothing here.
+                if isinstance(e, _Answered) or str(e) in (_OVERFILLED, _FILLED_SHORT):
+                    log.error(
+                        "alpaca.ack_invalid",
+                        order_id=diag(order_id, FIELD_RE),
+                        request_id=rid,
+                        reason="order state contradicts itself",
+                    )
+                raise
             except UnknownOrderStatus as e:  # the order is live; the operator needs its id
                 log.error(
                     "alpaca.ack_status_unknown",
@@ -674,23 +762,24 @@ class AlpacaBroker:
             )
 
 
-def _body(result: HttpResult, what: str) -> Any:
-    """The parsed body of a 2xx; anything else is a `BrokerError` with the request id."""
+def _body(result: HttpResult, what: str, error: type[BrokerError] = BrokerError) -> Any:
+    """The parsed body of a 2xx. A 2xx that did not parse raises `error`; any other status is
+    a plain `BrokerError`. Both name the request id."""
     if 200 <= result.status < 300 and result.parsed:
         return result.body
-    raise BrokerError(f"alpaca {what} returned {result.status} (request {result.request_id})")
+    kind = error if 200 <= result.status < 300 else BrokerError
+    raise kind(f"alpaca {what} returned {result.status} (request {result.request_id})")
 
 
-def _body_or_empty(result: HttpResult, what: str) -> list[Any]:
-    """The list body of a 2xx (an empty list is a valid page); anything else is a
-    `BrokerError` with the request id."""
-    if not (200 <= result.status < 300 and result.parsed):
-        raise BrokerError(f"alpaca {what} returned {result.status} (request {result.request_id})")
-    if not isinstance(result.body, list):
-        raise BrokerError(
-            f"unexpected alpaca {what} response: not a list (request {result.request_id})"
-        )
-    return result.body
+def _body_or_empty(
+    result: HttpResult, what: str, error: type[BrokerError] = BrokerError
+) -> list[Any]:
+    """The list body of a 2xx (an empty list is a valid page). An unparsed or non-list 2xx
+    raises `error`; any other status is a plain `BrokerError`."""
+    body = _body(result, what, error)
+    if not isinstance(body, list):
+        raise error(f"unexpected alpaca {what} response: not a list (request {result.request_id})")
+    return body
 
 
 def _rfc3339(at: datetime) -> str:
@@ -705,7 +794,7 @@ def _merge(fills: Iterable[Fill]) -> list[Fill]:
     for fill in fills:
         known = seen.setdefault(fill.fill_id, fill)
         if known != fill:
-            raise BrokerError(f"alpaca fill activity {fill.fill_id} differs between reads")
+            raise MalformedResponse(f"alpaca fill activity {fill.fill_id} differs between reads")
     return sorted(seen.values(), key=lambda f: (f.ts, f.fill_id))
 
 
@@ -774,15 +863,16 @@ def _buying_power(raw: dict[str, Any], request_id: str | None) -> Decimal | None
         return None
 
 
-def _position(raw: dict[str, Any]) -> Position:
-    """One crypto row: `0 <= qty_available <= qty`, a non-negative entry price (Fable review 2
-    M2: a negative qty would read as dust and let a flatten check pass)."""
+def _position(raw: dict[str, Any], symbol: str) -> Position:
+    """One crypto row whose symbol `get_positions` has already mapped: `0 <= qty_available <=
+    qty`, a non-negative entry price (Fable review 2 M2: a negative qty would read as dust and
+    let a flatten check pass)."""
     qty = _non_negative(raw["qty"])
     available = _non_negative(raw["qty_available"])
     if available > qty:
         raise ValueError("qty_available exceeds qty")
     return Position(
-        symbol=_safe_symbol(_str(raw["symbol"])),
+        symbol=symbol,
         qty=qty,
         qty_available=available,
         avg_entry_price=_non_negative(raw["avg_entry_price"]),
@@ -798,21 +888,30 @@ def _aware(raw: object) -> datetime:
 
 
 @contextmanager
-def _parsing(what: str, request_id: str | None) -> Iterator[None]:
+def _parsing(
+    what: str, request_id: str | None, error: type[BrokerError] = BrokerError
+) -> Iterator[None]:
     """A response with missing, mistyped or non-numeric fields is a broker failure, not a
     crash. The message carries the cause's type name and the request id, never the cause's
     text (it can quote response data). A nested plain `BrokerError` (`_slash_symbol`, an unsafe
     ack id) gets the request id appended; any subclass passes unchanged, by type
     (`_Answered`, which names the request id already: `order_state`'s fill contradictions,
     the ack mismatch, the another-order error; `UnknownOrderStatus`, `OrderNotFound`). Every
-    raise is `from None`."""
+    raise is `from None`.
+
+    `error` is what the failure becomes. With `MalformedResponse` (the order reads), a plain
+    `BrokerError` or an `_Answered` is turned into it, message kept (a plain one gets the
+    request id); `UnknownOrderStatus`, `OrderNotFound` and `MalformedResponse` pass through."""
     try:
         yield
     except BrokerError as e:
+        if error is MalformedResponse and type(e) in (BrokerError, _Answered):
+            suffix = f" (request {request_id})" if type(e) is BrokerError else ""
+            raise MalformedResponse(f"{e}{suffix}") from None
         if type(e) is not BrokerError:
             raise
         raise BrokerError(f"{e} (request {request_id})") from None
     except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError) as e:
-        raise BrokerError(
+        raise error(
             f"unexpected alpaca {what} response: {type(e).__name__} (request {request_id})"
         ) from None

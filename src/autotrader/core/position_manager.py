@@ -44,14 +44,26 @@ latched stay latched and are exited. The whole phase and each external sale are 
 monitored (`positions.exit_unresolved` / `positions.exit_stuck` with `external=True`) and their
 settled outcomes judged; monitoring never submits anything.
 
+Positions reads (WP 1.6d-1 spec 6). A step reads `sellable_positions()` at most once, in the
+control phase after the latching: an ordinary step and a kill without `kill.flatten` read none;
+a kill-only step with `kill.flatten` reads once (when the broker can trade) for its external
+sales; a step with a pending request reads once, shared by the external sales and the flat
+check. A failed read logs `positions.flatten_read_failed` and stays unavailable for the rest of
+the step (no external sale, never flat); the next step reads again. Each `risk.exit()` still
+reads its own sizing qty.
+
 Flat check (end of a step with a pending request; spec 4.7 step 4). Flat means no non-dust
-broker holding, no open journal position and no unsettled order row. The completion commits
+broker holding, no unparsed broker positions row (it may be a holding; reported as
+`{"unparsed": n}` under `remaining.holdings`), no open journal position and no unsettled order
+row. The holdings are the control phase's read, and the order/fill generation (`g1`) is read
+there just before it; the journal reads follow at the end of the step. The completion commits
 in one `publish_tx` unit with `FlattenCompleted`, which takes the flatten-state lock first
-(clarification 16) and writes only if the order/fill generation read before the broker read
-and the request's `ts` are both unchanged; otherwise the next step runs another pass. While
-not flat, `positions.flatten_pending` and a `flat: false` `flatten_result` refresh run at most
-every 10 s, the refresh guarded by the same lock and request identity, so it never overwrites
-a `--cancel` record or a newer request.
+(clarification 16) and writes only if `g1` and the request's `ts` are both unchanged; otherwise
+the next step runs another pass. A step that sent an external sale cannot read flat anyway (its
+read showed the holding); a holding that appears after the read is caught by the next step.
+While not flat, `positions.flatten_pending` and a `flat: false` `flatten_result` refresh run at
+most every 10 s, the refresh guarded by the same lock and request identity, so it never
+overwrites a `--cancel` record or a newer request.
 """
 
 import math
@@ -88,7 +100,7 @@ from autotrader.core.types import Quote
 from autotrader.journal import repo
 from autotrader.journal.models import ControlState, Order, Position
 from autotrader.risk.engine import OrderResult
-from autotrader.risk.types import FINAL, CancelResult, ExitReason, ExitRequest, HeldPosition
+from autotrader.risk.types import FINAL, CancelResult, ExitReason, ExitRequest, Sellable
 
 log = structlog.get_logger(__name__)
 
@@ -131,15 +143,27 @@ class FlattenCompleted(LedgerEvent):
     external_sales: list[dict[str, Any]]
 
 
+@dataclass(frozen=True)
+class _Control:
+    """What the control phase hands the rest of the step (WP 1.6d-1 spec 6): the pending
+    request, the fill generation read before the holdings (`None`: not read, so the step is
+    not flat) and the step's single holdings read (`None`: not read or failed, unavailable)."""
+
+    request: FlattenRequest | None
+    generation: tuple[int, int] | None
+    holdings: Sellable | None
+
+
 class ExitEngine(Protocol):
     async def exit(self, request: ExitRequest) -> OrderResult: ...
     async def cancel_open_entries(self, exclude: Collection[int] = ()) -> CancelResult: ...
-    async def sellable_positions(self) -> tuple[HeldPosition, ...]: ...
+    async def sellable_positions(self) -> Sellable: ...
     def can_place_orders(self) -> bool: ...
 
 
 class ExitMarketView(Protocol):
     def quote(self, symbol: str) -> Quote | None: ...
+    def quote_effective_ts(self, symbol: str) -> datetime | None: ...
     def is_stale(self, symbol: str) -> bool: ...
     def price_age_s(self, symbol: str) -> float | None: ...
 
@@ -159,6 +183,15 @@ def _key_fields(key: Key) -> dict[str, Any]:
     if isinstance(key, int):
         return {"position_id": key, "external": False}
     return {"symbol": key[1], "external": True}
+
+
+def _holdings_report(holdings: Sellable) -> list[dict[str, Any]]:
+    """`remaining.holdings` of a not-flat result: each parsed holding, then an
+    `{"unparsed": n}` entry while positions rows could not be parsed (spec 5.1)."""
+    report: list[dict[str, Any]] = [{"symbol": h.symbol, "qty": str(h.qty)} for h in holdings.held]
+    if holdings.unparsed:
+        report.append({"unparsed": holdings.unparsed})
+    return report
 
 
 class PositionManager:
@@ -207,7 +240,7 @@ class PositionManager:
         if not can_trade and not self._cannot_trade_logged:
             log.warning("positions.broker_cannot_trade")
             self._cannot_trade_logged = True
-        request = await self._control_phase(now, can_trade)
+        control = await self._control_phase(now, can_trade)
         async with self._sessions() as session:
             positions = await repo.open_positions(session)
             unsettled = await repo.unsettled_orders(session)
@@ -224,16 +257,27 @@ class PositionManager:
                 checks.append(PositionCheck(pos.id, pos.symbol, outcome))
         self._alert_stale_held({p.symbol for p in positions})
         self._forget({p.id for p in positions})
-        if request is not None:
-            await self._flat_check(request, now, can_trade)
+        if control.request is not None:
+            await self._flat_check(control.request, control, now, can_trade)
         return StepReport(tuple(checks))
 
     # --- control: kill handling, flatten passes, external sales -----------------------
 
-    async def _control_phase(self, now: datetime, can_trade: bool) -> FlattenRequest | None:
+    async def _control_phase(self, now: datetime, can_trade: bool) -> _Control:
         """Cancel entries, latch `kill`/`flatten` and sell external holdings (spec 4.4, 4.4.1,
-        4.7 steps 1-3). Returns the pending flatten request. Never raises (clarification 17)."""
+        4.7 steps 1-3). Returns the pending flatten request with the step's single holdings
+        read (WP 1.6d-1 spec 6). Never raises (clarification 17).
+
+        The latch comes first and never waits on a broker read. With a pending request the
+        fill generation is read next, then the holdings, once for the whole step: the flat
+        check reuses both. A kill-only step reads the holdings only for its external sales
+        (`kill.flatten` and the broker can trade); any other step reads none. A failed read
+        stays "unavailable" for the step: no external sale and never flat. A failed generation
+        read (logged `positions.flatten_read_failed`, `what="generation"`) leaves it `None`:
+        the step is never flat, but the holdings read and the external sales go ahead."""
         request: FlattenRequest | None = None
+        generation: tuple[int, int] | None = None
+        holdings: Sellable | None = None
         try:
             async with self._sessions() as session:
                 request = await read_request(session)
@@ -248,11 +292,22 @@ class PositionManager:
                 reason = "flatten"
             if reason is not None:
                 await self._latch_all(reason)
-                if can_trade:
-                    await self._sell_external(reason, now)
+            if request is not None:
+                try:  # a failed generation read never blocks the holdings read or the sales
+                    async with self._sessions() as session:
+                        generation = await repo.order_fill_generation(session)
+                except Exception:
+                    log.exception("positions.flatten_read_failed", what="generation")
+            if request is not None or (reason is not None and can_trade):
+                try:
+                    holdings = await self._risk.sellable_positions()
+                except Exception:
+                    log.exception("positions.flatten_read_failed")
+            if reason is not None and can_trade and holdings is not None:
+                await self._sell_external(reason, now, holdings)
         except Exception:
             log.exception("positions.control_failed")
-        return request
+        return _Control(request, generation, holdings)
 
     async def _cancel_entries(self, now: datetime) -> None:
         exclude = self._cancel_requested | {
@@ -295,17 +350,14 @@ class PositionManager:
                             "positions.step_failed", position_id=pos.id, symbol=pos.symbol
                         )
 
-    async def _sell_external(self, reason: ExitReason, now: datetime) -> None:
-        """Sell each qualifying broker holding the journal has no position for (4.4.1)."""
-        try:
-            holdings = await self._risk.sellable_positions()
-        except Exception:
-            log.exception("positions.flatten_read_failed")
-            return
+    async def _sell_external(self, reason: ExitReason, now: datetime, holdings: Sellable) -> None:
+        """Sell each qualifying broker holding the journal has no position for (4.4.1), from
+        the step's holdings read. Rows the broker read could not parse (`Sellable.unparsed`,
+        spec 5.1) are not sold; the parsed ones are."""
         async with self._sessions() as session:
             blocked = await repo.open_position_symbols(session)
             blocked |= {o.symbol for o in await repo.unsettled_orders(session) if o.symbol}
-        for held in holdings:
+        for held in holdings.held:
             if held.symbol in blocked:
                 continue
             key: Key = ("ext", held.symbol)
@@ -366,19 +418,19 @@ class PositionManager:
 
     # --- flatten: the guarded flat check (spec 4.7 step 4) ----------------------------
 
-    async def _flat_check(self, request: FlattenRequest, now: datetime, can_trade: bool) -> None:
-        async with self._sessions() as session:
-            g1 = await repo.order_fill_generation(session)
-        holdings: tuple[HeldPosition, ...] | None
-        try:
-            holdings = await self._risk.sellable_positions()
-        except Exception:
-            log.exception("positions.flatten_read_failed")
-            holdings = None
+    async def _flat_check(
+        self, request: FlattenRequest, control: _Control, now: datetime, can_trade: bool
+    ) -> None:
+        """Judge flat from the control phase's generation (`g1`) and holdings read, then the
+        journal reads. A generation or holdings the phase could not read is never flat."""
+        g1 = control.generation
+        holdings = control.holdings
         async with self._sessions() as session:
             positions = await repo.open_positions(session)
             unsettled = await repo.unsettled_orders(session)
-        if holdings == () and not positions and not unsettled:
+        # An unparsed positions row counts like a holding (spec 5.1): it may be one.
+        flat_holdings = holdings is not None and holdings.held == () and holdings.unparsed == 0
+        if g1 is not None and flat_holdings and not positions and not unsettled:
             await self._complete(request, g1, now)
             return
         if not self._due_pending(request, now):
@@ -389,9 +441,7 @@ class PositionManager:
             "positions": [
                 {"position_id": p.id, "symbol": p.symbol, "qty": str(p.qty)} for p in positions
             ],
-            "holdings": "unavailable"
-            if holdings is None
-            else [{"symbol": h.symbol, "qty": str(h.qty)} for h in holdings],
+            "holdings": "unavailable" if holdings is None else _holdings_report(holdings),
             "orders": [
                 {
                     "order_row_id": o.id,
@@ -523,10 +573,12 @@ class PositionManager:
 
     def _trusted_bid(self, symbol: str, now: datetime) -> Decimal | None:
         quote = self._market.quote(symbol)
+        effective = self._market.quote_effective_ts(symbol)
         if (
             quote is None
+            or effective is None
             or self._market.is_stale(symbol)
-            or (now - quote.ts).total_seconds() > self._config.feed.stale_alert_s
+            or (now - effective).total_seconds() > self._config.feed.stale_alert_s
         ):
             return None
         return Decimal(str(quote.bid))
@@ -645,9 +697,10 @@ class PositionManager:
 
     def _alert_unsettled(self, key: Key, sells: Sequence[Order], now: datetime) -> None:
         # An incident row (WP 1.5d-2) is unresolved whatever its broker id, so it is never
-        # reported as in flight: most reasons wait for the operator, and a `fills_missing` row
-        # (WP 1.6b spec 6.1) waits for fills that may never show up; the sync loop books and
-        # clears it if they do.
+        # reported as in flight: most reasons wait for the operator, and a self-clearing one
+        # (`fills_missing`, WP 1.6b spec 6.1; `unreadable_order`, WP 1.6d-1 spec 4.1) waits for
+        # a readable order and fills that may never show up; the sync loop books and clears it
+        # if they do.
         unresolved = [
             r.id
             for r in sells

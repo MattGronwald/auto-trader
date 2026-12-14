@@ -2,29 +2,53 @@
 
 Persists 1m bars, resamples them to the profile's timeframes, keeps rolling in-memory
 history and announces each closed bar as `BarClosed` after persisting it (1m) or appending
-it to history (aggregates, never persisted); a failed event write is not retried: the bar
-stays without its event.
+it to history (aggregates, never persisted).
+
+**Ordered event queue (WP 1.6d-1 spec 3.1).** The feed never publishes on its own call
+path: every event it decides on (`BarClosed`, `SymbolFresh`, `SymbolStale`, `FeedConnected`,
+`FeedDisconnected`) is appended to one in-memory FIFO queue, synchronously, so the queue
+order is the decision order. `deliver()`, its own task (started and stopped by `run core`),
+is the only caller of `EventBus.publish` for them: it publishes the head and pops it only
+once `publish()` returned. A failed event write is retried after `publish_retry_s` (1 s),
+slept outside the bus lock; `feed.publish_failed` at most once per 60 s while the queue is
+not empty, `feed.publish_recovered` once it empties. So a held or failing write never blocks
+the stream handlers (quotes keep updating) or the tick (finalising, staleness), and a latch
+waits for at most the one feed publish in progress. The tick logs `feed.delivery_stalled`
+when the head has waited longer than `DELIVERY_STALL_S`. Queued events are lost on a
+restart, as before: the backfill rebuilds history but announces nothing.
 
 **Verify before finalising.** Alpaca's crypto feed is sparse (minutes without any bar
 are normal), so a missing minute in the stream can't be told apart from a minute
 without trades. Stream bars are therefore only *pending*: persisted and announced as 1m
-right away, but not resampled. When a window of the smallest higher timeframe is due
-(its end + `grace` has passed), one REST fetch for all symbols covers it. REST is
+right away (announced once persisted, see below), but not resampled. When a window of
+the smallest higher timeframe is due (its end + `grace` has passed), one REST fetch for
+all symbols covers it. REST is
 authoritative for valid bars: it adds minutes the stream missed and replaces minutes the
 stream sent differently (persisted, logged as `feed.bar_corrected`, not re-announced).
 Accepted (valid) bars from either source update price age, and stale symbols are marked
 fresh *before* the recovered bars and aggregates are announced, so subscribers see the
-final state. The window is then fed to the resampler in order.
+final state. The window is then fed to the resampler in order, skipping (and logging
+`feed.finalise_duplicate_skipped`) a minute the 1m history already holds. Everything
+after the merge runs without an await: the whole batch is queued, and history, resampler
+and the finalised watermark advance together, before any of it can be published.
 Higher timeframes are built from these verified minutes, so they are complete too.
 If REST keeps failing, the window is closed from stream data after `unverified_after`
 and logged as `feed.unverified_close`. While disconnected nothing is finalised (no flat
 bars made up while blind). A lock serialises stream input and finalising, so nothing
 slips in while a REST request is in flight.
 
+**A failed bar write never raises** (spec 3.1). The minute stays pending (and is resampled
+when its window closes) and is logged `feed.bar_write_failed`; a 1m `BarClosed` is queued
+only once its minute is persisted. Each finalise tick first retries the failed writes
+(before the REST fetch, so a failing fetch does not skip them); the next `on_bar` for the
+symbol or finalise tick then announces it. A minute still unpersisted when its window
+closes is logged `feed.bar_unpersisted`, kept in history (the scanner reads history) and
+announced then, ahead of the window's aggregates; its DB row stays missing or stale.
+
 **Health is split (D11).** Feed health is the websocket connection; before the first
 connection the feed is starting up (no event). Per symbol, price age is the time since
 the last valid bar or quote; past `stale_alert_s` the feed asks REST for the latest bar/quote
-(at most once per symbol per `stale_alert_s`) before publishing `SymbolStale`.
+(at most once per symbol per `stale_alert_s`) before queueing `SymbolStale`.
 
 **Quotes are validated before use.** A quote from the stream or the REST refresh is
 stored only if bid and ask are finite and > 0, bid <= ask (a locked book is fine) and it
@@ -40,6 +64,22 @@ announced, resampled or counted as price age. A bad REST bar does not replace a 
 stream bar; with no stream bar its minute stays missing. Open/close outside [low, high]
 is not checked (owner decision 2026-10-12): whether Alpaca's multi-venue crypto bars do
 that is unknown, and rejecting them could drop real minutes.
+
+**Future timestamps (spec 3.2).** From every source (stream, REST latest, REST verification,
+backfill) a quote with `ts > now + FEED_CLOCK_SKEW_S` (60 s) and a bar whose start is that far
+ahead are refused before they touch `_pending`, `_quotes`, `_observed` or the DB
+(`feed.future_ts_dropped`, error, at most once per symbol and source per 60 s). A bar is judged
+by its start, so a forming minute is never refused. The 60 s is deliberately much looser than
+the entry check's 2 s (`CLOCK_SKEW_TOLERANCE_S`): a host clock running behind makes real quotes
+look like future ones, and refusing them here would remove the Position Manager's trusted bid
+and with it the exits. Check the host clock (NTP) first when it logs. Price age is clamped to
+now (`_observe`), so a forming bar or a quote up to 60 s ahead reads no fresher than now.
+Each stored quote keeps its receipt time; `quote_effective_ts` = `min(quote.ts, received_at)`
+is what exit freshness ages, so a quote stamped ahead stops being a trusted bid
+`stale_alert_s` after receipt at the latest. A quote equal to the stored one (ts, bid, ask)
+is accepted but keeps the first receipt time and leaves price age and staleness alone (a replay
+is no new observation); an equal `ts` with a different book is a new observation. Entry
+validation keeps the raw `Quote.ts`.
 
 **Late bars.** A stream bar for a minute before the finalised window (`late_bars`,
 `feed.late_bar`) never reaches history or aggregates. A finalised minute wins, of any
@@ -84,6 +124,10 @@ BACKFILL_DEADLINE_S = 60.0  # the startup backfill
 # kept, so a handful is normal; the cap bounds memory if the stream misbehaves. Dropping
 # the oldest only loses a fallback that 60 newer late trades already outrank.
 LATE_MINUTES_CAP = 60
+FEED_CLOCK_SKEW_S = 60.0  # a quote or bar start further ahead of the clock is refused (spec 3.2)
+PUBLISH_RETRY_S = 1.0  # back-off after a failed event write (spec 3.1)
+PUBLISH_LOG_EVERY_S = 60.0  # `feed.publish_failed` and `feed.delivery_stalled` at most this often
+DELIVERY_STALL_S = 30.0  # queue head older than this: `feed.delivery_stalled` (as `feed.tick`)
 
 
 # --- events --------------------------------------------------------------------------
@@ -186,6 +230,7 @@ class MarketFeed:
         grace: timedelta = timedelta(seconds=20),
         unverified_after: timedelta = timedelta(seconds=60),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        publish_retry_s: float = PUBLISH_RETRY_S,
     ) -> None:
         self._source = source
         self._sessions = sessions
@@ -206,6 +251,10 @@ class MarketFeed:
         }
         self._lock = asyncio.Lock()
         self._pending: dict[str, dict[datetime, Bar]] = {s: {} for s in symbols}
+        # Pending minutes whose latest version's DB write has not succeeded (retried by the
+        # next finalise tick), and minutes accepted but not yet queued as `BarClosed`.
+        self._unpersisted: dict[str, set[datetime]] = {s: set() for s in symbols}
+        self._unannounced: dict[str, set[datetime]] = {s: set() for s in symbols}
         # Traded bars that arrived after their window was finalised, for a minute the
         # finalised 1m history does not hold; latest version per minute. Risk pricing
         # only (`last_trade`), never history or aggregates, so signals stay unchanged.
@@ -217,12 +266,25 @@ class MarketFeed:
         self._known_from = self._finalized_until
         self._observed: dict[str, datetime] = {}  # latest bar end / quote time per symbol
         self._quotes: dict[str, Quote] = {}
+        self._quote_received: dict[str, datetime] = {}  # when the stored quote was first seen
+        self._future_logged: dict[tuple[str, str], datetime] = {}
         self._stale: set[str] = set()
         self._rest_checked: dict[str, datetime] = {}
         self._connected: bool | None = None
         self.late_bars = 0
         self._density: Counter[str] = Counter()
         self._density_hour: datetime | None = None
+        # Event queue (spec 3.1): each event with its enqueue time, popped only once published.
+        self._outbox: deque[tuple[DomainEvent, datetime]] = deque()
+        self._outbox_ready = asyncio.Event()  # set by `_enqueue` and `stop_delivery`
+        self._idle = asyncio.Event()  # queue empty and no publish in flight
+        self._idle.set()
+        self._publish_retry_s = publish_retry_s
+        self._worker: asyncio.Task[object] | None = None
+        self._stopping = False
+        self._backing_off = False
+        self._failure_logged_at: datetime | None = None
+        self._stall_logged_at: datetime | None = None
 
     # --- queries ---------------------------------------------------------------------
 
@@ -231,6 +293,15 @@ class MarketFeed:
 
     def quote(self, symbol: str) -> Quote | None:
         return self._quotes.get(symbol)
+
+    def quote_effective_ts(self, symbol: str) -> datetime | None:
+        """The stored quote's age reference for exits: `min(quote.ts, received_at)`. A host
+        clock running behind keeps a usable bid at once, and a quote stamped ahead expires
+        `stale_alert_s` after receipt at the latest. None if there is no quote."""
+        quote = self._quotes.get(symbol)
+        if quote is None:
+            return None
+        return min(quote.ts, self._quote_received.get(symbol, quote.ts))
 
     def late_minutes(self, symbol: str) -> int:
         """Late traded minutes held for `last_trade` (bounded, see `LATE_MINUTES_CAP`)."""
@@ -302,8 +373,14 @@ class MarketFeed:
         fetched = await self._source.history(
             self._symbols, start, end, deadline=BACKFILL_DEADLINE_S, backoff=False
         )
+        usable = [
+            b
+            for b in fetched
+            if _valid_bar(b, source="rest")
+            and not self._future(b.ts, now, b.symbol, "backfill", "bar")
+        ]
         async with self._sessions() as session:
-            await repo.upsert_bars(session, [b for b in fetched if _valid_bar(b, source="rest")])
+            await repo.upsert_bars(session, usable)
         for symbol in self._symbols:
             async with self._sessions() as session:
                 stored = await repo.get_bars(session, symbol, "1m", since=start, until=end)
@@ -331,6 +408,8 @@ class MarketFeed:
     async def on_bar(self, bar: Bar) -> None:
         if not _valid_bar(bar, source="stream"):
             return
+        if self._future(bar.ts, self._clock(), bar.symbol, "stream", "bar"):
+            return
         async with self._lock:
             self._observe(bar.symbol, bar.ts + ONE_MINUTE)
             if bar.ts < self._finalized_until:
@@ -338,28 +417,29 @@ class MarketFeed:
                 log.warning("feed.late_bar", symbol=bar.symbol, ts=bar.ts.isoformat())
                 await self._on_late_bar(bar)
             else:
-                new = await self._accept(bar, announce=False)
+                await self._accept(bar)
                 # Freshness before the announcement, as in finalising: subscribers must
                 # never see a fresh bar while the symbol still reads as stale.
-                await self._mark_fresh(bar.symbol)
-                if new:
-                    await self._announce(bar)
+                self._mark_fresh(bar.symbol)
+                self._announce_persisted(bar.symbol)
                 return
-        await self._mark_fresh(bar.symbol)
+        self._mark_fresh(bar.symbol)
 
     async def on_quote(self, quote: Quote) -> None:
         if self._accept_quote(quote, source="stream"):
-            await self._mark_fresh(quote.symbol)
+            self._mark_fresh(quote.symbol)
 
     async def tick(self) -> None:
-        """Run every ~second: connection state, verified finalising, staleness, density."""
+        """Run every ~second: delivery stall, connection state, verified finalising,
+        staleness, density."""
         now = self._clock()
+        self._check_delivery(now)
         connected = self._source.connected()
         if not connected and self._connected is None:
             return  # still starting up: never connected yet is not an outage
         if connected != self._connected:
             self._connected = connected
-            await self._bus.publish(FeedConnected() if connected else FeedDisconnected())
+            self._enqueue(FeedConnected() if connected else FeedDisconnected())
             log.warning("feed.connected" if connected else "feed.disconnected")
         if not connected:
             return
@@ -368,6 +448,98 @@ class MarketFeed:
             await self._check_age(symbol, now)
         self._log_density(now)
 
+    # --- event delivery (spec 3.1) ---------------------------------------------------
+
+    def _enqueue(self, event: DomainEvent) -> None:
+        """Queue `event` behind every event decided before it; never awaits."""
+        self._outbox.append((event, self._clock()))
+        self._idle.clear()
+        self._outbox_ready.set()
+
+    async def deliver(self) -> None:
+        """The delivery worker, the only caller of `publish()` for feed events. Publishes the
+        queue head and pops it once `publish()` returned; a failed publish keeps it and is
+        retried after `publish_retry_s`, slept outside the bus lock (it follows the raising
+        `publish()`), so a latch waits for at most this one publish. Catches every
+        `Exception` of a publish: it ends only when cancelled, or on `stop_delivery()`."""
+        self._worker = asyncio.current_task()
+        while True:
+            if not self._outbox:
+                self._idle.set()
+                if self._stopping:
+                    return
+                self._outbox_ready.clear()
+                await self._outbox_ready.wait()
+                continue
+            if await self._publish_head():
+                continue
+            if self._stopping:
+                return  # stop at the first failed publish: the rest is dropped
+            self._backing_off = True
+            try:
+                await asyncio.sleep(self._publish_retry_s)
+            finally:
+                self._backing_off = False
+
+    async def _publish_head(self) -> bool:
+        event = self._outbox[0][0]
+        try:
+            await self._bus.publish(event)
+        except Exception as e:
+            now = self._clock()
+            last = self._failure_logged_at
+            if last is None or (now - last).total_seconds() >= PUBLISH_LOG_EVERY_S:
+                self._failure_logged_at = now
+                log.warning(
+                    "feed.publish_failed",
+                    event_type=type(event).__name__,
+                    symbol=getattr(event, "symbol", None),
+                    queue_len=len(self._outbox),
+                    error=repr(e),
+                )
+            return False
+        self._outbox.popleft()
+        if not self._outbox and self._failure_logged_at is not None:
+            self._failure_logged_at = None
+            log.info("feed.publish_recovered")
+        return True
+
+    async def delivered(self) -> None:
+        """Wait until the queue is empty and no publish is in flight."""
+        await self._idle.wait()
+
+    async def stop_delivery(self) -> None:
+        """Teardown: drain the queue, stopping at the first failed publish (with the journal
+        down, retrying would take the whole budget and leave `bus.close` none), then stop the
+        worker. Whatever is still queued is dropped (`feed.events_dropped`), also when this is
+        cancelled at the teardown deadline."""
+        self._stopping = True
+        worker = self._worker
+        try:
+            if worker is not None and not worker.done() and not self._backing_off:
+                self._outbox_ready.set()
+                await asyncio.wait({worker})
+        finally:
+            if worker is not None:
+                worker.cancel()
+            if self._outbox:
+                log.error("feed.events_dropped", count=len(self._outbox))
+                self._outbox.clear()
+            self._idle.set()
+
+    def _check_delivery(self, now: datetime) -> None:
+        """`feed.delivery_stalled` when the queue head waited past `DELIVERY_STALL_S`: a hung
+        publish or a dead worker is otherwise silent, as the tick never awaits one."""
+        if not self._outbox:
+            return
+        waited = (now - self._outbox[0][1]).total_seconds()
+        last = self._stall_logged_at
+        if waited > DELIVERY_STALL_S and (
+            last is None or (now - last).total_seconds() >= PUBLISH_LOG_EVERY_S
+        ):
+            self._stall_logged_at = now
+            log.error("feed.delivery_stalled", waited_s=waited, queue_len=len(self._outbox))
+
     # --- verified finalising ---------------------------------------------------------
 
     async def _finalize_due(self, now: datetime) -> None:
@@ -375,6 +547,11 @@ class MarketFeed:
         if due_end <= self._finalized_until:
             return
         async with self._lock:
+            # 0. Retry failed bar writes first, so a failing verify fetch (the early
+            #    return below) does not also skip them.
+            for symbol in self._symbols:
+                for ts in sorted(self._unpersisted[symbol]):
+                    await self._persist(self._pending[symbol][ts])
             start = self._finalized_until
             try:
                 verified = await self._source.history(self._symbols, start, due_end)
@@ -390,31 +567,49 @@ class MarketFeed:
             #    stream missed and corrects minutes the stream delivered differently.
             #    Persisted and price age updated, but nothing announced yet. An invalid
             #    REST bar is dropped: the stream's version (if any) stays.
-            recovered: list[Bar] = []
             for b in verified:
                 if not _valid_bar(b, source="rest"):
+                    continue
+                if self._future(b.ts, now, b.symbol, "rest_verify", "bar"):
                     continue
                 old = self._pending[b.symbol].get(b.ts)
                 if old is not None and old != b:
                     log.info("feed.bar_corrected", symbol=b.symbol, ts=b.ts.isoformat())
-                if old != b and await self._accept(b, announce=False):
-                    recovered.append(b)
+                if old != b:
+                    await self._accept(b)
+            # Steps 2-5 never await: the whole batch is decided and queued before any
+            # publish can run, and history, resampler and `_finalized_until` advance together.
             # 2. Freshness first, so subscribers of the bars below see the final state.
             for symbol in self._symbols:
-                await self._mark_fresh(symbol)
-            # 3. Announce recovered minutes, then the verified aggregates.
-            for b in recovered:
-                await self._announce(b)
+                self._mark_fresh(symbol)
+            # 3. A closing minute whose write still fails is logged and kept in history (the
+            #    scanner reads history), announced or not (a failed REST correction of an
+            #    announced minute is not in `_unannounced`). Then announce the persisted
+            #    unannounced minutes; a later window's minute still failing to write stays
+            #    unannounced until a retry succeeds or its own window closes.
+            for symbol in self._symbols:
+                for ts in sorted(t for t in self._unpersisted[symbol] if t < due_end):
+                    self._unpersisted[symbol].discard(ts)
+                    log.error("feed.bar_unpersisted", symbol=symbol, ts=ts.isoformat())
+                self._announce_persisted(symbol)
+            # 4. History and the verified aggregates. A minute the 1m history already holds
+            #    is skipped (should never happen: it would be counted twice).
             for symbol in self._symbols:
                 for ts in sorted(t for t in self._pending[symbol] if t < due_end):
                     b = self._pending[symbol].pop(ts)
+                    if self._finalised(symbol, ts):
+                        log.error(
+                            "feed.finalise_duplicate_skipped", symbol=symbol, ts=ts.isoformat()
+                        )
+                        continue
                     self._append(b)
                     for higher in self._resampler.add(b):
                         self._append(higher)
-                        await self._announce(higher)
+                        self._announce(higher)
             for higher in self._resampler.close_until(due_end + self._grace):
                 self._append(higher)
-                await self._announce(higher)
+                self._announce(higher)
+            # 5. The window is final.
             self._finalized_until = due_end
             for symbol in self._symbols:
                 self._prune_late(symbol)
@@ -442,12 +637,9 @@ class MarketFeed:
             async with self._sessions() as session:
                 await repo.upsert_bars(session, [bar], overwrite=False)
             return
-        for b in reversed(history):
-            if b.ts <= bar.ts:
-                if b.ts == bar.ts:
-                    log.info("feed.late_bar_ignored", symbol=bar.symbol, ts=bar.ts.isoformat())
-                    return
-                break
+        if self._finalised(bar.symbol, bar.ts):
+            log.info("feed.late_bar_ignored", symbol=bar.symbol, ts=bar.ts.isoformat())
+            return
         async with self._sessions() as session:
             await repo.upsert_bars(session, [bar])
         late = self._late.setdefault(bar.symbol, {})
@@ -473,26 +665,57 @@ class MarketFeed:
 
     # --- internals -------------------------------------------------------------------
 
-    async def _accept(self, bar: Bar, *, announce: bool = True) -> bool:
+    async def _accept(self, bar: Bar) -> bool:
         """New, duplicate or corrected bar for an unfinalised window: keep the latest
-        version, persist it, update price age. Returns whether the minute is new; it is
-        announced (if `announce`) only the first time."""
+        version, persist it, update price age. Returns whether the minute is new; a new
+        minute joins `_unannounced` (the caller queues it once persisted). A failed write
+        never raises: the minute joins `_unpersisted`."""
         new = bar.ts not in self._pending[bar.symbol]
         self._pending[bar.symbol][bar.ts] = bar
         self._observe(bar.symbol, bar.ts + ONE_MINUTE)
-        async with self._sessions() as session:
-            await repo.upsert_bars(session, [bar])
         if new:
             self._density[bar.symbol] += 1
-            if announce:
-                await self._announce(bar)
+            self._unannounced[bar.symbol].add(bar.ts)
+        await self._persist(bar)
         return new
+
+    async def _persist(self, bar: Bar) -> None:
+        """Write `bar`; on failure keep its minute in `_unpersisted` and log a warning."""
+        try:
+            async with self._sessions() as session:
+                await repo.upsert_bars(session, [bar])
+        except Exception as e:
+            self._unpersisted[bar.symbol].add(bar.ts)
+            log.warning(
+                "feed.bar_write_failed", symbol=bar.symbol, ts=bar.ts.isoformat(), error=repr(e)
+            )
+            return
+        self._unpersisted[bar.symbol].discard(bar.ts)
+
+    def _announce_persisted(self, symbol: str) -> None:
+        """Queue `symbol`'s unannounced minutes that are persisted, in minute order."""
+        ready = self._unannounced[symbol] - self._unpersisted[symbol]
+        for ts in sorted(ready):
+            self._announce(self._pending[symbol][ts])
+        self._unannounced[symbol] -= ready
+
+    def _finalised(self, symbol: str, ts: datetime) -> bool:
+        """Whether the 1m history holds minute `ts`."""
+        for b in reversed(self._history.get((symbol, "1m"), ())):
+            if b.ts <= ts:
+                return b.ts == ts
+        return False
 
     def _append(self, bar: Bar) -> None:
         self._history.setdefault((bar.symbol, bar.timeframe), deque()).append(bar)
 
     def _accept_quote(self, quote: Quote, *, source: str) -> bool:
         """Store `quote` if it is a usable, newer top of book; the only way in."""
+        now = self._clock()
+        if self._future(
+            quote.ts, now, quote.symbol, "rest_latest" if source == "rest" else source, "quote"
+        ):
+            return False
         stored = self._quotes.get(quote.symbol)
         # First: NaN fails every comparison below and (inf, inf) looks like a locked book.
         if not (math.isfinite(quote.bid) and math.isfinite(quote.ask)):
@@ -504,8 +727,18 @@ class MarketFeed:
         elif stored is not None and quote.ts < stored.ts:
             reason = "out of order"
         else:
+            # A replay of the stored quote is no new observation: it keeps the first receipt
+            # and leaves price age alone (observing its ts again, clamped to the later now,
+            # would refresh the stale clock and delay a stale exit; Codex r1 on PR #59).
+            replay = stored is not None and (stored.ts, stored.bid, stored.ask) == (
+                quote.ts,
+                quote.bid,
+                quote.ask,
+            )
             self._quotes[quote.symbol] = quote
-            self._observe(quote.symbol, quote.ts)
+            if not replay:
+                self._quote_received[quote.symbol] = now
+                self._observe(quote.symbol, quote.ts)
             return True
         log.info(
             "feed.quote_rejected",
@@ -518,19 +751,41 @@ class MarketFeed:
         )
         return False
 
+    def _future(self, ts: datetime, now: datetime, symbol: str, source: str, kind: str) -> bool:
+        """Whether `ts` is more than `FEED_CLOCK_SKEW_S` ahead of `now`; logs it
+        (`feed.future_ts_dropped`, at most once per symbol and source per 60 s)."""
+        if ts <= now + timedelta(seconds=FEED_CLOCK_SKEW_S):
+            return False
+        key = (symbol, source)
+        last = self._future_logged.get(key)
+        if last is None or now - last >= timedelta(seconds=PUBLISH_LOG_EVERY_S):
+            self._future_logged[key] = now
+            log.error(
+                "feed.future_ts_dropped",
+                symbol=symbol,
+                source=source,
+                kind=kind,
+                ts=ts.isoformat(),
+                now=now.isoformat(),
+            )
+        return True
+
     def _observe(self, symbol: str, ts: datetime) -> None:
+        """Record a bar end or quote time, clamped to now: a forming bar's end and a quote
+        up to `FEED_CLOCK_SKEW_S` ahead must not read fresher than now."""
+        ts = min(ts, self._clock())
         if symbol not in self._observed or ts > self._observed[symbol]:
             self._observed[symbol] = ts
 
-    async def _announce(self, bar: Bar) -> None:
-        await self._bus.publish(
+    def _announce(self, bar: Bar) -> None:
+        self._enqueue(
             BarClosed(symbol=bar.symbol, timeframe=bar.timeframe, bar_ts=bar.ts, close=bar.close)
         )
 
-    async def _mark_fresh(self, symbol: str) -> None:
+    def _mark_fresh(self, symbol: str) -> None:
         if symbol in self._stale and not self._too_old(symbol, self._clock()):
             self._stale.discard(symbol)
-            await self._bus.publish(SymbolFresh(symbol=symbol))
+            self._enqueue(SymbolFresh(symbol=symbol))
             log.info("feed.symbol_fresh", symbol=symbol)
 
     def _too_old(self, symbol: str, now: datetime) -> bool:
@@ -545,13 +800,13 @@ class MarketFeed:
             self._rest_checked[symbol] = now
             await self._refresh_from_rest(symbol)
             if not self._too_old(symbol, now):
-                await self._mark_fresh(symbol)
+                self._mark_fresh(symbol)
                 return
         if symbol not in self._stale:
             self._stale.add(symbol)
             seen = self._observed.get(symbol)
             age = (now - seen).total_seconds() if seen else float("inf")
-            await self._bus.publish(SymbolStale(symbol=symbol, age_s=age))
+            self._enqueue(SymbolStale(symbol=symbol, age_s=age))
             log.warning("feed.symbol_stale", symbol=symbol, age_s=age)
 
     async def _refresh_from_rest(self, symbol: str) -> None:
@@ -561,7 +816,11 @@ class MarketFeed:
         except Exception:
             log.exception("feed.rest_refresh_failed", symbol=symbol)
             return
-        if latest.bar is not None and _valid_bar(latest.bar, source="rest"):
+        if (
+            latest.bar is not None
+            and _valid_bar(latest.bar, source="rest")
+            and not self._future(latest.bar.ts, self._clock(), symbol, "rest_latest", "bar")
+        ):
             self._observe(symbol, latest.bar.ts + ONE_MINUTE)
         if latest.quote is not None:
             self._accept_quote(latest.quote, source="rest")

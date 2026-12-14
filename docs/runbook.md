@@ -7,9 +7,9 @@ Requirements live in `SPEC.md`, delivery status in `PLAN.md`.
 The examples assume the default `config.yaml` (journal `data/autotrader.db`, SQLite). Run SQL with
 `sqlite3 data/autotrader.db`. Never delete journal rows; change only the columns a procedure names.
 
-## Current limits (WP 1.6b)
+## Current limits (WP 1.6d-1)
 
-- `run core` connects `AlpacaBroker`, which cannot place orders until WP 1.6d: its order writes
+- `run core` connects `AlpacaBroker`, which cannot place orders until WP 1.6d-2: its order writes
   (submit, cancel) raise `OrderMethodsUnavailable` and `can_place_orders()` is false. Single-order
   reads and the client-id lookup work since WP 1.6a, and since WP 1.6b `order_fills` reads an
   order's executions from Alpaca's `FILL` activities, so a linked order with fills books and
@@ -31,13 +31,16 @@ The examples assume the default `config.yaml` (journal `data/autotrader.db`, SQL
   `fills_missing` after 80 s (see "Missing fills (`fills_missing`)"). A sell row whose fills
   never appear is settled from the order status with `autotrader repair fills-missing`; a buy
   row has no repair (see "A buy order whose fills are missing").
-- A linked row whose `order_fills` fails deterministically (a malformed activity of our own
-  order, more than 1,000 fills) fails every sync pass like a malformed `get_order` (see "A linked
-  order whose read keeps failing"); a bounded path is a precondition of WP 1.6d. A hanging
-  `order_fills` of an ordinary linked row can still use up an entry's I/O budget (10 s), as a
-  hanging `get_order` can (WP 1.6d item).
+- A linked row whose order read the broker answers unusably (a malformed `get_order` or
+  `order_fills` answer, a 404 without a JSON object body) is bounded: 80 s after its first such
+  read it becomes the self-clearing incident `unreadable_order` (see "Unreadable order
+  (`unreadable_order`)"). Any other read failure that persists (an HTTP error status, a
+  timeout, an off-pattern broker id) has no bound and fails entries on every symbol while it
+  lasts (see "A linked order whose read keeps failing"). A hanging `order_fills` or `get_order`
+  of an ordinary linked row can still use up an entry's I/O budget (10 s; fail-closed, that
+  entry rejects; PLAN §4 "Later WPs").
 - With `SimBroker` the Cycle Runner places entries once admission opens; with `AlpacaBroker`
-  admission stays disabled until WP 1.6d (`cycle.admission_disabled`, reason `broker cannot place
+  admission stays disabled until WP 1.6d-2 (`cycle.admission_disabled`, reason `broker cannot place
   orders`), so `run core` places no entries there. The rejection reasons in "Entries rejected"
   below are enforced by `RiskEngine.check()` for every admitted candidate. How admission opens
   is in "Startup and admission".
@@ -45,7 +48,7 @@ The examples assume the default `config.yaml` (journal `data/autotrader.db`, SQL
   looked up by its client id for 80 s, then becomes an incident. The resolver never marks
   `not_submitted` by itself and never retries the order: the operator repairs it with
   `autotrader repair` (see "Resolving an order incident"). On `AlpacaBroker` the lookup and `repair link` work since WP 1.6a; no order rows
-  exist there before 1.6d enables writes, so no such incident arises in production yet.
+  exist there before 1.6d-2 enables writes, so no such incident arises in production yet.
 - Recovering from an `oversell` anomaly is `autotrader repair oversell` (see "Manual coins in a
   traded symbol").
 - An external sale that failed is retried only after the order-sync loop has settled the failed
@@ -68,11 +71,13 @@ loop, `admission.ready` (every second), opens admission, once and for good, when
    `cash reconciliation failed` in "Entries rejected"). The first clear observation starts the
    proof; a fault seen again before admission opens restarts it.
 3. A Position Manager step that started after that observation evaluated every open position
-   (`evaluated` or `latched`; none open also counts).
+   (`evaluated` or `latched`; none open also counts), the latest finished step did not raise, and
+   no step has been running longer than 30 s.
 4. The holdings check passed: for every symbol with an open journal position or a dust balance,
    journal qty + dust is at most the broker's total qty. A larger broker holding is fine (with
    Alpaca the broker normally holds up to 1e-9 per booked buy fill more, the coin-fee rounding).
-   It runs only until admission opens; the cash check keeps running every 60 s regardless.
+   It runs only until admission opens, reading the broker at most every 10 s after a short or
+   failed check; the cash check keeps running every 60 s regardless.
 
 Open admission logs `cycle.admission_open` (info). If it is still closed 3 x the snapshot interval
 after the start (3 min by default), `cycle.admission_waiting` (warning) logs `unmet` (the open
@@ -98,7 +103,7 @@ These disable admission until the next restart; the exits keep running. Each log
 
 | Reason | Level | What to do |
 |---|---|---|
-| `broker cannot place orders` | warning | Expected with `AlpacaBroker` before WP 1.6d. Nothing to fix. |
+| `broker cannot place orders` | warning | Expected with `AlpacaBroker` before WP 1.6d-2. Nothing to fix. |
 | `backfill failed` | error | The history backfill raised (`feed.backfill_failed`) and the scanner is not subscribed. Since WP 1.6c-1 the backfill makes no retries: a single 429 or 504, or its 60 s deadline (`alpaca data history exceeded 60 s`), fails it. Restart once the data API answers. |
 | `recover failed` | error | `recover()` raised (traceback in the log). Fix the cause (usually the journal or a hung database), then restart. Candidates are logged as dropped meanwhile. |
 
@@ -119,8 +124,10 @@ exit. Check `mode` against `ALPACA_PAPER` in `.env`; nothing runs until they agr
   generation moved. The line then names `unsettled order rows` instead of a holdings cause. A
   discard on a moved generation with nothing left unsettled (an order settled during the check)
   carries the same label for one tick. A row that settles clears it on the next tick. A resolver incident stays until `autotrader repair` settles it (see "Resolving an
-  order incident"; stop the core, repair, restart), except `fills_missing`, which settles and
-  clears itself once Alpaca shows the fills (see "Missing fills (`fills_missing`)").
+  order incident"; stop the core, repair, restart), except a self-clearing one: `fills_missing`
+  settles and clears itself once Alpaca shows the fills (see "Missing fills (`fills_missing`)"),
+  `unreadable_order` once the order reads cleanly and settles (see "Unreadable order
+  (`unreadable_order`)").
 - **`positions not evaluated`** (`positions` lists each position with `no_bid` or `failed`):
   - `no_bid`: no trusted bid for a held symbol. If the feed is down or stale, wait for it to
     return. A symbol outside the profile's universe is never quoted; `admission.unquoted_holdings`
@@ -140,21 +147,28 @@ exit. Check `mode` against `ALPACA_PAPER` in `.env`; nothing runs until they agr
 - **`no position manager step since the cash check`** (`unmet`): transient, clears on the next
   `positions.manage` step. If it persists, look for `positions.manage` stalls or
   `positions.step_failed`.
+- **`position manager step failed`** (`unmet`): the latest `positions.manage` step raised (or was
+  cancelled at shutdown); admission stays closed until a later step completes. Look for
+  `positions.step_failed` and the loop's error log.
+- **`position manager step hung`** (`unmet`): a step has been running longer than 30 s
+  (`MANAGE_STALL_S`); admission is closed while it runs and reopens when a step completes.
+  Look for `positions.manage` stall logs (a broker or journal call that does not return).
 - **`holdings short`** (`admission.holdings_short`, error: `symbol`, `journal_qty`, `dust`,
   `broker_qty`): the journal claims more than the broker holds. Investigate (a manual sale, a
   missed fill, a withdrawal) and correct the journal by hand; this includes a dust-only symbol
   whose coins were sold by hand (no open position, `broker_qty` 0). Nothing flattens or sells
   automatically. A symbol is logged once per distinct set of figures and again if it stops being
   short and comes back; after a cash-fault reset the same shortfall is not logged again, but the
-  waiting log still names it under `short`.
+  waiting log still names it under `short`. While short, the check reads the broker again at
+  most every 10 s.
 - **`holdings check not completed`:** a read of the holdings check failed: the broker, journal or
   cash-guard read raised (`admission.holdings_read_failed`, warning, once per failure streak) and
-  is retried every tick. Check the broker connection (and the journal database) if the line
+  is retried after 10 s. Check the broker connection (and the journal database) if the line
   persists. An order in flight is not reported here but as `unsettled order rows`. Without a
   read-failed line it can also appear for one tick after a passed check was dropped because an
   order changed the journal; it re-runs on the next tick.
 
-Known costs (revisited in WP 1.6):
+Known costs (accepted, SPEC §4.7):
 
 - An exit left unsettled after the cash check (an incident, or a sell that never settles) keeps
   admission closed until it settles or is repaired.
@@ -165,16 +179,17 @@ Known costs (revisited in WP 1.6):
   unsettled order rows before and after the cash check; the per-cause lines
   (`admission.holdings_short`, `admission.holdings_read_failed`, `positions.*`,
   `risk.cash_fault_set`) have the details.
-- The holdings check reads the broker's positions every tick until it passes, except while an
-  order row is unsettled at its first guard read. A cash fault set and cleared between two ticks
-  is not seen.
+- The holdings check reads the broker's positions until it passes: the first check after the
+  clear cash observation (and the first after a cash-fault reset) at once, then, after a short
+  or failed read, at most every 10 s. A check skipped while an order row is unsettled at its
+  first guard read starts no wait. A cash fault set and cleared between two ticks is not seen.
 
 ## Entries rejected
 
 `RiskEngine.check()` rejects an entry with one of these reasons. Each reason in the table
 below is a gather-time rejection: a persisted risk decision, no pause is set and no order row is
 written (the pre-submit case after the table is different). Exits are never affected. With
-`AlpacaBroker` `run core` calls no `check()` until WP 1.6d (admission is disabled), so there these
+`AlpacaBroker` `run core` calls no `check()` until WP 1.6d-2 (admission is disabled), so there these
 describe what the engine will do.
 
 | Reason | Meaning | Clears when |
@@ -183,9 +198,9 @@ describe what the engine will do.
 | `equity snapshot overdue` | The snapshot loop has not committed a snapshot yet in this process, or the last one is older than 120 s. | A snapshot loop commit (within 60 s once the loop is healthy). |
 | `cash reconciliation failed` | The ledger cash check has not completed since startup, or its guard, snapshot or check stage raised. | A completed cash check with result baseline, ok or discrepancy (not `skipped`). After a `CommitUncertain` error it holds until the core is restarted. A completed check can also be `skipped`: the ledger skips the comparison when any order row has `settled_at` NULL (at either guard read) or the order/fill generation (`max(orders.id)`, fill watermark) moved between the reads. A skipped check neither sets nor clears the fault and logs no `ledger.cash_check_failed`, so after a restart one stuck unsettled row keeps entries rejected, and keeps admission closed (see "Startup and admission"). Find it with `SELECT id, symbol, side, status FROM orders WHERE settled_at IS NULL;` and settle it (see below). |
 | `unsettled sell on <SYM>` | An order row with side `sell` and `settled_at` NULL exists on that symbol. | The ledger settles the row. A `pending`/`unknown` sell without a broker id is linked by the resolver, or becomes an incident that stays until `autotrader repair` (see "Resolving an order incident") settles it. |
-| `quote <age> s old > <bound> s`, `last trade <age> s old > <bound> s` | The entry symbol's quote (`Quote.ts`, Alpaca's last book change) or last trade (end of the newest 1m bar with volume > 0, a late stream bar included for a minute the finalised history does not hold) is older than `risk.max_quote_age_s` (60) / `risk.max_last_trade_age_s` (120), measured right after the snapshot was built (D25). Expected on quiet symbols: quotes arrive only on book changes and crypto bars are sparse. | A newer quote or traded bar for the symbol. Nothing to fix per entry; if it rejects most entries, compare the `quote_age_s` / `last_trade_age_s` fields of `scanner.candidate` with the bounds (the bounds are set from that log before WP 1.6d; changing them is a profile edit and restart). |
+| `quote <age> s old > <bound> s`, `last trade <age> s old > <bound> s` | The entry symbol's quote (`Quote.ts`, Alpaca's last book change) or last trade (end of the newest 1m bar with volume > 0, a late stream bar included for a minute the finalised history does not hold) is older than `risk.max_quote_age_s` (60) / `risk.max_last_trade_age_s` (120), measured right after the snapshot was built (D25). Expected on quiet symbols: quotes arrive only on book changes and crypto bars are sparse. | A newer quote or traded bar for the symbol. Nothing to fix per entry; if it rejects most entries, compare the `quote_age_s` / `last_trade_age_s` fields of `scanner.candidate` with the bounds (the bounds are set from that log before WP 1.6d-2 enables writes; changing them is a profile edit and restart). |
 | `quote timestamp missing`, `last trade timestamp missing` | The snapshot has the price but no timestamp for it. An unknown age never passes. | A quote or traded bar with its timestamp. If it persists, the feed is not storing timestamps: a bug, report it. |
-| `quote timestamp <s> s ahead of clock`, `last trade timestamp <s> s ahead of clock` | The timestamp lies more than 2 s (`CLOCK_SKEW_TOLERANCE_S`) after the engine's clock. | Check the host clock (NTP) first. If the clock is right, the feed holds a far-future quote or bar: the feed keeps the newest timestamp, so such a quote freezes the symbol's quote (a known feed problem, PLAN §4, to be fixed before 1.6d). Quotes are held in memory only, so a core restart clears a frozen quote unless the source keeps sending it (then report it); a far-future bar is stored with the bars, report it. |
+| `quote timestamp <s> s ahead of clock`, `last trade timestamp <s> s ahead of clock` | The timestamp lies more than 2 s (`CLOCK_SKEW_TOLERANCE_S`) after the engine's clock. | Check the host clock (NTP) first. If the clock is right, the feed holds a quote stamped up to 60 s ahead, or a bar starting up to 60 s ahead (its end, the last-trade time, up to 2 min ahead): the feed refuses anything further ahead (`feed.future_ts_dropped`, see "Log lines to act on") and refuses a quote older than the stored one, so such a quote holds the symbol's quote, and this rejection, for at most about 60 s, until the clock catches up with it. If it recurs, report it with the `feed.future_ts_dropped` lines. |
 | `buying power unavailable` | The broker's account read had no usable buying power (Alpaca `non_marginable_buying_power` missing, malformed or negative; log `broker.buying_power_unavailable` with the request id). Only entries reject; startup, snapshots, the cash check and exits are unaffected. | The next account read with a valid value. If it persists, check the account at Alpaca and the response shape (`docs/alpaca-notes.md`). |
 | `notional <N> above broker maximum <M>` | `qty × entry limit` exceeds the broker's per-order maximum (Alpaca $200,000). The entry rejects; it is never shrunk to fit. | Nothing per entry; at PoC size it should not occur. If it does, check the sizing caps in the profile. |
 | `held position <SYM> has no current price (<age fault>)` | A non-dust holding's last trade fails the last-trade age rule at the decision (the cause in brackets). Without brackets: the feed has no last trade for it or the symbol is stale. Its value is unknown, so exposure cannot be checked; cost basis is not used. Unpriced dust is ignored. | A fresh traded bar on the held symbol. A quiet held symbol keeps blocking further entries meanwhile; exits are unaffected. A holding of a symbol outside the profile universe (e.g. bought by hand) is never priced and blocks every entry until it is sold (flatten sells it as an external sale). |
@@ -259,6 +274,41 @@ the real fills by a few cents, so one `CashDiscrepancy` right after the row sett
 - `alpaca.ack_mismatch` (error, with the broker order id): a submit ack did not echo our client
   id, symbol, side, type, time in force, qty or limit price. The row stays `unknown` and the
   resolver decides (typically a `client_id_mismatch` incident); check the named order at Alpaca.
+- `alpaca.ack_invalid` (error: `order_id`, `request_id`, `reason`): a submit ack whose order state
+  contradicts itself (`filled` without its full qty, a negative or over-filled `filled_qty`). The
+  submit raises, the row stays `unknown` and the resolver decides; check the named order at
+  Alpaca and keep the request id for support.
+- `alpaca.position_unparsed` (error: `skipped`, `request_id`; at most every 60 s, never the raw
+  symbol): a positions read had crypto rows whose symbol cannot be mapped. See "Positions read
+  refused or partial".
+- `risk.order_sync_failed` (error: `order_row`, `error`, `error_type`): a linked row's read
+  failed. The first failure of each exception type per row carries the traceback; after that the
+  row logs at most once per 60 s. `error_type` `MalformedResponse` is the bounded case ("Unreadable
+  order (`unreadable_order`)"); any other type that persists is "A linked order whose read keeps
+  failing".
+- `feed.publish_failed` (warning: `event_type`, `symbol`, `queue_len`, `error`; at most every
+  60 s): the feed could not write an event (`BarClosed`, `SymbolFresh`, ...) to the journal. The
+  event stays at the head of the feed's queue and is retried every second, in order; quotes,
+  finalising and exits go on meanwhile. `feed.publish_recovered` (info) once the queue is empty.
+  If it persists, check the journal database (disk, lock). `feed.delivery_stalled` (error:
+  `waited_s`, `queue_len`) says the queue head has waited more than 30 s (a write that hangs, or
+  a delivery worker that died; a dead worker also stops the core with `core.failed`).
+- `feed.events_dropped` (error: `count`): at shutdown the feed's queue still held that many
+  events (the drain hit the deadline or a failing write). They are lost, as on a restart: the
+  bars are in history and the journal; only their events were never published. Nothing to do
+  unless it is frequent (then the journal is slow at shutdown).
+- `feed.bar_write_failed` (warning: `symbol`, `ts`, `error`): a 1m bar could not be written to
+  the journal. It stays in memory and is retried by the next finalise tick; its `BarClosed` is
+  published once the write succeeds. `feed.bar_unpersisted` (error: `symbol`, `ts`): the
+  minute's window closed with the write still failing. The bar is in history (signals use it)
+  and announced, but its DB row is missing or stale; the next restart's backfill rewrites it within the backfill window.
+  Check the journal database if either repeats.
+- `feed.future_ts_dropped` (error: `symbol`, `source`, `kind`, `ts`, `now`; at most once per
+  symbol and source per 60 s): a quote or bar stamped more than 60 s ahead of the host clock was
+  refused. **Check the host clock (NTP) first**: a clock running behind makes real data look like
+  the future, and the refused quotes leave held symbols without a trusted bid (only time and,
+  when enabled, stale exits fire). If the clock is right, the source sent a wrong timestamp:
+  report it with `source`.
 - `core.watchdog_late_start` (stderr JSON): the shutdown watchdog was armed without having been
   started up front, so it started its thread inside the stop path (signal-safety risk). It still
   guards the stop; report it as a bug.
@@ -336,15 +386,21 @@ What the core does while a request is pending (every Position Manager step, 1 s)
 2. latches `flatten` on every open journal position without a trigger and exits it, retrying with
    backoff (1, 2, 4 ... s, capped at 30 s; `positions.exit_failing` after 3 failures);
 3. sells broker holdings that have no journal position as external sales (see below);
-4. reports flat only when no non-dust broker holding, no open journal position and no unsettled
-   order row of either side remain. An unsettled row on any symbol, however old, blocks flat.
+4. reports flat only when no non-dust broker holding, no unparsed broker positions row, no open
+   journal position and no unsettled order row of either side remain. An unsettled row on any
+   symbol, however old, blocks flat.
+
+Steps 3 and 4 share one broker positions read per step, taken after the latching; a failed read
+leaves the step without external sales and not flat, and the next step reads again. Each exit
+still reads the broker's free qty itself.
 
 While not flat it logs `positions.flatten_pending` and refreshes `flatten_result` every 10 s with
 `{request_ts, flat: false, remaining, ts}` (plus `reason: "broker cannot place orders"` when the
 broker cannot trade). `remaining` holds:
 - `positions`: `[{position_id, symbol, qty}]`, the open journal positions;
-- `holdings`: `[{symbol, qty}]`, the non-dust broker holdings, or `"unavailable"` when the broker
-  read failed;
+- `holdings`: `[{symbol, qty}]`, the non-dust broker holdings, plus `{"unparsed": n}` while the
+  broker's positions read has rows it cannot parse (see "Positions read refused or partial"), or
+  `"unavailable"` when the broker read failed;
 - `orders`: `[{order_row_id, symbol, side, status, age_s, unresolved, incident, anomaly}]`, every unsettled
   order row. `unresolved` is true for a `pending`/`unknown` row without a broker id and for any
   order incident; `incident` is the row's incident reason or null; `anomaly` is the row's latest
@@ -362,11 +418,20 @@ clears the request, publishes `FlattenCompleted` and logs `positions.flat`.
 `flatten --cancel` clears a pending request and records `flatten_result = {request_ts, flat:
 false, cancelled: true}` (exit 0; `no flatten request pending` if there was none). It does not
 lift the pause and does not un-latch triggers already set. Cancel a request that cannot finish
-(for example with Alpaca before WP 1.6d): otherwise it latches `flatten` on every new position
+(for example with Alpaca before WP 1.6d-2): otherwise it latches `flatten` on every new position
 after a resume.
 
+**Dust that adds up to a holding.** Every closed position writes its sub-`min_qty` remainder off
+as dust (`symbol_dust`). Several such remainders on one symbol can add up at the broker to a
+holding of at least `min_qty` with no journal position. On a quiet symbol that holding has no
+current price, so entries reject with `held position <SYM> has no current price` (see "Entries
+rejected"). This is accepted (D28 (8)): recover with `autotrader flatten`, which sells it as an
+external sale (the sale consumes the symbol's carried dust first, so `external_qty` is usually
+0), then resume the pause (see "Resuming after a pause").
+
 `shutdown.flatten: true` in `config.yaml` runs the same request on every graceful stop after a
-completed startup. It runs after `runner.close` (up to 20 s, so no entry starts during the
+completed startup (it then needs `shutdown.timeout_s` of at least 30 s, or the config does not
+load). It runs after `runner.close` (up to 20 s, so no entry starts during the
 flatten) and waits up to half the remaining shutdown budget: with the 30 s default and a close that
 used its full 20 s, about 5 s. On timeout it logs
 `core.shutdown_flatten_incomplete` and teardown continues; whatever is left is handled at the next
@@ -397,16 +462,19 @@ The ledger's 2 s sync pass (`RiskEngine.sync_orders`) resolves two kinds of unse
 (`check()` runs its own order read before an entry, without the resolver):
 - (a) `pending`/`unknown` with no broker id and no submit call in flight;
 - (b) a row with a broker id whose `get_order` raised `OrderNotFound` or `UnknownOrderStatus` (the
-  broker reported a status we do not map).
+  broker reported a status we do not map), or whose `get_order` or `order_fills` the broker
+  answered unusably (`MalformedResponse`, see "Unreadable order (`unreadable_order`)").
 
 A row without a client id of this journal becomes a `no_ownership_proof` incident at once (no
-lookup, no bound). Otherwise it looks the order up by client id. For (a), a match on symbol, side,
+lookup, no bound), except a (b) row whose read met an unmapped status or an unusable answer and
+was not `OrderNotFound` in this pass: it is not looked up and waits for the bound, then becomes
+`unknown_status` / `unreadable_order`. Otherwise it looks the order up by client id. For (a), a match on symbol, side,
 qty, order type, limit price, time in force (the one our own submits use for that type) and
 creation time (no earlier than 5 minutes before `submitted_at`) links the row (`risk.order_resolved`, `OrderResolved`
 event; the next read books its fills and settles it). For (b), a match links nothing: the row
 keeps its clock and becomes `lookup_inconsistent` at the bound. A zero match or a failed lookup
 waits: the bound is 80 s from `submitted_at`
-for (a), or from the first `OrderNotFound` / `UnknownOrderStatus` (persisted as `resolve_since`, restart-safe) for (b).
+for (a), or from the first `OrderNotFound` / `UnknownOrderStatus` / unusable read (persisted as `resolve_since`, restart-safe) for (b).
 Past it, or at once on a mismatch, the row becomes an incident: `risk.order_incident` (error),
 an `OrderIncident` event, and a reminder `risk.order_incident_open` every 60 s while it is
 unsettled. While a (b) row is within its bound, entries fail closed on all symbols; afterwards
@@ -421,19 +489,22 @@ check completes (see "Entries rejected"). Symptoms you may also see:
 The resolver never sets `not_submitted`: a lookup that finds nothing is no proof that an order
 can never be accepted or become visible (PLAN.md section 3.2 item 4).
 
-The same resolver pass also raises a third kind of incident, `fills_missing` (WP 1.6b): a linked
+The same resolver pass also raises two self-clearing kinds of incident. `fills_missing`: a linked
 order the broker reports final with more filled than Alpaca shows fills for, 80 s after
-`submitted_at`. Unlike the others it needs no lookup and clears itself; see "Missing fills
-(`fills_missing`)".
+`submitted_at`; it needs no lookup (see "Missing fills (`fills_missing`)"). `unreadable_order`: a
+(b) row whose direct read at its bound was still unusable (see "Unreadable order
+(`unreadable_order`)"). Both book what their re-reads bring and clear themselves when the row
+settles.
 
 | Incident reason | Meaning | Repair |
 |---|---|---|
-| `no_ownership_proof` | The row has no client id of this journal (NULL or legacy form), so no lookup was made. A (b) row (it has a broker id, e.g. an exit sent without a client id) gets this reason on its first `OrderNotFound` or unmapped-status read, without the 80 s window; `risk.order_status_unknown` before it shows that an unmapped status was the cause (a known gap until WP 1.6d, PLAN §4). | Manual procedure below. If the cause was an unmapped status, bring the order to a final state at the broker first: the hand-written link only holds once the status is mapped, otherwise the next read raises the incident again. |
+| `no_ownership_proof` | The row has no client id of this journal (NULL or legacy form), so no lookup was made. A (b) row (it has a broker id, e.g. an exit sent without a client id) gets this reason on an `OrderNotFound` read, without the 80 s window; one whose read met an unmapped status or an unusable answer waits for the bound instead and ends `unknown_status` / `unreadable_order`, unless a later read is `OrderNotFound`, which makes it `no_ownership_proof` at once (`risk.order_status_unknown` before it then shows that an unmapped status was involved). | Manual procedure below. If an unmapped status was involved, bring the order to a final state at the broker first: the hand-written link only holds once the status is mapped, otherwise the next read raises the incident again. |
 | `client_id_mismatch` | The broker has an order under our client id that differs from the row (symbol, side, qty, order type, limit price, time in force, the `created_at` bound, or broker id). The order exists; a broker inconsistency. | Find out which is right; `repair link` only if it matches after all, else escalate ("Repair commands", step 4). Never `repair not-submitted` (it refuses this reason). |
 | `not_found` | Zero match until the bound. The order may still exist. | Investigate at the broker, then `repair link` (found) or `repair not-submitted` (authoritative evidence). |
 | `lookup_failed` | The lookups raised until the bound (or the budget ran out), so nothing was learned. | Same as `not_found`. |
 | `lookup_inconsistent` | (b) only: `get_order` says not found while the client-id lookup finds the order, until the bound. | `repair link` with the broker id the lookup reports. |
 | `fills_missing` | A final order whose fills Alpaca does not show (WP 1.6b), 80 s after `submitted_at`. The order exists and is linked. | None needed if the fills appear: the row books and clears itself. Sell: `repair fills-missing` once the order and its activities are checked. Buy: no repair, see "A buy order whose fills are missing". `repair link` and `repair not-submitted` refuse it; `repair oversell` accepts it after an `oversell` anomaly. |
+| `unreadable_order` | (b) only: the broker answered the row's `get_order` or `order_fills` unusably (`MalformedResponse`) up to the bound, 80 s after the first such read. The order exists and is linked. | None needed if the order reads cleanly again: the row books and clears itself. A final sell whose executions stay unreadable: `repair fills-missing`. Otherwise escalate; see "Unreadable order (`unreadable_order`)". `repair link` and `repair not-submitted` refuse it. |
 | `unknown_status` | (a) or (b): the broker reported an order status we do not map (`held`, `suspended`, `replaced`, ...; the log line `risk.order_status_unknown` names the status): the order exists but we cannot book it. (a): a client-id lookup met the status during the resolution window; this happens e.g. when the submit ack itself carried the status (`alpaca.ack_status_unknown` names the broker order id). (b): a direct read met it. Either way the evidence is kept in memory for the window (a later successful direct read clears it, a matching (a) lookup links the row instead, a restart forgets it), and any inconclusive outcome at the bound (`not_found`, `lookup_failed`, `lookup_inconsistent`, not looked up) of such a row is recorded as this reason. `no_ownership_proof` and `client_id_mismatch` still win. | Recovery below: bring the order to a final state at the broker, then `repair link`. Never `repair not-submitted` (it refuses this reason). |
 
 The reason is not always the result of a final lookup. A row past its bound whose lookup the
@@ -445,10 +516,10 @@ was none (e.g. the first pass after a restart). So with many unsettled rows or a
 
 An open incident keeps the row's reservation and blocks flat. The ledger books nothing on the
 incident row itself, even fills the broker reported before the incident was written
-(`ledger.exit_deferred` names the row), except on a `fills_missing` row, which books the fills
-its re-reads bring and clears itself when they settle it. Every open incident, `fills_missing`
-included, holds back every later booking on its symbol until repaired (or, for `fills_missing`,
-until the pass after it cleared), the fills of a later exit included: the broker may have
+(`ledger.exit_deferred` names the row), except on a self-clearing (`fills_missing`,
+`unreadable_order`) row, which books the fills its re-reads bring and clears itself when they
+settle it. Every open incident, the self-clearing ones included, holds back every later booking
+on its symbol until repaired (or, for a self-clearing one, until the pass after it cleared), the fills of a later exit included: the broker may have
 sold while the journal position stays open and the cash check reports `skipped`. This is
 deliberate (booking a later exit before an unresolved earlier order gives anomalies or a wrong
 P&L). It books nothing wrong.
@@ -584,7 +655,7 @@ support; the row stays an incident and keeps reminding every 60 s.
 
 Since WP 1.6b the sync reads a linked order's fills from Alpaca's `FILL` activities by order id.
 Alpaca documents that filter for "completely filled" orders, so an IOC entry that filled partly
-and then cancelled may not return its fills (not yet observed, a WP 1.6d paper test). When the
+and then cancelled may not return its fills (not yet observed, a WP 1.6d-2 paper test). When the
 order-id read sums to less than the order's `filled_qty`, the adapter also reads the account's
 `FILL` activities by time (from 5 min before `submitted_at` to 5 min 10 s after it, at most 3
 pages of 100) and keeps those of this order.
@@ -649,7 +720,9 @@ below.
 ### A sell order whose fills are missing
 
 `repair fills-missing` settles a sell row from the order status instead of its fills (sell rows
-only: a sell's fee is USD, which the cash check bounds).
+only: a sell's fee is USD, which the cash check bounds). It takes a `fills_missing` row and an
+`unreadable_order` row whose status reads final while its executions stay unreadable (see
+"Unreadable order (`unreadable_order`)"); the steps are the same.
 
 1. Stop the core (Ctrl-C).
 2. Look the order up at Alpaca by the row's `broker_order_id`: its status must be final, with a
@@ -660,8 +733,8 @@ only: a sell's fee is USD, which the cash check bounds).
    ```
    uv run autotrader repair fills-missing <order_row> --evidence "..."
    ```
-   It checks the row first (refusals: `order row <n> needs a broker id and a fills_missing
-   incident (...)`, `order row <n> is already settled`; a buy row is refused with a pointer to
+   It checks the row first (refusals: `order row <n> needs a broker id and a fills_missing or
+   unreadable_order incident (...)`, `order row <n> is already settled`; a buy row is refused with a pointer to
    "A buy order whose fills are missing"), then connects the broker (10 s total; `broker lookup
    failed: ...` otherwise) and reads the order fresh. It refuses `broker read failed: ...`,
    `broker order is not final: <status>`, `broker order has no filled quantity: nothing to
@@ -725,6 +798,65 @@ the journal above the broker and admission closed for good.
   with the request ids from the `alpaca.http` lines, and record the case for the owner: if this
   happens in paper, a buy recovery path is decided before live (PLAN §4).
 
+### Unreadable order (`unreadable_order`)
+
+**Trigger.** The broker answers a linked row's direct read (`get_order`, or `order_fills` when the
+order reports more filled than the row has booked) in a way the adapter cannot use
+(`MalformedResponse`; `risk.order_sync_failed` with `error_type` `MalformedResponse`): a 2xx it
+refuses (a status contradicted by `filled_qty`, a value out of range or not a plain decimal
+string, another order's id, a missing field: `unexpected alpaca get_order response: <type>
+(request ...)`; a body that is not JSON: `alpaca get_order returned 200 (request ...)`), a 404
+whose body is not a JSON object (`alpaca get_order returned an unusable 404 (request ...)`), or,
+from the fills read, a malformed activity of the order, more than 1,000 fills, or two reads of
+one activity that differ. In the fills read by time an activity of another order is skipped
+unvalidated; only an entry that is not an object, a non-string `order_id`, or an off-pattern id
+on the last entry of a full page fails it. The row becomes a (b) candidate: its clock
+`resolve_since` starts (persisted), entries reject on every symbol (`state unavailable:
+SyncIncomplete`) while it is within its 80 s, and nothing is booked from the answer. A clean
+read, `OrderNotFound` or an unmapped status in between replaces the evidence (the row then
+follows that path). At the bound, if its latest direct read was still unusable, the row becomes
+the incident `unreadable_order` (`risk.order_incident`, error; an `OrderIncident` event; the
+`risk.order_incident_open` reminder every 60 s), unless an unmapped status is still remembered
+for it (`unknown_status` wins). The evidence is held in memory only: after a restart the next
+unusable read records it again, and the persisted clock keeps the bound.
+
+**While it is open** it behaves like `fills_missing` ("Missing fills (`fills_missing`)", "While it
+is open"): it blocks its own symbol while the core runs (every symbol after a restart, through
+the skipped cash check), only the sync loop re-reads it, every 30 s, and a failing re-read only
+logs `risk.order_sync_failed`. A readable re-read books the fills it brings; the incident stays
+until the row settles. A final status whose fills fall short stays `unreadable_order` until they
+appear (no second incident reason is written).
+
+**It clears itself** when the order reads cleanly and the row settles: `risk.order_incident_cleared`
+and `OrderIncidentCleared`, as for `fills_missing`. If its late fills sell more than the position
+can absorb, the `oversell` anomaly and `repair oversell` apply as for `fills_missing`.
+
+Find open ones with:
+```sql
+SELECT id, symbol, side, qty, filled_qty, status, submitted_at, broker_order_id, resolve_since
+FROM orders WHERE incident = 'unreadable_order' AND settled_at IS NULL;
+```
+
+**Recovery** when it does not clear:
+1. Stop the core (Ctrl-C). Note the request id from the `risk.order_sync_failed` text and the
+   `alpaca.http` line, and look the order up in the Alpaca dashboard by the row's
+   `broker_order_id`.
+2. If the order reads cleanly there and Alpaca shows its fills, start the core: the next re-read
+   books them and clears the incident.
+3. A **sell** row whose order is final, when only its executions stay unreadable: `repair
+   fills-missing` as in "A sell order whose fills are missing". It reads the order status
+   itself and refuses `broker read failed: ...` while that read is unusable too.
+4. A **buy** row, or a row whose status read itself stays unusable: no repair. Stop condition,
+   containment and escalation as in "A buy order whose fills are missing" (Alpaca support with
+   the request id). Do not mark the row `not_submitted` or clear it by SQL: the order exists.
+
+| Command | On an `unreadable_order` row |
+|---|---|
+| `repair fills-missing` | Sell row whose broker status reads final, with a filled qty and an average price: accepted. Buy row: refused. A status read that fails: refused (`broker read failed: ...`). |
+| `repair link` | Refused (`not linkable`): the row is already linked. |
+| `repair not-submitted` | Refused: the row has a broker id, the order exists. |
+| `repair oversell` | As for any sell row: after an `oversell` anomaly. |
+
 ### Alpaca request log
 
 Every Alpaca REST call (trading or market data) that returns or raises writes one `alpaca.http`
@@ -734,9 +866,12 @@ name), `elapsed_ms`, and `request_id` (Alpaca's `X-Request-ID`); a non-2xx adds 
 `message`. It is `info` for a 2xx and `warning` otherwise; headers and keys are never logged. The
 request id is also in the text of every `BrokerError` raised from a response, so the incident or
 `risk.*` line carries it too: quote it when asking Alpaca about a call. A call cancelled while in
-flight (the engine's I/O budget ran out, or a shutdown cut it) writes **no** `alpaca.http` line
-until WP 1.6d adds one (PLAN §4): for such a call, e.g. a submit that ended `unknown` on a
-timeout, the engine's `risk.*` line is the only record, and there is no request id.
+flight (the engine's I/O budget ran out, a data call's deadline or a shutdown cut it) writes an
+`alpaca.http` `warning` with `error="Cancelled"`, its `elapsed_ms` and `request_id=None`: no
+response exists, so a submit that ended `unknown` on a timeout has no request id to quote.
+Once the clients begin closing (teardown), a connection that finishes its connect phase is
+closed unused and the call fails as not sent (`RequestNotSent`), so no request goes out after
+the close.
 
 **DNS outage on the trading side.** Trading lookups run on their own threads, 2 for reads and 4
 for writes (orders), each lookup cut after the 3 s connect timeout. A lookup that hangs in the
@@ -748,12 +883,13 @@ calls succeed again only as the hung threads return, even after DNS is back. No 
 fixing DNS. The market-data client does not share these slots (its lookups run on the default
 executor).
 
-A market-data call cut by its own deadline is the exception (one cut by a shutdown writes no
-`alpaca.http` line either): each runs under its own total deadline (`latest` 6 s for
+A market-data call cut by its own deadline writes a second line: each runs under its own total
+deadline (`latest` 6 s for
 both its requests, the window verification's `history` 8 s, the startup backfill 60 s, all pages
 included), and its expiry writes one `alpaca.http` `warning` with `api="data"`, the `path` of the
 request that was in flight (or, cut between requests, the last one sent), `error="DeadlineExceeded"`, `deadline_s`, `elapsed_ms` and
-`request_id=None`; the call raises `alpaca data <history|latest> exceeded <n> s`. A result whose
+`request_id=None`, after the `Cancelled` line of a request it cut in flight; the call raises
+`alpaca data <history|latest> exceeded <n> s`. A result whose
 processing finishes after the deadline counts the same (its data is discarded), and no further
 request (the next page, the quote) is sent once the deadline has passed. After any failed
 `history` or `latest` (the deadline included), further calls of the same kind (`history`;
@@ -794,61 +930,66 @@ compares the id exactly.
 
 ### A linked order whose read keeps failing
 
-Symptom: `risk.order_sync_failed` for the same `order_row`, with a `BrokerError` traceback, every
-sync pass (about every 2 s) without end, and no `risk.order_incident` for the row. Entries are
-rejected on every symbol (`state unavailable: SyncIncomplete`, `order rows not synced: [<row>]`)
-and the unsettled row holds back flatten.
+Symptom: `risk.order_sync_failed` for the same `order_row` with an `error_type` other than
+`MalformedResponse`, without end (the first failure of each type with its traceback, then at most
+one line per 60 s for the row), and no `risk.order_incident` for the row. Entries are rejected on
+every symbol (`state unavailable: SyncIncomplete`, `order rows not synced: [<row>]`) and the
+unsettled row holds back flatten.
 
-Meaning: the row has a broker id and Alpaca keeps answering `get_order` with a 2xx the adapter
-refuses as malformed: a status contradicted by `filled_qty` (`alpaca order status 'filled' with
-no filled_qty`, `alpaca order reports a negative filled_qty`), a value out of range or not a
-plain decimal string, another order's id, or a missing field (`unexpected alpaca get_order
-response: <type> (request ...)`), or an id that is not a UUID (`refusing an unsafe order id`).
-Since WP 1.6b the same holds for the fills read (`order_fills`, run when the broker reports more
-filled than the row has booked): one of the order's own `FILL` activities is malformed
-(`unexpected alpaca order_fills response: <type> (request ...)`) or the order has more than 1,000
-fills (`alpaca order_fills: more than 1000 fills for one order (request ...)`). In the time read
-an activity of another order is skipped unvalidated; only an entry that is not an object, a
-non-string `order_id`, or an off-pattern id on the last entry of a full page fails it. A row flagged by `repair
-fills-missing` is the exception: its fills read may fail (see "A sell order whose fills are
-missing").
-A transient failure (5xx, timeout) looks the same but stops on its own; this one does not. Unlike
-`OrderNotFound` or an unmapped status, it starts no resolution clock and never becomes an
-incident, so `repair link` and `repair not-submitted` both refuse the row (it has a broker id and
-no incident). Nothing is booked from the malformed answer (fail-closed). A bounded path with an
-incident is a precondition of WP 1.6d (PLAN §4).
+Meaning: the row has a broker id and its read keeps failing in a way that says nothing about the
+order: an HTTP error status (5xx, 429, 401, 403, 422 or another 4xx), a timeout, an asset-rules
+read that fails, or a broker id that is not a UUID (`refusing an unsafe order id`, refused before
+any request). A transient failure stops on its own; a persistent one has no bound: it starts no
+resolution clock and never becomes an incident, so `repair link` and `repair not-submitted` both
+refuse the row (it has a broker id and no incident). Nothing is booked meanwhile (fail-closed). An
+answer the broker gives about the order that cannot be used is the bounded case, "Unreadable
+order (`unreadable_order`)". A row flagged by `repair fills-missing` is the exception: its fills
+read may fail (see "A sell order whose fills are missing").
 
 Recovery:
-1. Keep the manual pause; stop the core (Ctrl-C) if the repeating traceback floods the log.
+1. Keep the manual pause; stop the core (Ctrl-C) if you need entries to stop retrying.
 2. Note the request id from the `BrokerError` text and the `alpaca.http` line, and look the order
    up in the Alpaca dashboard by the row's `broker_order_id` (step 1 of "Repair commands").
 3. If the id itself is wrong (set by hand, not a UUID or not the order you meant), correct it
-   with the step 5 SQL and record your evidence. Otherwise there is no supported repair before
-   WP 1.6d: escalate (owner; Alpaca support with the request id). Do not mark the row
-   `not_submitted` or clear it by SQL to get entries going: the order exists at the broker.
+   with the step 5 SQL and record your evidence. Otherwise there is no repair command: fix the
+   connection or credentials if those are the cause, else escalate (owner; Alpaca support with
+   the request id). Do not mark the row `not_submitted` or clear it by SQL to get entries going:
+   the order exists at the broker.
 
-### Positions read refused (unknown `asset_class` or symbol)
+### Positions read refused or partial (unknown `asset_class` or symbol)
 
-Symptom: every broker positions read fails with `unexpected alpaca positions response: not a list
-of positions with a known asset_class (request ...)`, `refusing an unsafe symbol: <withheld: N
-chars>` or `cannot map position symbol to BASE/QUOTE: <withheld: N chars>`, or the generic
-`unexpected alpaca positions response: ValueError (request ...)` for an impossible value. You see
-it in `risk.snapshot_failed` (the snapshot loses its exposure),
-`positions.flatten_read_failed` (external sales and the flatten check cannot run, so a flatten
-never completes), `risk.exit_state_unavailable` for every exit attempt on any symbol (an exit
-reads the positions first; `positions.exit_failing` follows after repeated failures), and
-admission's holdings check keeps failing.
+**A row whose symbol cannot be mapped** (partial read): `alpaca.position_unparsed` (error,
+`skipped` rows, `request_id`, at most every 60 s, never the raw symbol). The adapter skips crypto
+rows whose (string) symbol it cannot map to `BASE/QUOTE` or whose mapped symbol it refuses as
+unsafe, and
+the read raises `PartialPositions` (`<n> positions row(s) unparsed: cannot map position symbol to
+BASE/QUOTE: <withheld: N chars> (request ...)` or `refusing an unsafe symbol: ...`) carrying the
+rows it could parse. Then:
+- an exit of a parsed symbol is sent as usual;
+- an exit of any other symbol rejects with `state unavailable: PartialPositions`
+  (`risk.exit_state_unavailable`; the skipped row may be that symbol, so it is never treated as
+  "no position"), backs off and logs `positions.exit_failing` after repeated failures;
+- entries reject (`state unavailable: PartialPositions`), the equity snapshot commits without
+  exposure and sets the cash fault (`risk.snapshot_failed`, `cash reconciliation failed`; admission
+  readiness starts over), and admission's holdings check fails;
+- a flatten sells the parsed external holdings but never completes (`remaining.holdings` holds
+  `{"unparsed": n}`).
 
-Meaning: the adapter fails the whole read closed rather than hide a holding: a row whose
-`asset_class` is missing or not one of `crypto`, `us_equity`, `us_option`, `crypto_perp`, a crypto
-symbol it cannot map to `BASE/QUOTE` or that is off the config's symbol pattern, or an impossible
-value (a negative qty, `qty_available` above `qty`, two rows for one symbol).
-No exit can be sent while it lasts; the kill switch and the manual pause still work.
+**Any other fault fails the whole read**: `unexpected alpaca positions response: not a list of
+positions with a known asset_class (request ...)` (a row whose `asset_class` is missing or not
+one of `crypto`, `us_equity`, `us_option`, `crypto_perp`), or the generic `unexpected alpaca
+positions response: ValueError (request ...)` for an impossible value (a negative qty,
+`qty_available` above `qty`, two rows for one symbol). You see it in `risk.snapshot_failed` (the
+snapshot loses its exposure), `positions.flatten_read_failed` (external sales and the flatten
+check cannot run, so a flatten never completes), `risk.exit_state_unavailable` for every exit
+attempt on any symbol (an exit reads the positions first; `positions.exit_failing` follows after
+repeated failures), and admission's holdings check keeps failing. No exit can be sent while it
+lasts; the kill switch and the manual pause still work.
 
-Recovery:
+Recovery (both cases):
 1. Check the positions in the Alpaca dashboard. A holding you did not expect (a new asset class,
-   a transferred coin, an option) is the usual cause.
-2. If a position must be closed now, close it in the Alpaca dashboard; the bot cannot.
+   a transferred coin, an option, an odd symbol) is the usual cause.
+2. If a position the bot cannot exit must be closed now, close it in the Alpaca dashboard.
 3. A new asset class Alpaca introduced needs a code change adding it to `_ASSET_CLASSES` in
    `broker/alpaca.py` (spot `crypto` stays the only one held); an odd symbol or value is a broker
    inconsistency to escalate with the request id. Once the read succeeds again the loops recover
@@ -863,7 +1004,7 @@ cause's text. It needs no repair: nothing reached Alpaca. Any other failure, and
 times out inside the engine's I/O budget, may have been written: the row becomes `unknown` and goes
 to the resolver as before. A cancelled caller is not mapped to either; the cancellation propagates.
 
-With `AlpacaBroker` no order is ever placed before 1.6d (`can_place_orders()` is false and
+With `AlpacaBroker` no order is ever placed before 1.6d-2 (`can_place_orders()` is false and
 admission is disabled), so none of this arises in production yet.
 
 ## Accounting for an external sale
@@ -906,11 +1047,11 @@ uv run autotrader repair oversell <order_row> --evidence "..."
 ```
 
 It needs a sell row that is unsettled and whose latest `LedgerAnomaly` is `oversell` (a
-`fills_missing` incident row is accepted too). It sets
+self-clearing incident row, `fills_missing` or `unreadable_order`, is accepted too). It sets
 `orders.excess_external` and writes an `OperatorRepair` event; no balance is edited. On the next
 core run the ledger books each fill of that row to the position up to what it can still absorb
 (open qty plus carried dust plus the coin-fee rounding allowances, own and carried), and the rest
-as external (for a `fills_missing` row on the sync loop's next re-read, at most 30 s later): the split is stored per fill
+as external (for a self-clearing incident row on the sync loop's next re-read, at most 30 s later): the split is stored per fill
 (`fills.external_qty`). The position closes, the external part is published as
 `ExternalHoldingSold` (account for it by hand, see above), and no new anomaly is raised. The
 manual pause stays set: resume it (see "Resuming after a pause") only after the row settled and

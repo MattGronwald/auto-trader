@@ -6,10 +6,14 @@ Only the Risk Engine holds a `Broker` (SPEC §0.1). All money and quantities are
 client-side by the Position Manager.
 """
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
+from functools import partial
 from typing import Annotated, Literal, Protocol, Self
 
+import structlog
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 Side = Literal["buy", "sell"]
@@ -20,6 +24,16 @@ TimeInForce = Literal["gtc", "ioc"]
 OrderState = Literal["new", "partially_filled", "filled", "canceled", "rejected"]
 Mode = Literal["paper", "live"]
 FeeAsset = Literal["base", "quote"]
+
+log = structlog.get_logger(__name__)
+
+# The bound on a broker close: the runtime's `broker` teardown floor and both failure-path
+# closes (`_check_broker`, `AlpacaBroker.connect`) (spec 2026-12-09 5.4).
+BROKER_CLOSE_S = 1.0
+
+# Close tasks `close_quietly` gave up on, kept until they finish (asyncio holds only a weak
+# reference to a task); each one's result is consumed by `_reap`.
+_abandoned_closes: set["asyncio.Future[None]"] = set()
 
 # Alpaca posts a coin fee to 9 decimals (probe 2026-12); the base-fee rounding step.
 COIN_FEE_QUANTUM = Decimal("1e-9")
@@ -182,7 +196,7 @@ class BrokerError(Exception):
 
 
 class OrderMethodsUnavailable(BrokerError):
-    """The adapter refuses order writes (Alpaca until WP 1.6d).
+    """The adapter refuses order writes (Alpaca until WP 1.6d-2).
 
     Nothing was sent, so callers record `not_submitted` (D18 decision 10)."""
 
@@ -225,6 +239,27 @@ class OrderNotFound(BrokerError):
     pass
 
 
+class MalformedResponse(BrokerError):
+    """The broker answered about this order and the answer cannot be used.
+
+    Raised only by `get_order`, `get_order_by_client_id` and `order_fills`: a 2xx answer that
+    fails validation, or a 404 whose body is not a JSON object. Timeouts, 5xx, 429, 401 and
+    other 4xx stay a plain `BrokerError`."""
+
+
+class PartialPositions(BrokerError):
+    """A positions read where some rows could not be parsed (spec 5.1): only a crypto row whose
+    symbol cannot be mapped to `BASE/QUOTE` is skipped. `positions` holds the rows that did
+    parse, `skipped` counts the rest. A skipped row may be any symbol, so this is never proof
+    that a symbol outside `positions` is not held. Raised only by `AlpacaBroker.get_positions`;
+    SimBroker never raises it."""
+
+    def __init__(self, positions: tuple[Position, ...], skipped: int, detail: str = "") -> None:
+        super().__init__(f"{skipped} positions row(s) unparsed{detail}")
+        self.positions = positions
+        self.skipped = skipped
+
+
 class Broker(Protocol):
     async def get_account(self) -> Account: ...
     async def get_positions(self) -> list[Position]: ...
@@ -240,3 +275,48 @@ class Broker(Protocol):
     def fee_schedule(self) -> FeeSchedule: ...
     async def asset_rules(self, symbol: str) -> AssetRules: ...
     async def aclose(self) -> None: ...
+
+
+async def close_quietly(
+    close: Callable[[], Awaitable[None]], *, timeout_s: float, event: str
+) -> None:
+    """Run `close()` for at most `timeout_s` on a failure path; never raises (except a
+    cancellation of the caller), so the caller's original error propagates at once.
+
+    `close()` runs as its own task and is waited on with `asyncio.wait`, which, unlike
+    `wait_for`, does not wait for a cancelled task to finish: a close whose cancellation
+    cleanup itself hangs (`AlpacaHttp.aclose` starts the write client's close from a
+    `finally`) cannot hold the caller past the bound. At the bound (or when the caller is
+    cancelled) the task is cancelled, not awaited, and kept in `_abandoned_closes` until it
+    is done; its late result is consumed then (a late raise is logged as `event` with
+    `late=True`, never re-raised). A raise or a timeout is logged as `event` (warning) with
+    the error's type name."""
+    try:
+        task = asyncio.ensure_future(close())
+    except Exception as e:
+        log.warning(event, error=type(e).__name__)
+        return
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout_s)
+    except asyncio.CancelledError:
+        _abandon(task, event)
+        raise
+    if not done:
+        _abandon(task, event)
+        log.warning(event, error="TimeoutError", timeout_s=timeout_s)
+    elif task.cancelled():
+        log.warning(event, error="CancelledError")
+    elif (error := task.exception()) is not None:
+        log.warning(event, error=type(error).__name__)
+
+
+def _abandon(task: "asyncio.Future[None]", event: str) -> None:
+    task.cancel()
+    _abandoned_closes.add(task)
+    task.add_done_callback(partial(_reap, event))
+
+
+def _reap(event: str, task: "asyncio.Future[None]") -> None:
+    _abandoned_closes.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        log.warning(event, error=type(error).__name__, late=True)

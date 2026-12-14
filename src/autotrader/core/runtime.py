@@ -42,24 +42,29 @@ WP 1.5a (spec 2026-10-14):
   others (they still share the event loop and the journal). Stalls are logged;
   `risk.snapshot_overdue` follows the last snapshot the loop *committed* (never the peak
   snapshot a `check()` writes, spec 2026-11-09 section 4).
-- Every exit cause (signal, programmatic stop, startup failure, stream death) goes through
-  `ShutdownControl` (`core/shutdown.py`), whose deadline and watchdog are set before any
-  async work. Startup races the stop request, so a signal during the broker connect or the
-  backfill is bounded too. Teardown is ordered and bounded: a step still running at the
-  deadline is cancelled once and left behind (`core.shutdown_forced`), and abandoned work
-  stays in the journal for the next start's startup sequence. A startup failure or stream
-  death is logged as `core.failed` (with the traceback) exactly once, before teardown: here once
-  shutdown began, by the CLI for one raised before it (preconditions, journal engine);
-  whoever logs it sets `ShutdownControl.failure_logged`. A startup that raises only after
-  teardown began fails the `startup` step instead (`core.shutdown_failed`). The stopped
-  stream gets the remaining budget to end on its own, so a bar in flight finishes its journal
-  writes; a stream error, including one that lands as the stop is requested, fails the
-  `stream` step (`core.shutdown_failed`, exit 1).
+- Every exit cause (signal, programmatic stop, startup failure, stream death, a dead feed
+  delivery worker) goes through `ShutdownControl` (`core/shutdown.py`), whose deadline and
+  watchdog are set before any async work. Startup races the stop request, so a signal during
+  the broker connect or the backfill is bounded too. Teardown is ordered and bounded: a step
+  still running at the deadline is cancelled once and left behind (`core.shutdown_forced`),
+  and abandoned work stays in the journal for the next start's startup sequence. A startup
+  failure, stream death or delivery death is logged as `core.failed` (with the traceback)
+  exactly once, before teardown: here once shutdown began, by the CLI for one raised before it
+  (preconditions, journal engine); whoever logs it sets `ShutdownControl.failure_logged`. A
+  startup that raises only after teardown began fails the `startup` step instead
+  (`core.shutdown_failed`). The stopped stream gets the remaining budget to end on its own, so
+  a bar in flight finishes its journal writes; a stream error, including one that lands as the
+  stop is requested, fails the `stream` step (`core.shutdown_failed`, exit 1). The feed's
+  delivery worker (WP 1.6d-1 spec 3.1) is its own task, not a supervised loop: the
+  `feed.deliver` step drains its event queue after the `stream` step and before `bus.close`,
+  so the last bar's `BarClosed` is delivered; what is still queued at the deadline is dropped
+  (`feed.events_dropped`).
 - Broker ownership (WP 1.6a spec 3.5, 3.7): `connect()` and the account read of the startup
   check run under one `BROKER_CHECK_S` timeout and close the broker's clients on their own
-  failure; once the check returns, a holder keeps the broker's `aclose` (not the broker:
-  SPEC §0.1) and teardown calls it in its `broker` step (after `bus.close`, before
-  `engine.dispose`) on every path.
+  failure, each within `BROKER_CLOSE_S` (a hanging or raising close never replaces the
+  original error); once the check returns, a holder keeps the broker's `aclose` (not the
+  broker: SPEC §0.1) and teardown calls it in its `broker` step (after `bus.close`, before
+  `engine.dispose`, with a `BROKER_CLOSE_S` floor past the deadline) on every path.
 """
 
 import asyncio
@@ -74,7 +79,7 @@ from typing import Any, Protocol
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from autotrader.broker.base import Account
+from autotrader.broker.base import BROKER_CLOSE_S, Account, close_quietly
 from autotrader.core.admission import AdmissionReadiness, journal_holdings
 from autotrader.core.bus import CommitUncertain, EventBus
 from autotrader.core.config import AppConfig, Settings, StrategyProfile
@@ -242,6 +247,8 @@ class _Started:
     supervisor: Supervisor
     stream_task: "asyncio.Task[None]"
     runner: CycleRunner
+    feed: MarketFeed
+    deliver_task: "asyncio.Task[None]"  # the feed's delivery worker (spec 2026-12-09 3.1)
 
 
 async def _admission_step(readiness: AdmissionReadiness, runner: CycleRunner) -> None:
@@ -436,6 +443,7 @@ async def run_core(
             ledger,
             partial(journal_holdings, sessions),
             waiting_after_s=3 * snapshot_s,
+            manage_stall_s=MANAGE_STALL_S,
             disabled=disabled,
         )
         supervisor = Supervisor(
@@ -466,6 +474,8 @@ async def run_core(
             ],
             [Freshness("risk.snapshot", lambda: risk.last_snapshot_at, 2 * snapshot_s)],
         )
+        # The delivery worker is not a supervised loop: it must outlive the loops at teardown.
+        deliver_task = asyncio.create_task(feed.deliver(), name="feed.deliver")
         stream_task = asyncio.create_task(source.stream(feed.on_bar, feed.on_quote), name="feed")
         supervisor.start()
         log.info(
@@ -477,13 +487,15 @@ async def run_core(
             symbols=list(profile.universe),
             timeframes=timeframes,
         )
-        return _Started(supervisor, stream_task, runner)
+        return _Started(supervisor, stream_task, runner, feed, deliver_task)
 
     holder = _BrokerHolder()
     startup: asyncio.Task[_Started | None] | None = None
     supervisor: Supervisor | None = None
     stream_task: asyncio.Task[None] | None = None
     runner: CycleRunner | None = None
+    feed: MarketFeed | None = None
+    deliver_task: asyncio.Task[None] | None = None
     failure: BaseException | None = None
     stream_died = False  # the supervise loop read the stream's end (and its error) itself
     wakeup = control.attach()  # right before the try: nothing that can raise sits between
@@ -500,17 +512,29 @@ async def run_core(
                 waiter.cancel()
             started = startup.result() if startup.done() else None  # raises a startup failure
             if started is not None:
-                supervisor, stream_task, runner = (
+                supervisor, stream_task, runner, feed, deliver_task = (
                     started.supervisor,
                     started.stream_task,
                     started.runner,
+                    started.feed,
+                    started.deliver_task,
                 )
-            while supervisor is not None and stream_task is not None and not control.requested:
+            while (
+                supervisor is not None
+                and stream_task is not None
+                and deliver_task is not None
+                and not control.requested
+            ):
                 if stream_task.done():
                     control.begin("stream_death")
                     stream_died = True
                     error = None if stream_task.cancelled() else stream_task.exception()
                     failure = error or RuntimeError("market data stream ended unexpectedly")
+                    break
+                if deliver_task.done():  # it ends only when cancelled: a dead worker
+                    control.begin("delivery_death")
+                    error = None if deliver_task.cancelled() else deliver_task.exception()
+                    failure = error or RuntimeError("feed delivery worker ended unexpectedly")
                     break
                 supervisor.check()
                 with contextlib.suppress(TimeoutError):
@@ -539,6 +563,7 @@ async def run_core(
         flatten_step=flatten_step,
         runner=runner,
         broker_close=lambda: holder.close,
+        feed=feed,
     )
     if failure is not None:
         raise failure
@@ -558,14 +583,17 @@ async def _teardown(
     flatten_step: Callable[[], Awaitable[None]] | None = None,
     runner: CycleRunner | None = None,
     broker_close: Callable[[], Callable[[], Awaitable[None]] | None] = lambda: None,
+    feed: MarketFeed | None = None,
 ) -> list[str]:
     """Ordered, bounded teardown (spec section 4). Steps: `startup` (if unfinished),
-    `runner.close`, `flatten`, `source.stop`, the loops, `stream`, `bus.close`, `broker`,
-    `engine.dispose`. Each step gets what is left of the deadline; a step still running then
-    is cancelled once and left behind (forced). A step that raises or is cancelled is failed.
-    Either way the remaining steps still run, and the returned list (forced + failed) makes
-    the exit unclean. `broker_close` is an accessor read only inside the `broker` step: an
-    unfinished startup can still fill the holder (WP 1.6a spec 3.7)."""
+    `runner.close`, `flatten`, `source.stop`, the loops, `stream`, `feed.deliver`,
+    `bus.close`, `broker`, `engine.dispose`. Each step gets what is left of the deadline; a
+    step still running then is cancelled once and left behind (forced). A step that raises or
+    is cancelled is failed. Either way the remaining steps still run, and the returned list
+    (forced + failed) makes the exit unclean. `broker_close` is an accessor read only inside
+    the `broker` step: an unfinished startup can still fill the holder (WP 1.6a spec 3.7).
+    `feed` is the started feed: `feed.deliver` drains its event queue once every producer
+    (the stream, the loops) has finished, before `bus.close` (spec 2026-12-09 3.1)."""
     deadline = control.deadline
     if deadline is None:
         raise RuntimeError("teardown before ShutdownControl.begin()")
@@ -608,6 +636,11 @@ async def _teardown(
         # requested, before the supervise loop looked, fails the step; a normal return is
         # clean.
         await bounded("stream", stream_task)
+    if feed is not None:
+        # Every producer has finished: drain the feed's event queue into the bus before it
+        # closes (spec 2026-12-09 3.1). Events still queued at the deadline, or behind a failed
+        # publish, are dropped with `feed.events_dropped`, as a restart drops them.
+        await bounded("feed.deliver", feed.stop_delivery())
     await bounded("bus.close", bus.close(budget_s=control.remaining()))
 
     async def close_broker() -> None:  # after every step that may still use it
@@ -615,7 +648,10 @@ async def _teardown(
         if close is not None:
             await close()
 
-    await bounded("broker", close_broker())
+    # Like `engine.dispose` below, a floor even after the deadline (spec 2026-12-09 5.4): a
+    # forced teardown still closes the broker's connections. Both floors fit the watchdog's
+    # 5 s grace.
+    await bounded("broker", close_broker(), floor_s=BROKER_CLOSE_S)
     # A floor even after the deadline (inside the watchdog's 5 s grace): a forced teardown
     # still disposes the journal's pool (dry run, spec revision 2026-10-14). That holds at this
     # moment only: a task abandoned earlier (an uncancelled `check()`) may reopen a connection
@@ -636,18 +672,26 @@ async def _teardown(
 
 
 async def _check_broker(
-    connect_broker: BrokerConnect, settings: Settings, timeout_s: float = BROKER_CHECK_S
+    connect_broker: BrokerConnect,
+    settings: Settings,
+    timeout_s: float = BROKER_CHECK_S,
+    close_s: float = BROKER_CLOSE_S,
 ) -> Any:
     """Connect and read the account under one overall timeout. `connect()` closes what it
     created on its own failure; if `get_account` fails, times out or is cancelled, the
-    broker is closed here before re-raising (WP 1.6a spec 3.5, 3.7)."""
-    async with asyncio.timeout(timeout_s):
-        broker = await connect_broker(settings)
-        try:
+    broker is closed here before re-raising (WP 1.6a spec 3.5, 3.7). That close runs outside
+    the timeout and for at most `close_s` (`close_quietly`): a close that hangs or raises is
+    logged as `core.broker_close_failed` and never replaces the original error (spec
+    2026-12-09 5.4)."""
+    broker: Any = None
+    try:
+        async with asyncio.timeout(timeout_s):
+            broker = await connect_broker(settings)
             account = await broker.get_account()
-        except BaseException:
-            await broker.aclose()
-            raise
+    except BaseException:
+        if broker is not None:
+            await close_quietly(broker.aclose, timeout_s=close_s, event="core.broker_close_failed")
+        raise
     fees = broker.fee_schedule()
     log.info(
         "core.broker_connected",

@@ -1,5 +1,6 @@
 """Risk Engine inputs and outputs (SPEC §4.5, spec 2026-10-11). Frozen; exact Decimals."""
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -57,6 +58,16 @@ class HeldPosition(_Frozen):
     @property
     def is_dust(self) -> bool:
         return self.qty < self.min_qty
+
+
+@dataclass(frozen=True)
+class Sellable:
+    """`RiskEngine.sellable_positions()`: the non-dust broker holdings that parsed, and how
+    many positions rows could not be parsed (spec 5.1). A non-zero `unparsed` is never flat:
+    a skipped row may be a holding."""
+
+    held: tuple[HeldPosition, ...]
+    unparsed: int
 
 
 class OpenEntry(_Frozen):

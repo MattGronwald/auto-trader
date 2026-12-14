@@ -20,7 +20,13 @@ IncidentReason = Literal[
     "lookup_inconsistent",
     "unknown_status",
     "fills_missing",  # a final order whose fills stay missing (WP 1.6b spec 6.1)
+    "unreadable_order",  # its direct read stayed malformed to the bound (WP 1.6d-1 spec 4.1)
 ]
+
+# Incidents the sync loop re-reads every 30 s and whose row books; the booking unit that
+# settles the row clears the incident (WP 1.6b spec 6.1, WP 1.6d-1 spec 4.1). Every other
+# incident waits for an operator repair (D20.10).
+SELF_CLEARING_INCIDENTS: frozenset[str] = frozenset({"fills_missing", "unreadable_order"})
 
 # The broker's creation time may trail our submit stamp by clock skew; older than this
 # before the submit is a different order.

@@ -68,7 +68,7 @@ Volume tiers (30-day volume in USD → maker / taker bps):
 
 - Paper account: `status` ACTIVE, `crypto_status` ACTIVE, currency USD, $100,000 paper cash.
 - No margin and no shorting for crypto (`marginable`/`shortable` false). Buys are checked against `non_marginable_buying_power`.
-  `Account.buying_power` reads this field, and the Risk Engine's cash cap sizes from `min(cash, buying_power)`; a missing, malformed or negative value reads as unavailable (`broker.buying_power_unavailable`) and rejects entries only. Whether Alpaca reserves more than qty × limit for a buy sized right at that cap is unmeasured (1.6d paper acceptance).
+  `Account.buying_power` reads this field, and the Risk Engine's cash cap sizes from `min(cash, buying_power)`; a missing, malformed or negative value reads as unavailable (`broker.buying_power_unavailable`) and rejects entries only. Whether Alpaca reserves more than qty × limit for a buy sized right at that cap is unmeasured (1.6d-2 paper acceptance).
 
 ## Empirical fee check — step 1 (2026-10-11, paper)
 
@@ -155,7 +155,7 @@ Two owner-run probe runs against the paper trading API, plain HTTP with 3 s conn
 
 - **The $10 minimum applies to buys, measured at the limit price.** A $15 qty priced at half the market was refused. `min_order_size` (about $1) never decides. Market sells of about $6 were not refused, so in these samples a holding under $10 stays sellable. Limit sells were not probed. *Bounded:* one sample per symbol, paper only.
 - **A duplicate client id is refused with 422 and does not return the existing order.** The first order is unaffected. The error `code` is not stable across requests, so the adapter must not branch on it.
-- **Status codes, not body codes, carry the meaning.** 403 and 422 on submit were refusals (no order created). 404 means unknown. Cancel is idempotent for a cancelled order (204) but not for a filled one (422).
+- **Status codes, not body codes, carry the meaning.** 403 and 422 on submit were refusals (no order created). 404 means unknown; every recorded 404 carried a JSON object body, and the adapter takes a 404 as "not found" only with one (any other 404 body proves nothing: `MalformedResponse` on an order read, a failed cancel). Cancel is idempotent for a cancelled order (204) but not for a filled one (422).
 - **Visibility within 0.3 s is three samples, not a guarantee.** The 60 s `order_visibility_allowance_s` stays an operational bound.
 
 ## Fill activities probe (WP 1.6b, 2026-12-04, paper, read-only)
@@ -172,7 +172,7 @@ Spec `docs/superpowers/specs/2026-12-04-alpaca-fills-ledger-design.md` section 8
 | `after` / `until` precision | `after` = an activity's exact `transaction_time` (microseconds) **excluded** it; `after` = the same time truncated to the second included it. `until` = the exact time excluded it. Both bounds behave as strict at microsecond precision in this sample. |
 | `CFEE` | 18 records: 7 coin records (symbol `BTCUSD`/`ETHUSD`/`SOLUSD`, `qty`, `price`, `net_amount` 0) for the 7 buy fills, each **equal** to `ceil(qty x 25 bps, 1e-9)` of its fill; 11 USD records (no symbol, no qty) for 11 sell fills (10 sell orders, one with two fills), summing to 0.28, **equal** to the per-fill ceilings (spec 3.2) of those 11 fills, also 0.28. Still **no `order_id`** on any `CFEE`. |
 
-- **The `order_id` filter and paging behave as spec 6 assumes,** for fully filled orders. A partly filled, then cancelled IOC order was not available: whether the filter returns its fills stays open (1.6d paper acceptance, spec 8).
+- **The `order_id` filter and paging behave as spec 6 assumes,** for fully filled orders. A partly filled, then cancelled IOC order was not available: whether the filter returns its fills stays open (1.6d-2 paper acceptance, spec 8).
 - **The coin fee rule matched every buy** (7 single-fill buys). Per-fill versus per-order coin rounding stays unobserved: no buy had more than one fill.
 - **The USD sell fees posted equalled the per-fill estimate in total** (0.28 against 0.28 over 11 fills). 11 records for 11 sell fills fits one record per fill, but the records can't be mapped to fills reliably (no `order_id`; `created_at` is not unique), so whether the two-fill sell got one record or two is not established. Consistent with the spec's upper-bound rule and inside the 2-cent-per-fill cash tolerance; the tolerance's second cent rests on the earlier fee-check samples, where one rounded fee per order was charged. *Bounded:* one account, one multi-fill order, paper only.
 - **`after` is exclusive at microsecond precision** in this sample, so the spec's 5-minute lead before `submitted_at` is what makes the time read safe, not the bound's inclusivity.
@@ -215,7 +215,7 @@ verification on, no cookies kept.
 order-sync loop and the Position Manager call `asset_rules` per symbol, so uncached, three
 unsettled orders on three symbols already use about 180 of the 200. `AlpacaBroker` caches
 `asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); `min_order_size` (`min_qty`) is about $1
-and likely moves with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. 1.6d has to measure the real
+and likely moves with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. 1.6d-2 has to measure the real
 request rate before enabling writes (PLAN §4).
 
 **Response values.** Decimals must be plain decimal strings (`-?digits(.digits)?`, the form every
@@ -224,12 +224,14 @@ range: equity, a position's qty and entry price at least 0, `qty_available` betw
 one position row per symbol, an order's `qty` and `filled_avg_price` above 0, `filled_qty` at most
 `qty`, and equal to `qty` for a `filled` order (every recorded `filled` response with a `qty`
 reports equality). Account `cash` is not range-checked (a margin account can show it below zero). A value
-out of range is a `BrokerError` naming the request id, never the value. Every broker order id
+out of range is a `BrokerError` naming the request id, never the value (on an order read its
+subclass `MalformedResponse`, which the resolver bounds as `unreadable_order`, SPEC §4.6). Every broker order id
 must be Alpaca's UUID form. A positions read must be a JSON array of objects each carrying a
 known `asset_class`: only `crypto` rows are holdings, the other known classes (`us_equity`,
 `us_option`, `crypto_perp`) are skipped, and a blank or unknown class fails the read (a new
-Alpaca class blocks positions reads until it is listed); a position symbol must match
-`BASE/QUOTE` after normalisation, else the whole read fails.
+Alpaca class blocks positions reads until it is listed). A crypto row whose symbol does not map
+to `BASE/QUOTE` after normalisation is skipped, and the read raises `PartialPositions` with the
+rows that parsed (`alpaca.position_unparsed`; SPEC §4.6); any other fault fails the whole read.
 
 **Order status mapping** (`broker/alpaca.py` `order_state`). The status is classified before
 `filled_qty` is decoded, on every order read and the ack:
@@ -244,12 +246,15 @@ Alpaca class blocks positions reads until it is listed); a position symbol must 
 | anything else (`held`, `suspended`, `replaced`, `done_for_day`, ...) | `UnknownOrderStatus`; the resolver's bounded path, normally the incident `unknown_status` (exceptions: SPEC §4.6) |
 
 A negative `filled_qty`, or `filled`/`partially_filled` without a positive one, contradicts itself
-and fails the read (a `BrokerError`, the row stays unsettled), not a fill of nothing.
+and fails the read (`MalformedResponse`: the row stays unsettled, and if the answer persists it
+becomes `unreadable_order` at the resolver's bound), not a fill of nothing. From the submit ack it
+first logs `alpaca.ack_invalid` with the broker order id.
 
 **Logging.** One `alpaca.http` line per call that returns or raises: method, path template, order
 id (own field), status or error type, elapsed ms, `X-Request-ID`; Alpaca's `message` for a non-2xx.
-Never headers or keys. A call cancelled in flight (the engine's I/O budget, a shutdown) writes
-none; a line for it is a 1.6d precondition (PLAN §4).
+Never headers or keys. A call cancelled in flight (the engine's I/O budget, a data call's
+deadline, a shutdown) writes a `warning` line with `error="Cancelled"`, its elapsed ms and no
+request id, and the cancellation propagates.
 The request id is also in every `BrokerError` message raised from a response, so an operator can
 quote it to Alpaca.
 
@@ -301,7 +306,15 @@ inner stream when `start_tls` ends in a `BaseException` (cancellation), then re-
 no public hook for a network backend, so `make_transport` sets the **private**
 `transport._pool._network_backend` after construction (httpcore reads it per new connection). A
 loopback test (a server that never answers the handshake) pins the closing; removing the line
-makes it fail.
+makes it fail. If that close raises too, the handshake's own error is kept.
+
+**Connect phase after close (M7).** httpx checks that a client is closed only before a request
+starts, and closing the pool does not reach a connection that is still connecting. A test that
+holds a connect in its TLS handshake, closes the client and then lets the handshake complete
+showed the request was sent on the fresh connection anyway. The fix: each client sets a
+"closing" flag when its `aclose` begins, and `ClosingBackend` closes and refuses (`ConnectError`,
+so `RequestNotSent`) a stream whose TCP connect or TLS handshake finishes after that; nothing of
+the request is written. The same test pins it.
 
 **Re-check all of this on any httpx, httpcore or anyio upgrade:** facts 1-5, the four conditions
 and the private `_pool._network_backend` hook (and the private pool attributes
@@ -412,7 +425,7 @@ client (`AlpacaDataHttp` in `broker/alpaca_http.py`); `alpaca-py` is used for th
   `{"bars": {}, "next_page_token": null}`. A per-symbol `null` was never observed (we reject it).
 - **Every response carries `X-Request-ID` and `X-RateLimit-Limit: 200`.** Whether the data
   API's 200/min is a budget separate from the trading API's is **not verified**. It must be
-  answered (paper evidence or Alpaca's docs) before 1.6d turns writes on, because a shared budget
+  answered (paper evidence or Alpaca's docs) before 1.6d-2 turns writes on, because a shared budget
   would let a failing data API push `POST /orders` into 429 (PLAN §4).
 
 ## Not verified yet
@@ -420,8 +433,8 @@ client (`AlpacaDataHttp` in `broker/alpaca_http.py`); `alpaca-py` is used for th
 - **`CFEE`/`FEE` posting time, paper and live.** Paper posted a `CFEE` per leg (re-query 2026-10-14), but when a record first becomes visible is unverified. Check live behaviour on the first live fills (Phase 5).
 - **Unexplained paper cash change of -19.84 USD** between the 2026-10-12 18:03Z and 2026-10-14 16:37Z snapshots, with the activities reconciling the earlier balance (re-query section). Re-check, and ask Alpaca if it persists.
 - **`until`'s inclusivity on the `FILL` activities read** (2026-12-05 follow-up probe above): included with `after` set, not in the 2026-12-04 `until`-only sample. Nothing depends on it (the time read's upper bound lies 5 min 10 s after `submitted_at`).
-- **Partly filled, then cancelled IOC orders, and multi-fill buys.** Whether the `FILL` `order_id` filter returns the fills of an order that ended `canceled` after a partial fill, and whether Alpaca rounds a multi-fill buy's coin fee per fill or once per order. Neither occurred in the paper history (fill activities probe above); the design handles both outcomes (the fallback time read, the per-fill ceiling). Both need real orders: 1.6d paper acceptance (decisions.md D23 (5)).
+- **Partly filled, then cancelled IOC orders, and multi-fill buys.** Whether the `FILL` `order_id` filter returns the fills of an order that ended `canceled` after a partial fill, and whether Alpaca rounds a multi-fill buy's coin fee per fill or once per order. Neither occurred in the paper history (fill activities probe above); the design handles both outcomes (the fallback time read, the per-fill ceiling). Both need real orders: 1.6d-2 paper acceptance (decisions.md D23 (5)).
 - **Exact cash rounding rule** (truncate vs round) at sizes where the difference exceeds one cent. One $10 sample can't settle it.
 - **Stop-limit behaviour** on crypto (trigger price source, gaps). Paper-test before deciding on a broker-side backup stop (PLAN §4, pre-live).
-- **Order placement beyond the 1.6a probes.** The probes (2026-11-12, one sample per symbol) showed exact-qty sells of the free holding closing cleanly on BTC, ETH and SOL, `qty` echoed unchanged for the entry and exit shapes, a duplicate client id refused with 422 without the existing order, and each order visible to the client-id lookup within 0.3 s. Still open: the `qty_available` mapping under a resting sell, and behaviour beyond one sample per symbol (1.6d paper acceptance).
+- **Order placement beyond the 1.6a probes.** The probes (2026-11-12, one sample per symbol) showed exact-qty sells of the free holding closing cleanly on BTC, ETH and SOL, `qty` echoed unchanged for the entry and exit shapes, a duplicate client id refused with 422 without the existing order, and each order visible to the client-id lookup within 0.3 s. Still open: the `qty_available` mapping under a resting sell, and behaviour beyond one sample per symbol (1.6d-2 paper acceptance).
 - **Live availability for German residents** (SPEC §2, open risk). Unchanged; not checkable from a paper account.

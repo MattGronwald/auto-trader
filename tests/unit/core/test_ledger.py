@@ -2025,3 +2025,26 @@ async def test_a_fills_estimated_flag_is_persisted(
     assert await ledger.apply(upd.model_copy(update={"fills": flagged})) == "applied"
     rows = await fills(sessions)
     assert [f.fee_estimated for f in rows if f.id != sim_fill.id] == [True]
+
+
+@pytest.mark.parametrize(
+    ("reason", "outcome"), [("unreadable_order", "applied"), ("unknown_status", "deferred")]
+)
+async def test_an_unreadable_order_row_books_while_other_incidents_defer(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger, reason: str, outcome: str
+) -> None:
+    """WP 1.6d-1 spec 4.1: `unreadable_order` books and clears itself like `fills_missing`;
+    every other incident still defers until an operator repair (D20.10)."""
+    row = await bare_row(sessions, broker_order_id="b-1", incident=reason, status="new")
+    update_ = OrderUpdate(order_row_id=row, status="canceled", filled_qty=D(0), min_qty=D("0.0001"))
+
+    assert await ledger.apply(update_) == outcome
+
+    o = await order_row(sessions, row)
+    cleared = [e for e in await event_rows(sessions) if e.type == "OrderIncidentCleared"]
+    if outcome == "applied":
+        assert (o.settled_at, o.incident, o.incident_at) == (T0, None, None)
+        assert [e.payload["reason"] for e in cleared] == ["unreadable_order"]
+    else:
+        assert (o.settled_at, o.incident) == (None, reason)
+        assert cleared == []

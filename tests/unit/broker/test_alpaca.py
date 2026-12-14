@@ -32,9 +32,11 @@ from autotrader.broker.base import (
     BrokerError,
     BrokerOrder,
     FeeSchedule,
+    MalformedResponse,
     OrderMethodsUnavailable,
     OrderNotFound,
     OrderRejected,
+    PartialPositions,
     RequestNotSent,
     UnknownOrderStatus,
     estimate_fee,
@@ -57,7 +59,7 @@ CHANGED: dict[str, str] = {  # one wrong value per ack field (the E-entry probe'
 
 async def broker(router: Router, *, orders_enabled: bool = True, **kw: Any) -> AlpacaBroker:
     http = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=router.transport)
-    return AlpacaBroker(http, paper=True, fees=FEE_TIERS[1], orders_enabled=orders_enabled, **kw)
+    return AlpacaBroker(http, fees=FEE_TIERS[1], orders_enabled=orders_enabled, **kw)
 
 
 def settings(**kw: Any) -> Settings:
@@ -274,7 +276,7 @@ async def test_the_client_id_lookup_refuses_an_unsafe_order_id(bad_id: str) -> N
     r.add("GET", "/v2/orders:by_client_order_id", 200, {**probe("E-visible")["json"], "id": bad_id})
     with pytest.raises(BrokerError) as e:
         await (await broker(r)).get_order_by_client_id("at-0123abcd-c1-e")
-    assert type(e.value) is BrokerError and "(request rid-1)" in str(e.value)
+    assert type(e.value) is MalformedResponse and "(request rid-1)" in str(e.value)
     assert f"<withheld: {len(bad_id)} chars>" in str(e.value)
     assert "account" not in str(e.value) and KEY not in str(e.value)
     assert e.value.__cause__ is None and e.value.__suppress_context__
@@ -320,7 +322,8 @@ async def test_a_key_bearing_order_id_is_refused_and_never_rendered(call: str) -
         except BrokerError:
             t.exception("risk.order_lookup_failed")  # renders the traceback, as the engine does
             raise
-    assert returned is None and type(e.value) is BrokerError
+    assert returned is None
+    assert type(e.value) is (BrokerError if call == "submit" else MalformedResponse)
     rendered, text = buf.getvalue(), str(e.value)
     assert "alpaca.http" in rendered and "risk.order_lookup_failed" in rendered
     assert KEY not in rendered and SECRET not in rendered
@@ -353,10 +356,20 @@ async def test_the_client_id_lookup_works_while_writes_are_disabled() -> None:
     assert r.unrouted == []
 
 
-def test_orders_enabled_with_a_live_account_is_refused() -> None:
+async def test_orders_enabled_on_a_live_url_client_raises() -> None:  # spec 2026-12-09 5.2
     http = AlpacaHttp(base_url=LIVE_URL, key_id=KEY, secret_key=SECRET)
+    assert http.is_paper is False
     with pytest.raises(BrokerError, match="paper accounts only"):
-        AlpacaBroker(http, paper=False, fees=FEE_TIERS[1], orders_enabled=True)
+        AlpacaBroker(http, fees=FEE_TIERS[1], orders_enabled=True)
+    await http.aclose()
+
+
+async def test_mode_follows_the_base_url() -> None:  # spec 2026-12-09 5.2
+    for url, mode in ((PAPER_URL, "paper"), (LIVE_URL, "live"), (f"{PAPER_URL}/", "live")):
+        http = AlpacaHttp(base_url=url, key_id=KEY, secret_key=SECRET)
+        assert http.is_paper is (mode == "paper")
+        assert AlpacaBroker(http, fees=FEE_TIERS[1]).mode() == mode
+        await http.aclose()
 
 
 async def test_connect_never_enables_writes() -> None:
@@ -569,7 +582,8 @@ async def test_order_reads_and_acks_with_filled_and_no_fill_are_broker_errors(ca
     r.add(method, path, 200, body)
     with pytest.raises(BrokerError) as e:
         await _invoke(await broker(r), call)
-    assert type(e.value) is _Answered  # not UnknownOrderStatus: the read failed
+    # not UnknownOrderStatus: the read failed; the order reads say so with MalformedResponse
+    assert type(e.value) is (_Answered if call == "submit" else MalformedResponse)
     assert str(e.value).count("(request rid-1)") == 1  # `_parsing` does not append it again
     assert e.value.__cause__ is None and e.value.__suppress_context__
     assert r.unrouted == []
@@ -648,7 +662,7 @@ async def test_a_mapped_status_with_a_null_filled_qty_is_a_broker_error(call: st
     r.add(method, path, 200, body)
     with pytest.raises(BrokerError) as e:
         await _invoke(await broker(r), call)
-    assert type(e.value) is BrokerError
+    assert type(e.value) is (BrokerError if call == "submit" else MalformedResponse)
 
 
 @pytest.mark.parametrize("call", ["get_order", "by_client_id"])
@@ -864,6 +878,92 @@ async def test_connect_closes_the_clients_when_validation_fails_or_is_cancelled(
     assert all(h.closed for h in recorded)
 
 
+class _CloseFails(AlpacaHttp):
+    """`aclose` hangs (`how == "hang"`) or raises; records every instance."""
+
+    how = "hang"
+    instances: list["_CloseFails"]
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        _CloseFails.instances.append(self)
+
+    async def aclose(self) -> None:
+        await super().aclose()  # the clients close for real; then the close misbehaves
+        if _CloseFails.how == "hang":
+            await asyncio.Event().wait()
+        raise RuntimeError("close failed")
+
+
+@pytest.fixture
+def close_fails(monkeypatch: pytest.MonkeyPatch) -> type[_CloseFails]:
+    _CloseFails.instances = []
+    monkeypatch.setattr(alpaca, "AlpacaHttp", _CloseFails)
+    return _CloseFails
+
+
+def _account_fails(kind: str) -> Router:
+    r = Router()
+    if kind == "500":
+        r.add("GET", "/v2/account", 500, {"message": "internal"})
+    else:
+        r.add("GET", "/v2/account", raises=httpx.ReadTimeout)
+    return r
+
+
+@pytest.mark.parametrize("kind", ["500", "ReadTimeout"])
+async def test_connect_failed_account_read_with_a_hanging_close_raises_the_original_error(
+    kind: str, close_fails: type[_CloseFails]
+) -> None:  # spec 2026-12-09 5.4, builder call 13
+    close_fails.how = "hang"
+    router = _account_fails(kind)
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        async with asyncio.timeout(1):  # far below a hang; the bound is 0.05 s
+            await AlpacaBroker.connect(settings(), transport=router.transport, close_s=0.05)
+    assert kind in str(e.value) and "close" not in str(e.value)
+    (line,) = [x for x in logs if x["event"] == "alpaca.close_failed"]
+    assert line["error"] == "TimeoutError"
+    assert all(h.closed for h in close_fails.instances)
+
+
+@pytest.mark.parametrize("kind", ["500", "ReadTimeout"])
+async def test_connect_failed_account_read_with_a_raising_close_raises_the_original_error(
+    kind: str, close_fails: type[_CloseFails]
+) -> None:  # spec 2026-12-09 5.4, builder call 13
+    close_fails.how = "raise"
+    router = _account_fails(kind)
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        await AlpacaBroker.connect(settings(), transport=router.transport, close_s=0.05)
+    assert kind in str(e.value) and "close" not in str(e.value)
+    (line,) = [x for x in logs if x["event"] == "alpaca.close_failed"]
+    assert line["error"] == "RuntimeError"
+
+
+async def test_a_cancelled_connect_with_a_hanging_close_still_propagates_the_cancel(
+    close_fails: type[_CloseFails],
+) -> None:  # spec 2026-12-09 5.4
+    close_fails.how = "hang"
+    started = asyncio.Event()
+
+    async def blocking(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    task = asyncio.create_task(
+        AlpacaBroker.connect(settings(), transport=httpx.MockTransport(blocking), close_s=0.05)
+    )
+    await started.wait()
+    with capture_logs() as logs:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(1):
+                await task
+    (line,) = [x for x in logs if x["event"] == "alpaca.close_failed"]
+    assert line["error"] == "TimeoutError"
+    assert all(h.closed for h in close_fails.instances)
+
+
 async def test_satisfies_broker_protocol() -> None:
     b: Broker = await connect(account_router())  # mypy checks the structural match
     assert b.mode() == "paper"
@@ -1041,7 +1141,7 @@ def test_fee_tiers_match_published_schedule() -> None:
     }
 
 
-async def test_unmappable_position_symbol_is_a_broker_error() -> None:
+async def test_an_unmappable_position_symbol_is_skipped_as_partial_positions() -> None:
     positions = [
         {
             "symbol": "WEIRD",
@@ -1053,8 +1153,9 @@ async def test_unmappable_position_symbol_is_a_broker_error() -> None:
     ]
     r = Router()
     r.add("GET", "/v2/positions", 200, positions)
-    with pytest.raises(BrokerError) as e:
+    with pytest.raises(PartialPositions) as e:
         await (await broker(r)).get_positions()
+    assert (e.value.positions, e.value.skipped) == ((), 1)  # spec 5.1: never "flat"
     text = str(e.value)  # Codex r3: the raw symbol stays out of the message
     assert "WEIRD" not in text and "<withheld: 5 chars>" in text and "(request rid-1)" in text
     assert r.unrouted == []
@@ -1077,8 +1178,9 @@ async def test_an_unsafe_position_symbol_is_withheld_and_never_reaches_a_path(
     ]
     r = Router()
     r.add("GET", "/v2/positions", 200, positions)
-    with pytest.raises(BrokerError) as e:
+    with pytest.raises(PartialPositions) as e:  # skipped, never mapped into a path (spec 5.1)
         await (await broker(r)).get_positions()
+    assert (e.value.positions, e.value.skipped) == ((), 1)
     text = str(e.value)
     assert f"<withheld: {len(raw_symbol)} chars>" in text and "(request rid-1)" in text
     assert "account" not in text and KEY not in text and "?" not in text
@@ -1298,7 +1400,7 @@ async def test_an_impossible_order_read_is_a_broker_error(change: dict[str, str]
     r.add("GET", f"/v2/orders/{final['id']}", 200, final)
     with pytest.raises(BrokerError) as e:
         await (await broker(r)).get_order(final["id"])
-    assert type(e.value) is BrokerError and "(request rid-1)" in str(e.value)
+    assert type(e.value) is MalformedResponse and "(request rid-1)" in str(e.value)
     assert e.value.__cause__ is None and r.unrouted == []
 
 
@@ -1316,7 +1418,8 @@ async def test_filled_short_of_its_qty_is_a_broker_error(call: str, filled: str)
     r.add(*_ROUTES[call], 200, body)
     with pytest.raises(BrokerError) as e:
         await _invoke(await broker(r), call)
-    assert type(e.value) is BrokerError and "(request rid-1)" in str(e.value)
+    expected = BrokerError if call == "submit" else MalformedResponse
+    assert type(e.value) is expected and "(request rid-1)" in str(e.value)
     assert filled not in str(e.value)
     assert e.value.__cause__ is None and r.unrouted == []
 
@@ -1337,7 +1440,8 @@ async def test_a_lookup_or_ack_filled_beyond_its_qty_is_a_broker_error(call: str
     r.add(*_ROUTES[call], 200, body)
     with pytest.raises(BrokerError) as e:
         await _invoke(await broker(r), call)
-    assert type(e.value) is BrokerError and "(request rid-1)" in str(e.value)
+    expected = BrokerError if call == "submit" else MalformedResponse
+    assert type(e.value) is expected and "(request rid-1)" in str(e.value)
     assert r.unrouted == []
 
 
@@ -1397,6 +1501,56 @@ async def test_known_non_spot_asset_classes_are_skipped(asset_class: str) -> Non
     assert r.unrouted == []
 
 
+# --- partial positions (spec 5.1, N1) -------------------------------------------------
+
+_XYZ_ROW = {**_BTC_ROW, "symbol": f"XYZ{SECRET}", "asset_class": "crypto"}  # unmappable
+
+
+async def test_partial_positions_skip_an_unmappable_row_and_parse_the_rest() -> None:
+    now = [0.0]
+    r = Router()
+    rows = [_XYZ_ROW, {**_BTC_ROW, "symbol": "BTCUSD", "asset_class": "crypto"}]
+    r.add("GET", "/v2/positions", 200, rows, repeat=True)
+    b = await broker(r, monotonic=lambda: now[0])
+    with capture_logs() as logs:
+        for t in (0.0, 59.9, 60.0):
+            now[0] = t
+            with pytest.raises(PartialPositions) as e:
+                await b.get_positions()
+            (position,) = e.value.positions
+            assert (position.symbol, position.qty) == ("BTC/USD", Decimal(1))
+            assert e.value.skipped == 1
+            text = str(e.value)
+            assert "XYZ" not in text and SECRET not in text and "(request rid-" in text
+            assert e.value.__cause__ is None and e.value.__suppress_context__
+    lines = [line for line in logs if line["event"] == "alpaca.position_unparsed"]
+    assert len(lines) == 2  # at most once per 60 s: at 0 s and at 60 s
+    for line in lines:
+        assert line["log_level"] == "error" and line["skipped"] == 1
+        assert "XYZ" not in repr(line) and SECRET not in repr(line)
+    assert r.unrouted == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"positions": [_XYZ_ROW]},  # not a list
+        [_XYZ_ROW, {**_BTC_ROW, "asset_class": "cryptoo"}],  # an unknown asset_class
+        [_XYZ_ROW, {**_BTC_ROW, "asset_class": "crypto"}, {**_BTC_ROW, "asset_class": "crypto"}],
+        [_XYZ_ROW, {**_BTC_ROW, "asset_class": "crypto", "qty": "1e3"}],  # a bad decimal
+    ],
+    ids=["not-a-list", "unknown-class", "two-rows-per-symbol", "bad-decimal"],
+)
+async def test_other_positions_faults_still_fail_the_whole_read_unparsed(body: Any) -> None:
+    r = Router()
+    r.add("GET", "/v2/positions", 200, body)
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        await (await broker(r)).get_positions()
+    assert type(e.value) is BrokerError and "(request rid-1)" in str(e.value)
+    assert [line for line in logs if line["event"] == "alpaca.position_unparsed"] == []
+    assert r.unrouted == []
+
+
 async def test_cancellation_is_not_swallowed() -> None:
     started, never = asyncio.Event(), asyncio.Event()
 
@@ -1408,7 +1562,7 @@ async def test_cancellation_is_not_swallowed() -> None:
     http = AlpacaHttp(
         base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=httpx.MockTransport(blocking)
     )
-    task = asyncio.create_task(AlpacaBroker(http, paper=True, fees=FEE_TIERS[1]).get_account())
+    task = asyncio.create_task(AlpacaBroker(http, fees=FEE_TIERS[1]).get_account())
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1427,3 +1581,221 @@ def test_broker_order_is_the_wire_order() -> None:
         time_in_force="ioc",
         client_order_id="probe16a-20261112T102600-btc-E-entry",
     )
+
+
+# --- MalformedResponse (spec 4.1 adapter part), the 404 rule (5.3), the ack line (4.3) ----
+
+FINAL = probe("E-final")["json"]
+VISIBLE = probe("E-visible")["json"]
+FINAL_PATH = f"/v2/orders/{FINAL['id']}"
+BY_CID_PATH = "/v2/orders:by_client_order_id"
+
+
+def _without(body: dict[str, Any], key: str) -> dict[str, Any]:
+    return {k: v for k, v in body.items() if k != key}
+
+
+async def _get_final(b: AlpacaBroker) -> object:
+    return await b.get_order(FINAL["id"])
+
+
+async def _by_cid(b: AlpacaBroker) -> object:
+    return await b.get_order_by_client_id(VISIBLE["client_order_id"])
+
+
+def _bad_get_order_bodies() -> list[tuple[str, Any, dict[str, Any] | None]]:
+    """(id, body or bytes, route kwargs): a 2xx that cannot be used."""
+    return [
+        ("unparsed", None, {"content": HTML}),
+        ("list", [FINAL], None),
+        ("missing-key", _without(FINAL, "status"), None),
+        ("filled-zero", {**FINAL, "filled_qty": "0"}, None),
+        ("negative-filled", {**FINAL, "filled_qty": "-1"}, None),
+        ("another-order", {**FINAL, "id": "00000000-0000-4000-8000-0000000000ff"}, None),
+        ("over-filled", {**FINAL, "status": "canceled", "filled_qty": "999"}, None),
+        ("bad-decimal", {**FINAL, "filled_qty": 0.5}, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "kw"),
+    [(b, k) for _, b, k in _bad_get_order_bodies()],
+    ids=[i for i, _, _ in _bad_get_order_bodies()],
+)
+async def test_get_order_malformed_2xx_is_malformed_response(
+    body: Any, kw: dict[str, Any] | None
+) -> None:
+    r = Router()
+    if kw is not None:
+        r.add("GET", FINAL_PATH, 200, **kw)
+    else:
+        r.add("GET", FINAL_PATH, 200, body)
+    with pytest.raises(MalformedResponse, match=r"\(request rid-1\)") as e:
+        await _get_final(await broker(r))
+    assert type(e.value) is MalformedResponse and e.value.__cause__ is None
+    assert r.unrouted == []
+
+
+@pytest.mark.parametrize(
+    ("body", "kw"),
+    [
+        (None, {"content": HTML}),
+        (_without(VISIBLE, "symbol"), None),
+        ({**VISIBLE, "id": "../account"}, None),
+    ],
+    ids=["unparsed", "missing-key", "bad-order-id"],
+)
+async def test_by_client_id_malformed_2xx_is_malformed_response(
+    body: Any, kw: dict[str, Any] | None
+) -> None:
+    r = Router()
+    if kw is not None:
+        r.add("GET", BY_CID_PATH, 200, **kw)
+    else:
+        r.add("GET", BY_CID_PATH, 200, body)
+    with pytest.raises(MalformedResponse, match=r"\(request rid-1\)") as e:
+        await _by_cid(await broker(r))
+    assert type(e.value) is MalformedResponse and e.value.__cause__ is None
+
+
+@pytest.mark.parametrize("call", ["get_order", "by_client_id", "fills"])
+@pytest.mark.parametrize("status", [500, 429, 401, 403, 422])
+async def test_other_statuses_stay_a_plain_broker_error(call: str, status: int) -> None:
+    r = Router()
+    path = {
+        "get_order": FINAL_PATH,
+        "by_client_id": BY_CID_PATH,
+        "fills": "/v2/account/activities/FILL",
+    }
+    r.add("GET", path[call], status, {"message": "x"})
+    b = await broker(r)
+    with pytest.raises(BrokerError) as e:
+        if call == "fills":
+            await b.order_fills(
+                FINAL["id"], since=datetime(2026, 11, 12, tzinfo=UTC), filled_qty=Decimal(0)
+            )
+        else:
+            await (_get_final if call == "get_order" else _by_cid)(b)
+    assert type(e.value) is BrokerError
+
+
+@pytest.mark.parametrize("call", ["get_order", "by_client_id", "fills"])
+async def test_a_read_timeout_stays_a_plain_broker_error(call: str) -> None:
+    r = Router()
+    path = {
+        "get_order": FINAL_PATH,
+        "by_client_id": BY_CID_PATH,
+        "fills": "/v2/account/activities/FILL",
+    }
+    r.add("GET", path[call], raises=httpx.ReadTimeout)
+    b = await broker(r)
+    with pytest.raises(BrokerError) as e:
+        if call == "fills":
+            await b.order_fills(
+                FINAL["id"], since=datetime(2026, 11, 12, tzinfo=UTC), filled_qty=Decimal(0)
+            )
+        else:
+            await (_get_final if call == "get_order" else _by_cid)(b)
+    assert type(e.value) is BrokerError
+
+
+async def test_unknown_status_and_not_found_are_not_malformed() -> None:
+    r = Router()
+    r.add("GET", FINAL_PATH, 200, {**FINAL, "status": "mystery"})
+    r.add("GET", FINAL_PATH, 404, probe("A-get-unknown-id")["json"])
+    b = await broker(r)
+    with pytest.raises(UnknownOrderStatus) as unknown:
+        await _get_final(b)
+    assert type(unknown.value) is UnknownOrderStatus
+    with pytest.raises(OrderNotFound) as gone:
+        await _get_final(b)
+    assert type(gone.value) is OrderNotFound
+
+
+@pytest.mark.parametrize("call", ["get_account", "get_positions", "asset_rules"])
+async def test_other_reads_never_raise_malformed_response_for_an_unparsed_2xx(call: str) -> None:
+    r = Router()
+    r.add("GET", "/v2/account", 200, content=HTML)
+    r.add("GET", "/v2/positions", 200, content=HTML)
+    r.add("GET", "/v2/assets/BTC/USD", 200, content=HTML)
+    b = await broker(r)
+    with pytest.raises(BrokerError) as e:
+        if call == "asset_rules":
+            await b.asset_rules("BTC/USD")
+        else:
+            await getattr(b, call)()
+    assert type(e.value) is BrokerError
+
+
+NOT_FOUND_BODIES = [
+    pytest.param(None, {}, id="empty"),
+    pytest.param(None, {"content": HTML}, id="html"),
+    pytest.param(["not found"], {}, id="json-list"),
+    pytest.param("not found", {}, id="json-string"),
+]
+
+
+@pytest.mark.parametrize(("body", "kw"), NOT_FOUND_BODIES)
+async def test_a_404_without_a_json_object_is_not_proof_of_absence(
+    body: Any, kw: dict[str, Any]
+) -> None:
+    r = Router()
+    r.add("GET", FINAL_PATH, 404, body, **kw)
+    r.add("GET", BY_CID_PATH, 404, body, **kw)
+    r.add("DELETE", FINAL_PATH, 404, body, **kw)
+    b = await broker(r)
+    with pytest.raises(MalformedResponse, match=r"request rid-1"):
+        await _get_final(b)
+    with pytest.raises(MalformedResponse, match=r"request rid-2"):
+        await _by_cid(b)
+    with pytest.raises(BrokerError, match=r"request rid-3") as e:
+        await b.cancel_order(FINAL["id"])
+    assert type(e.value) is BrokerError
+
+
+async def test_a_404_with_a_json_object_is_still_not_found() -> None:
+    r = Router()
+    r.add("GET", FINAL_PATH, 404, probe("A-get-unknown-id")["json"])
+    r.add("GET", BY_CID_PATH, 404, probe("A-get-unknown-cid")["json"])
+    r.add("DELETE", FINAL_PATH, 404, probe("A-cancel-unknown-id")["json"])
+    b = await broker(r)
+    with pytest.raises(OrderNotFound):
+        await _get_final(b)
+    assert await _by_cid(b) is None
+    with pytest.raises(OrderNotFound):
+        await b.cancel_order(FINAL["id"])
+
+
+ACK_CONTRADICTIONS = [
+    pytest.param({"status": "filled", "filled_qty": "0"}, id="filled-zero"),
+    pytest.param({"status": "new", "filled_qty": "-1"}, id="negative"),
+    pytest.param({"status": "partially_filled", "filled_qty": "0.1"}, id="over-filled"),
+    pytest.param({"status": "filled", "filled_qty": "0.0001"}, id="filled-short"),
+]
+
+
+@pytest.mark.parametrize("change", ACK_CONTRADICTIONS)
+async def test_ack_contradiction_logs_ack_invalid_with_the_order_id(
+    change: dict[str, Any],
+) -> None:
+    entry = probe("E-entry")  # qty 0.000204026
+    r = Router()
+    r.add("POST", "/v2/orders", 200, {**entry["json"], **change})
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        await (await broker(r)).submit_order(order_from(entry["body"]))
+    assert isinstance(e.value, _Answered) or type(e.value) is BrokerError
+    (line,) = [x for x in logs if x["event"] == "alpaca.ack_invalid"]
+    assert line["order_id"] == entry["json"]["id"]
+    assert line["request_id"] == "rid-1"
+    assert line["reason"] == "order state contradicts itself"
+    assert line["log_level"] == "error"
+
+
+@pytest.mark.parametrize("filled", [0.5, "abc", None])
+async def test_ack_with_a_bad_decimal_does_not_log_ack_invalid(filled: Any) -> None:
+    entry = probe("E-entry")
+    r = Router()
+    r.add("POST", "/v2/orders", 200, {**entry["json"], "filled_qty": filled})
+    with capture_logs() as logs, pytest.raises(BrokerError):
+        await (await broker(r)).submit_order(order_from(entry["body"]))
+    assert [x for x in logs if x["event"] == "alpaca.ack_invalid"] == []

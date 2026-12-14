@@ -15,7 +15,7 @@ from autotrader.core.bus import EventBus
 from autotrader.core.config import AppConfig, StrategyProfile, load_profile
 from autotrader.core.kill import ControlStatus
 from autotrader.core.ledger import Ledger
-from autotrader.core.position_manager import PositionManager
+from autotrader.core.position_manager import ExitMarketView, PositionManager
 from autotrader.core.types import Bar, Quote
 from autotrader.journal import models as m
 from autotrader.journal import repo
@@ -75,6 +75,10 @@ class View:
     def quote(self, symbol: str) -> Quote | None:
         return self.quotes.get(symbol)
 
+    def quote_effective_ts(self, symbol: str) -> datetime | None:
+        q = self.quotes.get(symbol)
+        return None if q is None else q.ts
+
     def is_stale(self, symbol: str) -> bool:
         return symbol in self.stale
 
@@ -122,8 +126,10 @@ class Harness:
         config: AppConfig | None = None,
         profile: StrategyProfile = PROFILE,
         engine_cls: type[RiskEngine] = RiskEngine,
+        market: ExitMarketView | None = None,
     ) -> None:
         self.sessions, self.bus = sessions, bus
+        self.market = market  # stands in for `view` when set (e.g. a real MarketFeed)
         self.clock = Clock(T0)
         self.sim = sim or make_sim()
         self.minute = 0
@@ -148,7 +154,7 @@ class Harness:
         """A fresh manager on the same journal: a restart."""
         return PositionManager(
             self.engine,
-            self.view,
+            self.view if self.market is None else self.market,
             self.sessions,
             self.bus,
             self.controls,

@@ -25,12 +25,13 @@ from autotrader.broker.base import (
     BrokerOrder,
     FeeSchedule,
     OrderAck,
+    PartialPositions,
     Position,
 )
 from autotrader.broker.sim import SimBroker
 from autotrader.core import runtime
 from autotrader.core.admission import AdmissionReadiness
-from autotrader.core.bus import CommitUncertain, EventBus
+from autotrader.core.bus import CommitUncertain, DomainEvent, EventBus
 from autotrader.core.config import AppConfig, Settings, load_config, load_profile
 from autotrader.core.cycle import CloseReport, CycleRunner
 from autotrader.core.feed import HISTORY_DEADLINE_S, BarClosed, Latest, MarketFeed
@@ -648,6 +649,27 @@ async def test_discrepancy_clears_a_plain_fault_and_the_pause_rejects(
         assert await rig.entry() == ("control: trading paused (manual resume required)",)
 
 
+async def test_snapshot_step_on_partial_positions_commits_and_sets_the_cash_fault(
+    journal_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec 5.1: one unparseable positions row. The snapshot commits its row with exposure
+    NULL and re-raises, so the step sets the cash fault `snapshot: PartialPositions`."""
+
+    async def partial() -> list[Position]:
+        raise PartialPositions((), 1)
+
+    async with cash_rig(journal_url, tmp_path / "KILL") as rig:
+        await rig.step()
+        assert rig.risk.cash_fault is None
+        monkeypatch.setattr(rig.sim, "get_positions", partial)
+        await rig.step()
+        assert rig.risk.cash_fault == "snapshot: PartialPositions"
+        async with rig.sessions() as s:
+            row = await s.get(m.EquitySnapshot, rig.clock.now)
+        assert row is not None and row.exposure is None
+        assert rig.risk.health_faults() == ("cash reconciliation failed",)
+
+
 async def test_hung_snapshot_at_the_default_interval_never_delays_kill_detection(
     cfg: AppConfig, lock: JournalLock
 ) -> None:
@@ -1046,6 +1068,23 @@ async def test_stop_lets_a_bar_in_flight_finish_its_journal_writes(
         await real_on_bar(self, bar)
 
     monkeypatch.setattr(MarketFeed, "on_bar", gated_on_bar)
+    delivered: list[BarClosed] = []  # what subscribers got by the time `bus.close` returned
+    at_close: list[BarClosed] = []
+
+    class RecordingBus(EventBus):
+        def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+            super().__init__(sessions)
+
+            async def record(e: BarClosed) -> None:
+                delivered.append(e)
+
+            self.subscribe(BarClosed, record)
+
+        async def close(self, budget_s: float = 10.0) -> None:
+            await super().close(budget_s=budget_s)
+            at_close.extend(delivered)
+
+    monkeypatch.setattr("autotrader.core.runtime.EventBus", RecordingBus)
     control, _ = make_control()
     task = start_core(cfg, lock, control)
     await asyncio.wait_for(in_second.wait(), timeout=5)
@@ -1062,6 +1101,62 @@ async def test_stop_lets_a_bar_in_flight_finish_its_journal_writes(
     finally:
         await engine.dispose()
     assert [p["timeframe"] for p in closed].count("1m") == 2
+    # Delivered too: the feed's worker drained its queue before the bus closed.
+    assert [e.timeframe for e in at_close].count("1m") == 2
+
+
+async def test_teardown_drops_queued_events_at_the_deadline(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    real_publish, real_close = EventBus.publish, EventBus.close
+    held = asyncio.Event()
+    closed: list[bool] = []
+
+    async def publish(self: EventBus, event: DomainEvent) -> None:
+        if isinstance(event, BarClosed):  # the worker hangs in the first bar's write
+            held.set()
+            await asyncio.Event().wait()
+        await real_publish(self, event)
+
+    async def close(self: EventBus, budget_s: float = 10.0) -> None:
+        closed.append(True)  # reached; past the deadline its own bound may cut it short
+        await real_close(self, budget_s=budget_s)
+
+    monkeypatch.setattr(EventBus, "publish", publish)
+    monkeypatch.setattr(EventBus, "close", close)
+    control, _ = make_control(timeout_s=0.3)
+    task = start_core(cfg, lock, control)
+    await asyncio.wait_for(held.wait(), timeout=5)
+    control.begin("stop")
+
+    assert await asyncio.wait_for(task, timeout=5) == EXIT_FAILED
+    forced = next(ln for ln in _log_lines(buf) if ln["event"] == "core.shutdown_forced")
+    assert "feed.deliver" in forced["steps"]
+    dropped = next(ln for ln in _log_lines(buf) if ln["event"] == "feed.events_dropped")
+    assert dropped["level"] == "error" and dropped["count"] >= 1
+    assert closed == [True]  # bus.close still ran
+
+
+async def test_dead_delivery_worker_stops_the_core(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+
+    async def deliver(self: MarketFeed) -> None:
+        await asyncio.sleep(0)
+        raise RuntimeError("worker died")
+
+    monkeypatch.setattr(MarketFeed, "deliver", deliver)
+    control, _ = make_control()
+
+    with pytest.raises(RuntimeError, match="worker died"):
+        await asyncio.wait_for(start_core(cfg, lock, control), timeout=5)
+    assert control.cause == "delivery_death"
+    failed = next(ln for ln in _log_lines(buf) if ln["event"] == "core.failed")
+    assert failed["cause"] == "delivery_death" and "worker died" in failed["exception"]
 
 
 # --- WP 1.5c: order-sync and Position Manager loops, shutdown.flatten -------------------
@@ -1590,6 +1685,50 @@ async def test_a_failing_or_timed_out_startup_check_closes_the_broker() -> None:
     with pytest.raises(TimeoutError):
         await runtime._check_broker(sim_connect(gated), Settings(_env_file=None), timeout_s=0.01)
     assert gated.closed  # outcome only, no timing assert
+
+
+class FailingAccountHangingClose(FailingAccount):
+    async def aclose(self) -> None:
+        await asyncio.Event().wait()
+
+
+async def test_check_broker_failure_closes_within_the_bound_and_keeps_the_original_error() -> (
+    None
+):  # spec 2026-12-09 5.4, builder call 13
+    with capture_logs() as logs, pytest.raises(BrokerError, match="account read failed"):
+        async with asyncio.timeout(1):  # far below a hang; the bound is 0.05 s
+            await runtime._check_broker(
+                sim_connect(FailingAccountHangingClose()), Settings(_env_file=None), close_s=0.05
+            )
+    (line,) = [x for x in logs if x["event"] == "core.broker_close_failed"]
+    assert line["error"] == "TimeoutError"
+
+
+class _Stub:
+    async def stop(self) -> None:
+        return None
+
+    async def close(self, budget_s: float = 0.0) -> None:
+        return None
+
+    async def dispose(self) -> None:
+        return None
+
+
+async def test_broker_close_gets_a_1_s_floor_after_the_deadline() -> None:  # spec 5.4
+    control, _ = make_control(timeout_s=0.0)
+    control.begin("stop")  # the deadline has passed before the broker step starts
+    closed = asyncio.Event()
+
+    async def close() -> None:
+        await asyncio.sleep(0.02)  # needs a little time; the floor gives it up to 1 s
+        closed.set()
+
+    stub: Any = _Stub()
+    result = await runtime._teardown(
+        control, stub, None, None, None, stub, stub, broker_close=lambda: close
+    )
+    assert closed.is_set() and "broker" not in result
 
 
 async def test_a_forced_broker_close_makes_the_exit_unclean(

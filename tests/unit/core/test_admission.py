@@ -12,7 +12,12 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from autotrader.core.admission import WAITING_REPEAT_S, AdmissionReadiness, journal_holdings
+from autotrader.core.admission import (
+    HOLDINGS_RETRY_S,
+    WAITING_REPEAT_S,
+    AdmissionReadiness,
+    journal_holdings,
+)
 from autotrader.core.ledger import CashGuard
 from autotrader.core.position_manager import PositionCheck, PositionOutcome, StepReport
 from autotrader.journal import models as m
@@ -100,6 +105,7 @@ class Rig:
             self.journal,
             waiting_after_s=waiting_after_s,
             disabled=disabled,
+            manage_stall_s=30.0,
             clock=self.clock,
         )
 
@@ -177,7 +183,7 @@ async def test_failing_step_reraises_and_keeps_the_previous_report(rig: Rig) -> 
     with pytest.raises(RuntimeError):
         await rig.tracker.manage(boom)
     assert rig.tracker.last_report == kept
-    assert await rig.tracker.ready() is True
+    assert await rig.tracker.ready() is False  # M1: the failure blocks until a step completes
 
 
 async def test_fault_set_again_resets_t_b(rig: Rig) -> None:
@@ -216,6 +222,7 @@ async def test_holdings_shortfall_keeps_it_closed_and_logs_once_per_figures(rig:
     with capture_logs() as logs:
         assert await rig.tracker.ready() is False
         await rig.manage()
+        rig.clock.advance(HOLDINGS_RETRY_S)  # a short read waits for the retry
         assert await rig.tracker.ready() is False
     (line,) = events(logs, "admission.holdings_short")
     assert line["log_level"] == "error"
@@ -227,11 +234,14 @@ async def test_holdings_shortfall_keeps_it_closed_and_logs_once_per_figures(rig:
     )
     rig.risk.holdings = {BTC: D("0.4")}
     with capture_logs() as logs:
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
     (line,) = events(logs, "admission.holdings_short")
     assert line["broker_qty"] == "0.4"
     rig.risk.holdings = {BTC: D(1)}
+    rig.clock.advance(HOLDINGS_RETRY_S)
     assert await rig.tracker.ready() is True
 
 
@@ -242,6 +252,7 @@ async def test_a_discarded_read_keeps_the_logged_figures(rig: Rig) -> None:
     with capture_logs() as logs:
         assert await rig.tracker.ready() is False  # short
         rig.ledger.queue = [CashGuard(G, unsettled=True)]  # discarded: figures kept
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
         rig.risk.holdings = {BTC: D("0.5"), ETH: D(1)}
         rig.journal.value = {BTC: (D(1), D(0)), ETH: (D(2), D(0))}
@@ -257,8 +268,10 @@ async def test_a_symbol_no_longer_short_is_logged_again_when_it_returns() -> Non
     with capture_logs() as logs:
         assert await rig.tracker.ready() is False
         rig.risk.holdings = {BTC: D(1), ETH: D(0)}  # BTC recovers, ETH stays short
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
         rig.risk.holdings = {BTC: D("0.5"), ETH: D(0)}  # the same BTC shortfall returns
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
     assert [e["symbol"] for e in events(logs, "admission.holdings_short")] == [BTC, ETH, BTC]
 
@@ -402,11 +415,14 @@ async def test_broker_read_failure_logs_once_per_streak(rig: Rig) -> None:
     with capture_logs() as logs:
         assert await rig.tracker.ready() is False
         await rig.manage()
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
         rig.risk.holdings_error = None
         rig.journal.value = {BTC: (D(1), D(0))}  # a completed read, short: not ready
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
         rig.risk.holdings_error = RuntimeError("broker down")
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
     failed = events(logs, "admission.holdings_read_failed")
     assert len(failed) == 2
@@ -426,6 +442,7 @@ async def test_guard_and_journal_read_failures_are_retried(rig: Rig, where: str)
     await rig.manage()
     assert len(events(logs, "admission.holdings_read_failed")) == 1
     rig.journal.error = None
+    rig.clock.advance(HOLDINGS_RETRY_S)
     assert await rig.tracker.ready() is True
 
 
@@ -545,8 +562,9 @@ async def test_a_skipped_check_ends_a_read_failure_streak(rig: Rig) -> None:
     with capture_logs() as logs:
         assert await rig.tracker.ready() is False
         rig.ledger.queue = [CashGuard(G, unsettled=True)]  # the guard read completes
+        rig.clock.advance(HOLDINGS_RETRY_S)
         assert await rig.tracker.ready() is False
-        assert await rig.tracker.ready() is False
+        assert await rig.tracker.ready() is False  # a skip starts no wait
     assert len(events(logs, "admission.holdings_read_failed")) == 2
 
 
@@ -652,6 +670,69 @@ async def test_disabled_tracker_never_opens_and_never_logs() -> None:
     assert rig.risk.reads == 0 and rig.ledger.reads == 0
 
 
+# --- holdings-check throttle (WP 1.6d-1 spec 6) ------------------------------------------
+
+
+async def test_first_holdings_read_after_t_b_is_immediate(rig: Rig) -> None:
+    assert await rig.tracker.ready() is False  # the cash fault is set: no read
+    assert rig.risk.reads == 0
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False  # T_b: the first read runs on this tick
+    assert rig.risk.reads == 1
+
+
+@pytest.mark.parametrize("failure", ["short", "failed"])
+async def test_short_or_failed_read_is_retried_at_most_every_10_s(rig: Rig, failure: str) -> None:
+    assert HOLDINGS_RETRY_S == 10.0
+    rig.risk.cash_fault = None
+    if failure == "short":
+        rig.journal.value = {BTC: (D(1), D(0))}
+    else:
+        rig.risk.holdings_error = RuntimeError("broker down")
+    await rig.manage()
+    assert await rig.tracker.ready() is False
+    assert rig.risk.reads == 1
+    for _ in range(9):
+        rig.clock.advance(1)
+        assert await rig.tracker.ready() is False
+    assert rig.risk.reads == 1  # 9 s later: still throttled
+    rig.journal.value = {}
+    rig.risk.holdings_error = None
+    rig.clock.advance(1)
+    await rig.manage()
+    assert await rig.tracker.ready() is True  # 10 s after the first: read again, passed
+    assert rig.risk.reads == 2
+
+
+async def test_reset_makes_the_next_read_immediate(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    rig.journal.value = {BTC: (D(1), D(0))}
+    assert await rig.tracker.ready() is False  # short: throttled for 10 s
+    assert rig.risk.reads == 1
+    rig.risk.cash_fault = "cash check failed"
+    assert await rig.tracker.ready() is False  # reset
+    rig.risk.cash_fault = None
+    rig.journal.value = {}
+    assert await rig.tracker.ready() is False  # the new T_b: read at once
+    assert rig.risk.reads == 2
+
+
+async def test_skipped_on_unsettled_guard_does_not_start_the_throttle(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    rig.ledger.queue = [
+        CashGuard(G, unsettled=True),  # g1 unsettled: no broker read
+        CashGuard(G, unsettled=False),
+        CashGuard(G, unsettled=True),  # g2 unsettled: the read is discarded
+    ]
+    assert await rig.tracker.ready() is False
+    assert rig.risk.reads == 0
+    assert await rig.tracker.ready() is False
+    assert rig.risk.reads == 1
+    await rig.manage()
+    assert await rig.tracker.ready() is True  # same instant: not throttled
+    assert rig.risk.reads == 2
+
+
 # --- journal_holdings on a real journal ---------------------------------------------------
 
 
@@ -709,3 +790,114 @@ async def test_journal_holdings_combines_a_position_and_dust_on_one_symbol(
         s.add_all([_position(BTC, "1"), m.SymbolDust(symbol=BTC, qty=D("0.001"), updated_at=T0)])
         await s.commit()
     assert await journal_holdings(sessions) == {BTC: (D(1), D("0.001"))}
+
+
+async def _raise_step() -> StepReport:
+    raise RuntimeError("step failed")
+
+
+async def test_a_raising_step_keeps_admission_closed_until_a_later_step_completes(
+    rig: Rig,
+) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True  # a good report before the failure
+    with pytest.raises(RuntimeError):
+        await rig.tracker.manage(_raise_step)
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True
+
+
+async def test_a_cancelled_step_counts_as_raised(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    started = asyncio.Event()
+
+    async def hang() -> StepReport:
+        started.set()
+        await asyncio.Event().wait()
+        return StepReport()
+
+    task = asyncio.create_task(rig.tracker.manage(hang))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True
+
+
+async def test_waiting_log_names_a_failed_or_hung_step(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    with pytest.raises(RuntimeError):
+        await rig.tracker.manage(_raise_step)
+    rig.clock.advance(180)
+    with capture_logs() as logs:
+        assert await rig.tracker.ready() is False
+    (failed,) = events(logs, "cycle.admission_waiting")
+    assert "position manager step failed" in failed["unmet"]
+    await rig.manage()
+    release = asyncio.Event()
+
+    async def slow() -> StepReport:
+        await release.wait()
+        return StepReport()
+
+    task = asyncio.create_task(rig.tracker.manage(slow))
+    await asyncio.sleep(0)
+    rig.clock.advance(WAITING_REPEAT_S + 31)
+    with capture_logs() as logs:
+        assert await rig.tracker.ready() is False
+    (hung,) = events(logs, "cycle.admission_waiting")
+    assert "position manager step hung" in hung["unmet"]
+    assert hung["unmet"] != []
+    release.set()
+    await task
+
+
+async def test_a_step_in_flight_past_30_s_closes_admission(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True
+    release = asyncio.Event()
+
+    async def slow() -> StepReport:
+        await release.wait()
+        return StepReport()
+
+    task = asyncio.create_task(rig.tracker.manage(slow))
+    await asyncio.sleep(0)
+    rig.clock.advance(30.0)
+    assert await rig.tracker.ready() is True  # at the bound, not past it
+    rig.clock.advance(0.001)
+    assert await rig.tracker.ready() is False
+    release.set()
+    await task
+    assert await rig.tracker.ready() is True
+
+
+async def test_continuous_1_2_s_steps_still_open_admission(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    gate = asyncio.Event()
+
+    async def step() -> StepReport:
+        await gate.wait()
+        return StepReport()
+
+    for _ in range(5):
+        gate.clear()
+        task = asyncio.create_task(rig.tracker.manage(step))
+        await asyncio.sleep(0)
+        rig.clock.advance(1.2)
+        assert await rig.tracker.ready() is True  # a step in flight under the bound
+        gate.set()
+        await task

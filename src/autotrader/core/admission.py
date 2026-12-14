@@ -4,13 +4,16 @@
 disabled (static: the broker can place orders, the backfill and `recover()` succeeded); (b) the
 engine's cash fault is clear, and the first clear observation records `T_b` (the proof that every
 order the journal knows of was settled and booked); (c) a Position Manager step that started
-after `T_b` reported every open position `evaluated` or `latched` (an empty report counts); (d)
+after `T_b` reported every open position `evaluated` or `latched` (an empty report counts), the
+latest finished step did not raise (a cancelled step counts as raised), and no step has been in
+flight longer than `manage_stall_s` (a shorter overrun does not block); (d)
 the one-sided holdings check passed after `T_b`. (b) comes first, then (c) and (d). "After" is
 decided by a private event counter that `T_b` and every step start draw from, never by the
 clock (a clock that does not move would make a step start equal `T_b`); the injected monotonic
 clock only times the `cycle.admission_waiting` log (after `waiting_after_s`, then every
-`WAITING_REPEAT_S`). A cash fault seen set again before admission opens forgets `T_b` and the
-holdings result, so (c) and (d) must hold again after the next clear observation.
+`WAITING_REPEAT_S`) and the holdings-check retry (`HOLDINGS_RETRY_S`). A cash fault seen set
+again before admission opens forgets `T_b` and the holdings result, so (c) and (d) must hold
+again after the next clear observation.
 
 The holdings check: per symbol with an open journal position or a `symbol_dust` balance,
 `open qty + dust <= broker total qty` (a larger broker holding is legitimate and not checked). It
@@ -22,9 +25,13 @@ generation with nothing left unsettled, an order that settled during the check, 
 next tick re-runs it). A shortfall logs
 `admission.holdings_short` once per figures; a raising read logs
 `admission.holdings_read_failed` once per failure streak (the waiting log names `holdings check
-not completed`). A pass is tied to the generation it passed on: before saying ready, the tracker
-reads the guard once more, and after that read it decides with no await until `return True`
-(the fault and the latest report are re-read there), and a moved generation re-runs the check.
+not completed`). After a short or raising check the next one waits `HOLDINGS_RETRY_S` (10 s) on
+the monotonic clock, so the broker is read at most every 10 s until the check passes (WP 1.6d-1
+spec 6); the first check after `T_b` and the first after a reset run at once, and a skipped or
+discarded check (unsettled guard, moved generation) starts no wait. A pass is tied to the
+generation it passed on: before saying ready, the tracker reads the guard once more, and after
+that read it decides with no await until `return True` (the fault and the latest report are
+re-read there), and a moved generation re-runs the check.
 So an exit placed after a cached pass must settle first only if it is in the journal by that
 final guard read: the read closes its session and so yields to the loop a few turns before the
 decision, and an exit committed in that gap is not seen. That gap is milliseconds, the exit
@@ -47,9 +54,12 @@ from autotrader.journal import repo
 log = structlog.get_logger(__name__)
 
 WAITING_REPEAT_S = 600.0  # cycle.admission_waiting repeats this often while admission is closed
+HOLDINGS_RETRY_S = 10.0  # the holdings check re-reads at most this often after a short/failed read
 
 _NO_STEP = "no position manager step since the cash check"
 _NOT_EVALUATED = "positions not evaluated"
+_STEP_FAILED = "position manager step failed"
+_STEP_HUNG = "position manager step hung"
 _SHORT = "holdings short"
 _NOT_COMPLETED = "holdings check not completed"
 _UNSETTLED = "unsettled order rows"
@@ -94,6 +104,7 @@ class AdmissionReadiness:
         journal: JournalHoldings,
         *,
         waiting_after_s: float,
+        manage_stall_s: float,
         disabled: Sequence[str] = (),
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -101,6 +112,7 @@ class AdmissionReadiness:
         self._ledger = ledger
         self._journal = journal
         self._waiting_after_s = waiting_after_s
+        self._manage_stall_s = manage_stall_s
         self._disabled = tuple(disabled)
         self._clock = clock
         self._created = clock()
@@ -108,11 +120,14 @@ class AdmissionReadiness:
         self._seq = 0
         self._t_b: int | None = None
         self._last: tuple[int, StepReport] | None = None
+        self._running: tuple[int, float] | None = None  # the step in flight: (seq, start time)
+        self._last_failed = False  # the latest finished step raised or was cancelled
         self._passed: tuple[int, int] | None = None  # the generation the holdings check passed on
         self._short: list[str] = []  # short symbols of the last completed comparison
         self._skipped = False  # the last holdings check was skipped on an unsettled guard
         self._logged_short: dict[str, tuple[Decimal, Decimal, Decimal]] = {}
         self._read_failing = False
+        self._holdings_next: float | None = None  # no holdings check before (throttle)
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -123,17 +138,31 @@ class AdmissionReadiness:
         return None if self._last is None else self._last[1]
 
     async def manage(self, step: Callable[[], Awaitable[StepReport]]) -> None:
-        """Run one Position Manager step and keep its report with its start; a raising step
-        re-raises and keeps the previous report."""
+        """Run one Position Manager step and keep its report with its start; a raising or
+        cancelled step re-raises, keeps the previous report and marks the latest step failed
+        until a later step completes."""
         started = self._next_seq()
-        report = await step()
-        self._last = (started, report)
+        self._running = (started, self._clock())
+        try:
+            report = await step()
+        except BaseException:
+            self._last_failed = True
+            raise
+        else:
+            self._last = (started, report)
+            self._last_failed = False
+        finally:
+            self._running = None
+
+    def _hung(self, now: float) -> bool:
+        return self._running is not None and now - self._running[1] > self._manage_stall_s
 
     def _reset(self) -> None:
         self._t_b = None
         self._passed = None
         self._short = []
         self._skipped = False
+        self._holdings_next = None
 
     def _eligible(self) -> bool:
         """(c) on the latest report: a step that started after `T_b` and is complete."""
@@ -142,6 +171,8 @@ class AdmissionReadiness:
             and self._last is not None
             and self._last[0] > self._t_b
             and self._last[1].complete
+            and not self._last_failed
+            and not self._hung(self._clock())
         )
 
     def _read_failed(self, error: Exception) -> None:
@@ -158,7 +189,11 @@ class AdmissionReadiness:
         elif self._t_b is None:
             self._t_b = self._next_seq()
         note: str | None = None  # the holdings entry of the waiting log when a pass is cached
-        if self._t_b is not None and self._passed is None:
+        if (
+            self._t_b is not None
+            and self._passed is None
+            and (self._holdings_next is None or now >= self._holdings_next)
+        ):
             await self._check_holdings()
         if self._t_b is not None and self._passed is not None:
             try:
@@ -196,6 +231,7 @@ class AdmissionReadiness:
         except Exception as e:
             self._skipped = False
             self._read_failed(e)
+            self._holdings_next = self._clock() + HOLDINGS_RETRY_S
             return
         self._read_failing = False
         if g2.unsettled or g1.generation != g2.generation:
@@ -221,8 +257,11 @@ class AdmissionReadiness:
                 )
                 self._logged_short[symbol] = figures
         self._short = sorted(short)
-        if not short:
+        if short:
+            self._holdings_next = self._clock() + HOLDINGS_RETRY_S
+        else:
             self._passed = g2.generation
+            self._holdings_next = None
 
     async def _waiting(self, now: float, note: str | None) -> None:
         """Log `cycle.admission_waiting` once `waiting_after_s` has passed, then every
@@ -247,6 +286,10 @@ class AdmissionReadiness:
                 unmet.append(_NO_STEP)
             elif not self._last[1].complete:
                 unmet.append(_NOT_EVALUATED)
+            if self._last_failed:
+                unmet.append(_STEP_FAILED)
+            if self._hung(now):
+                unmet.append(_STEP_HUNG)
             if self._passed is None:
                 if self._skipped:
                     unmet.append(_UNSETTLED)

@@ -4,7 +4,7 @@ handling (Task 3) and the adapter's mapping (Task 5) that each side's own stubs 
 """
 
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from decimal import Decimal as D
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ import httpx
 import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 import autotrader.journal.models as m
 import tests.unit.risk.test_engine as te
@@ -36,10 +37,20 @@ from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
 from autotrader.journal.models import Order, Position
 from autotrader.risk.resolve import entry_client_id
 from autotrader.risk.types import ExitRequest
-from tests.unit.broker.alpaca_mock import KEY, SECRET, Router, fills_probe, probe
+from tests.health import seed_baseline
+from tests.unit.broker.alpaca_mock import ACCOUNT, KEY, SECRET, Router, fills_probe, probe
 
 BTC, NOW = "BTC/USD", te.NOW
 SEC = tr.SEC
+
+
+def malformed_rows(logs: list[MutableMapping[str, Any]]) -> list[int]:
+    """Rows whose direct read failed with `MalformedResponse` (the pass's type (b) evidence)."""
+    return [
+        e["order_row"]
+        for e in logs
+        if e["event"] == "risk.order_sync_failed" and e["error_type"] == "MalformedResponse"
+    ]
 
 
 @pytest.fixture
@@ -77,7 +88,7 @@ class Spy(AlpacaBroker):
 
 def spy(router: Router) -> Spy:
     http = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=router.transport)
-    broker = Spy(http, paper=True, fees=FEE_TIERS[1], orders_enabled=True)
+    broker = Spy(http, fees=FEE_TIERS[1], orders_enabled=True)
     broker.raised = []
     return broker
 
@@ -162,8 +173,10 @@ async def test_a_filled_status_with_no_fill_leaves_the_row_unsettled(
     sessions: async_sessionmaker[AsyncSession], gate: ControlGate
 ) -> None:
     # Codex P2-2 (PR #43): `filled` with `filled_qty` "0" contradicts itself; the read fails
-    # (`BrokerError`, not `UnknownOrderStatus`), so the ledger books nothing and the row stays
-    # open, instead of settling a filled order with no fill.
+    # (`MalformedResponse`, WP 1.6d-1 spec 4.1), so the ledger books nothing and the row stays
+    # open, instead of settling a filled order with no fill. The row is now a type (b)
+    # candidate bound to `unreadable_order`: its clock starts and the resolver looks it up (no
+    # route here, so the lookup fails).
     final = {**probe("E-final")["json"], "filled_qty": "0"}
     oid = final["id"]
     cid = entry_client_id(await tr.jid_of(sessions), 1)
@@ -183,13 +196,16 @@ async def test_a_filled_status_with_no_fill_leaves_the_row_unsettled(
         clock = te.Clock(NOW)
         ledger = Ledger(EventBus(sessions), sessions, clock=clock)
         engine = te.make_engine_(broker, sessions, gate, clock=clock, ledger=ledger)
-        synced = await engine.sync_orders()
+        with capture_logs() as logs:
+            synced = await engine.sync_orders()
         assert row in synced.failed and not synced.complete
         assert [u for u in synced.updates if u.order_row_id == row] == []
+        assert [(x.order_row_id, x.action) for x in synced.resolutions] == [(row, "start_clock")]
+        assert malformed_rows(logs) == [row]
         await ledger.apply_all(synced)
         stored = await tr.order(sessions, row)
         assert (stored.status, stored.settled_at, stored.incident) == ("new", None, None)
-        assert router.unrouted == []
+        assert router.unrouted == ["GET /v2/orders:by_client_order_id"]
     finally:
         await broker.aclose()
 
@@ -199,7 +215,8 @@ async def test_a_filled_status_short_of_its_qty_leaves_a_partly_booked_row_unset
 ) -> None:
     # Codex round 3 (PR #43): qty 0.01 with 0.005 already booked. A `filled` read reporting
     # 0.005 asked for no executions (nothing beyond the booked qty) and settled the row, so
-    # later passes could never book the rest. The read now fails and the row stays open.
+    # later passes could never book the rest. The read now fails (`MalformedResponse`) and the
+    # row stays open, a type (b) candidate like the one above.
     final = {**probe("E-final")["json"], "qty": "0.01", "filled_qty": "0.005"}
     oid = final["id"]
     cid = entry_client_id(await tr.jid_of(sessions), 1)
@@ -223,13 +240,16 @@ async def test_a_filled_status_short_of_its_qty_leaves_a_partly_booked_row_unset
         clock = te.Clock(NOW)
         ledger = Ledger(EventBus(sessions), sessions, clock=clock)
         engine = te.make_engine_(broker, sessions, gate, clock=clock, ledger=ledger)
-        synced = await engine.sync_orders()
+        with capture_logs() as logs:
+            synced = await engine.sync_orders()
         assert row in synced.failed and not synced.complete
+        assert [(x.order_row_id, x.action) for x in synced.resolutions] == [(row, "start_clock")]
+        assert malformed_rows(logs) == [row]
         await ledger.apply_all(synced)
         stored = await tr.order(sessions, row)
         assert (stored.status, stored.settled_at) == ("partially_filled", None)
         assert stored.filled_qty == D("0.005")
-        assert router.unrouted == []
+        assert router.unrouted == ["GET /v2/orders:by_client_order_id"]
     finally:
         await broker.aclose()
 
@@ -422,6 +442,89 @@ async def test_a_short_activities_read_falls_back_and_books(
         queries = [r.url.params for r in router.requests if r.url.path == ACTIVITIES]
         assert "order_id" in queries[0] and "after" not in queries[0]
         assert "after" in queries[1] and "until" in queries[1] and "order_id" not in queries[1]
+        assert router.unrouted == []
+    finally:
+        await broker.aclose()
+
+
+ORDER_FIELDS = (
+    "client_order_id",
+    "symbol",
+    "side",
+    "type",
+    "time_in_force",
+    "qty",
+    "limit_price",
+)
+
+
+async def test_echo_route_copies_the_order_fields_from_the_request() -> None:
+    template = {**probe("E-entry")["json"], "symbol": "OTHER", "qty": "9", "limit_price": "9"}
+    router = Router()
+    router.add("POST", "/v2/orders", 200, template, echo=True)
+    router.add("POST", "/v2/orders", 200, template, echo=True)
+    http = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=router.transport)
+    try:
+        limit = {
+            "client_order_id": "cid-1",
+            "symbol": "BTC/USD",
+            "side": "buy",
+            "type": "limit",
+            "time_in_force": "ioc",
+            "qty": "0.5",
+            "limit_price": "70000.5",
+        }
+        market = {k: v for k, v in limit.items() if k != "limit_price"} | {"type": "market"}
+        for body in (limit, market):
+            result = await http.post("/orders", "/orders", body)
+            assert isinstance(result.body, dict)
+            assert {k: result.body[k] for k in ORDER_FIELDS} == {
+                **{k: None for k in ORDER_FIELDS},
+                **body,
+            }
+            assert result.body["id"] == template["id"]  # the rest is the queued template
+        assert router.unrouted == []
+    finally:
+        await http.aclose()
+
+
+async def test_entry_and_exit_200_acks_pass_through_the_engine(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    ack = {**probe("E-entry")["json"], "status": "new", "filled_qty": "0"}
+    router = Router()
+    router.add(
+        "GET",
+        "/v2/account",
+        200,
+        {**ACCOUNT, "equity": "1000", "cash": "1000", "non_marginable_buying_power": "1000"},
+        repeat=True,
+    )
+    router.add("GET", "/v2/positions", 200, [], repeat=True)
+    router.add("GET", "/v2/assets/BTC/USD", 200, probe("0-asset")["json"], repeat=True)
+    router.add("POST", "/v2/orders", 200, {**ack, "id": ack["id"][:-1] + "1"}, echo=True)
+    router.add("POST", "/v2/orders", 200, {**ack, "id": ack["id"][:-1] + "2"}, echo=True)
+    broker = spy(router)
+    try:
+        rig = _Rig(sessions, gate, broker)
+        engine = rig.engine
+        await seed_baseline(sessions, NOW)  # the day-start equity the entry is measured against
+        entry = await engine.check(te.intent(await te.new_cycle(sessions)))
+        assert entry.decision.approved and entry.status == "new"
+        (buy,) = await te.orders(sessions)
+        assert (buy.side, buy.broker_order_id, buy.status) == ("buy", ack["id"][:-1] + "1", "new")
+        # A broker holding for the exit.
+        router._routes[("GET", "/v2/positions")].clear()
+        router.add("GET", "/v2/positions", 200, probe("H-pos-before")["json"], repeat=True)
+        exited = await engine.exit(ExitRequest(symbol=BTC, reason="stop"))
+        assert exited.decision.approved and exited.status == "new"
+        (sell,) = [o for o in await te.orders(sessions) if o.side == "sell"]
+        assert (sell.type, sell.broker_order_id, sell.status) == (
+            "market",
+            ack["id"][:-1] + "2",
+            "new",
+        )
+        assert broker.raised == []
         assert router.unrouted == []
     finally:
         await broker.aclose()

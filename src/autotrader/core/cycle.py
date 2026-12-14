@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from autotrader.agents import stub
 from autotrader.agents.stub import StubBuy, StubSkip
 from autotrader.core.bus import CommitUncertain, DomainEvent, EventBus
-from autotrader.core.config import StrategyProfile
+from autotrader.core.config import RUNNER_CLOSE_BUDGET_S, StrategyProfile
 from autotrader.core.indicators import compute_features
 from autotrader.core.kill import ControlStatus
 from autotrader.core.logging import bind_cycle
@@ -128,7 +128,9 @@ def signal_features(candidate: CandidateSignal) -> dict[str, Any]:
 
 
 STEP_TIMEOUT_S = 30.0  # SPEC §4.3: e.g. an LLM call > 30 s -> ERROR
-CLOSE_BUDGET_S = 20.0  # whole runner.close(); the hard deadline is process-level (WP 1.5)
+CLOSE_BUDGET_S = (
+    RUNNER_CLOSE_BUDGET_S  # whole runner.close(); the hard deadline is process-level (WP 1.5)
+)
 CANCEL_WAIT_S = 3.0  # part of the budget reserved for cancelled tasks to unwind
 NO_ANALYST = {"skipped": "no analyst in phase 1"}
 

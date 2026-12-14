@@ -371,12 +371,26 @@ class Feed(_Frozen):
         return self
 
 
+RUNNER_CLOSE_BUDGET_S = 20.0  # the Cycle Runner's whole `runner.close()` (core/cycle.py)
+
+
 class Shutdown(_Frozen):
     flatten: bool
     # WP 1.5a: graceful teardown budget T; the watchdog ends the process at T + 5 s.
-    # Above the Cycle Runner's 20 s close budget (teardown step `runner.close`, WP 1.5d-3).
+    # With `flatten` true it must be at least the Cycle Runner's close budget plus 10 s
+    # (`RUNNER_CLOSE_BUDGET_S`, teardown step `runner.close`): the flatten and the other
+    # teardown steps run inside T too (WP 1.6d-1 spec 7).
     # allow_inf_nan=False rejects NaN/inf, which the bounds alone would not.
     timeout_s: Annotated[float, Field(gt=0, le=300, allow_inf_nan=False)]
+
+    @model_validator(mode="after")
+    def _flatten_fits_the_budget(self) -> Self:
+        if self.flatten and self.timeout_s < RUNNER_CLOSE_BUDGET_S + 10:
+            raise ValueError(
+                f"shutdown.timeout_s must be at least {RUNNER_CLOSE_BUDGET_S + 10:g} "
+                "when shutdown.flatten is true"
+            )
+        return self
 
 
 class AppConfig(_Frozen):

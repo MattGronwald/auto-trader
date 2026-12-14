@@ -19,11 +19,16 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   may have reached the server). Messages carry the method, the path template and the cause's
   type name only, never its text, headers or keys, and every raise uses `from None`, so a
   rendered traceback has no cause chain. `asyncio.CancelledError` passes through.
+- Once `aclose` has begun, a connection that finishes its connect phase (TCP connect, TLS
+  handshake) is closed by `ClosingBackend` and refused with `ConnectError`, so the caller
+  gets `RequestNotSent`: httpx's closed check runs only before a request starts, and
+  closing the pool does not reach a connection still connecting (spec 2026-12-09 5.4, M7).
 - The `RequestNotSent` argument rests on httpcore/httpx internals verified for httpx
   0.28.1 / httpcore 1.0.9 / anyio 4.16.0 under these conditions: no proxy, HTTP/1.1 only,
   `retries=0`, the anyio backend (docs/alpaca-notes.md). Re-check on any upgrade.
 - `ClosingBackend` wraps httpcore's anyio backend and closes the socket when a request is
-  cancelled during the TLS handshake (httpcore closes it only on `Exception`). httpx has no
+  cancelled during the TLS handshake (httpcore closes it only on `Exception`), keeping the
+  handshake's own error if that close raises too. httpx has no
   public hook for a backend, so `make_transport` sets the pool's private `_network_backend`.
 - DNS (WP 1.6c-1 spec 4.1): each trading client's `ClosingBackend` resolves on its own
   bounded daemon threads (`alpaca_dns.ThreadResolver`; read 2 lookups in flight, write 4),
@@ -36,7 +41,8 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   path template, order id, status or error type, elapsed ms, `X-Request-ID`, and Alpaca's
   `message` for a non-2xx whose body carries one.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
-  the engine's `wait_for` or a shutdown) writes none; WP 1.6d adds that line (PLAN §4).
+  the engine's `wait_for`, a data call's deadline or a shutdown) logs `error="Cancelled"`
+  (warning, elapsed ms, request id None) and the cancellation propagates.
 - Response-derived text is filtered before it reaches a log field or an exception message:
   Alpaca's `message` through `sanitize`, every other value through `_AlpacaClient.diag` (shown
   only if it fully matches the pattern for its kind, then the keys redacted). The request id
@@ -44,13 +50,14 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
 """
 
 import asyncio
+import contextlib
 import ipaddress
 import re
 import ssl
 import time
 import typing
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -126,11 +133,28 @@ def _diag(value: object, pattern: re.Pattern[str], secrets: Sequence[str]) -> st
     return _redact(text, secrets)
 
 
-class _ClosingStream(httpcore.AsyncNetworkStream):
-    """Delegates to the anyio stream; closes it when `start_tls` ends in any way but success."""
+def _never_closed() -> bool:
+    return False
 
-    def __init__(self, inner: httpcore.AsyncNetworkStream) -> None:
+
+async def _refuse_closed(stream: httpcore.AsyncNetworkStream) -> typing.NoReturn:
+    """Close a stream whose client began closing while it connected; `ConnectError` maps to
+    `RequestNotSent` (nothing of the request was written)."""
+    with contextlib.suppress(Exception):  # the refusal stands either way
+        await stream.aclose()
+    raise httpcore.ConnectError("client closed during connect") from None
+
+
+class _ClosingStream(httpcore.AsyncNetworkStream):
+    """Delegates to the anyio stream; closes it when `start_tls` ends in any way but success
+    (the handshake's error wins over a failing close), and refuses the TLS stream when
+    `is_closed()` turned true during the handshake."""
+
+    def __init__(
+        self, inner: httpcore.AsyncNetworkStream, is_closed: Callable[[], bool] = _never_closed
+    ) -> None:
         self._inner = inner
+        self._is_closed = is_closed
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         return await self._inner.read(max_bytes, timeout)
@@ -148,10 +172,14 @@ class _ClosingStream(httpcore.AsyncNetworkStream):
         timeout: float | None = None,
     ) -> httpcore.AsyncNetworkStream:
         try:
-            return await self._inner.start_tls(ssl_context, server_hostname, timeout)
+            tls = await self._inner.start_tls(ssl_context, server_hostname, timeout)
         except BaseException:  # httpcore closes only on Exception; a cancel leaked the socket
-            await self._inner.aclose()
+            with contextlib.suppress(Exception):  # keep the original error, not the close's
+                await self._inner.aclose()
             raise
+        if self._is_closed():
+            await _refuse_closed(tls)
+        return tls
 
     def get_extra_info(self, info: str) -> Any:
         return self._inner.get_extra_info(info)
@@ -176,11 +204,26 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
     timeout, each through httpcore's anyio backend with the IP as host. That replaces anyio's
     Happy Eyeballs with a sequential loop and keeps every lookup off the default executor.
     It raises `ConnectTimeout` if every attempt timed out, else `ConnectError`, `from None`.
-    Without a resolver (the data client) DNS and TCP stay with `httpcore.AnyIOBackend`."""
+    Without a resolver (the data client) DNS and TCP stay with `httpcore.AnyIOBackend`.
 
-    def __init__(self, resolver: ThreadResolver | None = None) -> None:
+    `is_closed` is the owning client's "close has begun" (spec 2026-12-09 5.4, M7): a
+    stream that finishes its TCP connect or TLS handshake after that is closed and refused
+    with `ConnectError`, so no request is written on it."""
+
+    def __init__(
+        self,
+        resolver: ThreadResolver | None = None,
+        *,
+        is_closed: Callable[[], bool] = _never_closed,
+    ) -> None:
         self._inner = httpcore.AnyIOBackend()
         self._resolver = resolver
+        self._is_closed = is_closed
+
+    async def _opened(self, stream: httpcore.AsyncNetworkStream) -> httpcore.AsyncNetworkStream:
+        if self._is_closed():
+            await _refuse_closed(stream)
+        return _ClosingStream(stream, self._is_closed)
 
     async def connect_tcp(
         self,
@@ -194,7 +237,7 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
             stream = await self._inner.connect_tcp(
                 host, port, timeout, local_address, socket_options
             )
-            return _ClosingStream(stream)
+            return await self._opened(stream)
         loop = asyncio.get_running_loop()
         budget = LOOKUP_CAP_S if timeout is None else timeout
         deadline = loop.time() + budget
@@ -220,11 +263,12 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
                 stream = await self._inner.connect_tcp(
                     ip, port, share, local_address, socket_options
                 )
-                return _ClosingStream(stream)
             except httpcore.ConnectTimeout:
                 pass
             except httpcore.ConnectError:
                 all_timed_out = False
+            else:
+                return await self._opened(stream)
         if all_timed_out:
             raise httpcore.ConnectTimeout("connect failed") from None
         raise httpcore.ConnectError("connect failed") from None
@@ -242,15 +286,19 @@ class ClosingBackend(httpcore.AsyncNetworkBackend):
 
 
 def make_transport(
-    limits: httpx.Limits, *, resolver: ThreadResolver | None = None
+    limits: httpx.Limits,
+    *,
+    resolver: ThreadResolver | None = None,
+    is_closed: Callable[[], bool] = _never_closed,
 ) -> httpx.AsyncHTTPTransport:
     """The production transport: no retries, TLS verify on, env ignored, HTTP/1.1, and the
-    closing backend (with `resolver`, if given) on the pool's private `_network_backend` (no
-    public hook in httpx 0.28; pinned by the loopback test, re-check on upgrade)."""
+    closing backend (with `resolver`, if given, and `is_closed`) on the pool's private
+    `_network_backend` (no public hook in httpx 0.28; pinned by the loopback test, re-check on
+    upgrade)."""
     transport = httpx.AsyncHTTPTransport(
         limits=limits, retries=0, verify=True, trust_env=False, http2=False
     )
-    transport._pool._network_backend = ClosingBackend(resolver)
+    transport._pool._network_backend = ClosingBackend(resolver, is_closed=is_closed)
     return transport
 
 
@@ -268,6 +316,7 @@ class _AlpacaClient:
     def __init__(self, *, api: Literal["trading", "data"], key_id: str, secret_key: str) -> None:
         self._api = api
         self._secrets = (key_id, secret_key)
+        self._closing = False  # set when `aclose` begins; read by the transports' backends
         self._headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
 
     def _client(
@@ -279,8 +328,13 @@ class _AlpacaClient:
         resolver: ThreadResolver | None,
     ) -> httpx.AsyncClient:
         """An `httpx.AsyncClient` with the fixed settings; `transport` (tests) replaces the
-        production `make_transport(limits, resolver=resolver)`."""
-        chosen = make_transport(limits, resolver=resolver) if transport is None else transport
+        production `make_transport(limits, resolver=resolver)`, whose backend refuses a
+        connection that completes after this client's `aclose` began."""
+        chosen = (
+            make_transport(limits, resolver=resolver, is_closed=self._is_closing)
+            if transport is None
+            else transport
+        )
         return httpx.AsyncClient(
             base_url=base_url,
             headers=self._headers,
@@ -290,6 +344,9 @@ class _AlpacaClient:
             follow_redirects=False,
             cookies=_no_cookies(),
         )
+
+    def _is_closing(self) -> bool:
+        return self._closing
 
     def sanitize_message(self, text: object) -> str:
         """`sanitize` bound to this client's keys, for Alpaca's `message`."""
@@ -329,7 +386,12 @@ class _AlpacaClient:
                 "alpaca.http", **fields, error=cause, elapsed_ms=_ms(start), request_id=None
             )
             raise RequestNotSent(f"alpaca {method} {template} not sent: {cause}") from None
-        except Exception as e:  # CancelledError is a BaseException and propagates
+        except asyncio.CancelledError:  # logged, then propagated (spec 2026-12-09 5.4)
+            log.warning(
+                "alpaca.http", **fields, error="Cancelled", elapsed_ms=_ms(start), request_id=None
+            )
+            raise
+        except Exception as e:
             cause = type(e).__name__
             log.warning(
                 "alpaca.http", **fields, error=cause, elapsed_ms=_ms(start), request_id=None
@@ -385,6 +447,7 @@ class AlpacaHttp(_AlpacaClient):
         getaddrinfo: GetAddrInfo | None = None,
     ) -> None:
         super().__init__(api="trading", key_id=key_id, secret_key=secret_key)
+        self._paper = base_url == PAPER_URL
         self._resolvers: list[ThreadResolver] = []
 
         def client(limits: httpx.Limits, dns_threads: int, role: str) -> httpx.AsyncClient:
@@ -419,7 +482,9 @@ class AlpacaHttp(_AlpacaClient):
 
     async def aclose(self) -> None:
         """Close both clients (and with them every pooled connection), then both resolvers,
-        even if a client close raises: a lookup afterwards raises `ConnectError` unstarted."""
+        even if a client close raises: a lookup afterwards raises `ConnectError` unstarted. A
+        connection still connecting when this begins is refused once connected (M7)."""
+        self._closing = True
         try:
             try:
                 await self._read.aclose()
@@ -432,6 +497,12 @@ class AlpacaHttp(_AlpacaClient):
     @property
     def closed(self) -> bool:
         return self._read.is_closed and self._write.is_closed
+
+    @property
+    def is_paper(self) -> bool:
+        """True iff the trading base URL is exactly `PAPER_URL` (spec 2026-12-09 5.2): the
+        broker's paper guard and `mode()` follow the URL, not a separate flag."""
+        return self._paper
 
 
 class AlpacaDataHttp(_AlpacaClient):
@@ -459,6 +530,7 @@ class AlpacaDataHttp(_AlpacaClient):
         return await self._send(self._http, "GET", template, path, params=params)
 
     async def aclose(self) -> None:
+        self._closing = True
         await self._http.aclose()
 
     @property

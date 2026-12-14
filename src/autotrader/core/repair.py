@@ -23,12 +23,14 @@ broker id); otherwise nothing is written and it raises `RepairRefused`.
   status, or finds an order under our client id that differs from the row).
 - `oversell` (5.4): flags a sell row whose latest `LedgerAnomaly` is `oversell` as
   `excess_external`; the ledger books the excess as an external holding on the next pass
-  that reads the row (for a `fills_missing` row the sync loop re-reads only every 30 s, so at
-  most 30 s later).
-- `fills_missing` (spec 6.2): sell rows only. Flags a final row with a `fills_missing`
-  incident `fills_override` after reading the broker's order status (final, filled qty > 0,
-  average price known); the ledger books the synthetic fill later, the repair writes no fill.
-  A buy is refused with a runbook pointer (`BUY_FILLS_MISSING`).
+  that reads the row (for a self-clearing incident row the sync loop re-reads only every 30 s,
+  so at most 30 s later).
+- `fills_missing` (spec 6.2): sell rows only. Flags a row with a self-clearing incident
+  (`fills_missing`, or `unreadable_order` whose executions stay unreadable, WP 1.6d-1 spec 4.1)
+  `fills_override` after reading the broker's order status (final, filled qty > 0, average
+  price known); the ledger books the synthetic fill later, the repair writes no fill. A buy is
+  refused with a runbook pointer (`BUY_FILLS_MISSING`). `link` and `not_submitted` refuse an
+  `unreadable_order` row (it is linked, and its order exists).
 
 Pure journal code (SPEC 0.1): the broker read for `link` arrives as a `Lookup` callable
 (`risk.engine.read_order_by_client_id` bound to the CLI's broker), the one for `fills_missing`
@@ -49,7 +51,7 @@ from autotrader.core.bus import DomainEvent, EventBus
 from autotrader.core.ledger import LedgerEvent, verify_unit
 from autotrader.journal import repo
 from autotrader.journal.models import Order
-from autotrader.risk.resolve import mismatches, owns
+from autotrader.risk.resolve import SELF_CLEARING_INCIDENTS, mismatches, owns
 
 Action = Literal["link", "not_submitted", "oversell", "fills_missing"]
 Value = str | bool | None
@@ -229,9 +231,10 @@ async def precheck_fills_missing(
     order = await _row(sessions, row_id)
     if order.side != "sell":
         raise RepairRefused(BUY_FILLS_MISSING)
-    if order.incident != "fills_missing" or order.broker_order_id is None:
+    if order.incident not in SELF_CLEARING_INCIDENTS or order.broker_order_id is None:
         raise RepairRefused(
-            f"order row {row_id} needs a broker id and a fills_missing incident "
+            f"order row {row_id} needs a broker id and a fills_missing or unreadable_order "
+            "incident "
             f"(broker id {order.broker_order_id}, incident {order.incident})"
         )
     if order.fills_override:
@@ -289,7 +292,7 @@ async def commit(
     if plan.action == "not_submitted":
         extra.append(Order.broker_order_id.is_(None))
     if plan.action == "fills_missing":  # the sync loop may have cleared the incident meanwhile
-        extra.append(Order.incident == "fills_missing")
+        extra.append(Order.incident.in_(SELF_CLEARING_INCIDENTS))
 
     async def build(session: AsyncSession) -> DomainEvent | None:
         # A refusal is recorded, not raised: an exception here would be logged as a failed
