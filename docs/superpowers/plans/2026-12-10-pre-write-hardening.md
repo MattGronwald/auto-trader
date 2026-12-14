@@ -27,12 +27,14 @@ section N). Decision record: `docs/decisions.md` D28.
   belongs to 1.6d-2). Tests use SimBroker and `httpx.MockTransport`; they never call Alpaca.
 - An exit never waits on an entry or on any read this WP adds, and nothing here lengthens what it
   waits on in the journal (spec 2 anti-goals, as corrected in this PR). One wait exists today and stays
-  (owner decision on PR #58, option A): `EventBus` serialises every journal write under one lock
-  (`bus.py` `publish` and `_unit`), so an exit's latch (`publish_tx`) can wait for **one** event write
-  already in flight, a feed event's included. The bound is that one write. The journal is one SQLite
-  writer (`busy_timeout` 5 s), so a write that hangs would hang the latch's own write too; the lock adds
-  no failure of its own. The feed worker therefore holds the lock only inside a single `publish()`
-  call: its retry back-off sleeps outside it, and it never publishes in a loop while holding it.
+  (owner decision on PR #58, option A): `EventBus` serialises every event write under one FIFO lock
+  (`bus.py` `publish` and `_unit`), so an exit's latch (`publish_tx`) waits for whatever holds the lock
+  or queued for it first. There is no global bound: another publisher, or a `publish_tx` unit that
+  appends several events and runs `verify` under the lock, may be ahead too. That is how the bus works
+  today, and this WP does not change it. What this WP guarantees is scoped to the feed: **at most one
+  publish from the feed's delivery worker is ahead of a waiting latch**. The worker holds the lock only
+  inside a single `publish()` call, its retry back-off sleeps outside it, and its next publish queues
+  behind the latch.
 - No queue and no await may be added between the pre-submit re-check and the send (PLAN §4).
 - An unparseable response never proves anything: not "not found", not "flat", not "no order".
 - `risk/` keeps 100 % branch coverage. mypy is strict on `core/`, `risk/` and `broker/`. ruff stays clean.
@@ -207,11 +209,14 @@ section N). Decision record: `docs/decisions.md` D28.
     back-off a `publish_tx` unit commits at once.
   - In `tests/unit/core/test_position_manager.py`, with a real `EventBus`, a real `MarketFeed` and its
     worker (Codex's reproduction on PR #58):
-    `test_latch_waits_only_for_the_feed_write_in_flight`. Pause `repo.append_event` for a
-    `SymbolFresh` inside `EventBus.publish`, then trigger a stop (bid 95). The latch has not committed
-    while the write is held. After the release, the latch commits **before** the next queued feed
-    event is persisted (the bus lock serves waiters in FIFO order, and the worker re-queues behind the
-    latch), and the step goes on to call `exit()`. This pins the bound: one write, never the queue.
+    `test_latch_waits_for_at_most_one_feed_publish`. Pause `repo.append_event` for a `SymbolFresh`
+    inside `EventBus.publish` with more feed events queued behind it. While it is held, a third
+    publisher (a plain `bus.publish` of a non-feed event) queues, then the stop (bid 95) queues its
+    latch. The latch has not committed while the write is held. After the release, the order of
+    commits is: the held `SymbolFresh`, the third publisher's event, the latch, and only then the next
+    queued feed event (the lock serves waiters in FIFO order, and the worker's next publish queues
+    behind the latch). The step then calls `exit()`. This pins the scoped guarantee: one feed publish
+    ahead of the latch, never the feed's queue.
 - [ ] **Step 3: Write the failing runtime tests** in `test_runtime.py`.
   - Extend `test_stop_lets_a_bar_in_flight_finish_its_journal_writes`: the in-flight bar's `BarClosed` is
     in the `events` table **and** delivered before `bus.close` completes.
@@ -221,7 +226,7 @@ section N). Decision record: `docs/decisions.md` D28.
   - `test_dead_delivery_worker_stops_the_core`: the worker task ends with an exception (patch
     `deliver`). The core shuts down with cause `delivery_death`, the exception is logged, and the exit is
     unclean.
-- [ ] **Step 4: Run them.** `uv run pytest tests/unit/core/test_feed.py tests/unit/core/test_runtime.py -k "queue or drain or held or reconnect or publish or in_flight or dropped or keeps_its_place or stalled or delivered or delivery or backoff" -v && uv run pytest tests/unit/core/test_position_manager.py -k "latch_waits_only" -v`.
+- [ ] **Step 4: Run them.** `uv run pytest tests/unit/core/test_feed.py tests/unit/core/test_runtime.py -k "queue or drain or held or reconnect or publish or in_flight or dropped or keeps_its_place or stalled or delivered or delivery or backoff" -v && uv run pytest tests/unit/core/test_position_manager.py -k "latch_waits_for_at_most" -v`.
   Expected: FAIL.
 - [ ] **Step 5: Implement.** `_outbox: deque[DomainEvent]` and `_outbox_ready: asyncio.Event`.
   `_enqueue` appends and sets the event. `deliver()` waits on the event and publishes the head; it pops
@@ -258,12 +263,15 @@ section N). Decision record: `docs/decisions.md` D28.
   - `test_failed_write_mid_merge_announces_the_minutes_accepted_before_it`
   - `test_minute_still_unpersisted_at_close_is_logged_kept_and_announced_before_its_aggregates`
   - `test_unpersisted_minutes_are_retried_even_when_the_verify_fetch_fails`
-  - `test_failed_correction_write_is_logged_at_close_and_not_announced_twice`: a stream minute is
-    persisted and announced; REST corrects it in step 1 and that upsert fails, and the retry fails too.
-    At the close `feed.bar_unpersisted` is logged for it, it leaves `_unpersisted`, history holds the
-    correction, and exactly one `BarClosed` exists for that minute.
-  - `test_failed_correction_write_succeeds_on_retry_before_close`: the same with the step 0 retry
-    succeeding; the DB holds the correction and no second `BarClosed` is published.
+  - `test_failed_rest_correction_write_is_logged_at_close_and_not_announced_twice`: a stream minute is
+    persisted and announced; REST corrects it in step 1 of the tick that closes the window, and that
+    upsert fails. There is no second attempt: the same call closes the window, so step 3 logs
+    `feed.bar_unpersisted` for it at once and clears it. History holds the correction, the DB keeps the
+    stream value, and exactly one `BarClosed` exists for that minute.
+  - `test_failed_stream_correction_write_is_retried_by_step_0`: a stream minute is persisted and
+    announced; the stream re-sends it with different values (`_accept`, not new) and that upsert fails.
+    The next finalise tick's step 0 retries it successfully: the DB holds the re-sent values, nothing
+    is logged at close, and no second `BarClosed` is published.
   - `test_finalise_skips_a_minute_already_in_history_and_logs_it`: put a minute into both `_history`
     and `_pending` by hand. It is not appended twice, and the skip is logged at error level.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/core/test_feed.py -k "finalise or write or unpersisted" -v`.
@@ -535,8 +543,14 @@ section N). Decision record: `docs/decisions.md` D28.
 - Produces: `AlpacaHttp.is_paper: bool` (True iff `base_url == PAPER_URL`);
   `AlpacaBroker(http, *, fees, orders_enabled=False, monotonic=...)`; in `broker/base.py`
   `BROKER_CLOSE_S = 1.0` and `async def close_quietly(close: Callable[[], Awaitable[None]], *,
-  timeout_s: float, event: str) -> None` (runs `close()` under `asyncio.wait_for(..., timeout_s)`,
-  logs any `Exception` incl. `TimeoutError` as `event` with the error type, never raises one);
+  timeout_s: float, event: str) -> None`. It has a hard deadline, so `asyncio.wait_for` is not enough:
+  `wait_for` waits for a cancelled task to finish, and `AlpacaHttp.aclose` starts the write client's
+  close from a `finally` once the read client's close is cancelled (`alpaca_http.py` ~420-427), so a
+  cancelled close can hang. Instead it runs `close()` as an owned task and waits with
+  `asyncio.wait({task}, timeout=timeout_s)`. At expiry it cancels the task without awaiting it, keeps
+  it in a module-level set until it is done, and consumes its result in a done callback (logged, never
+  re-raised). It logs a raise or a timeout as `event` with the error type and never raises itself, so
+  the caller's original failure propagates at once;
   `AlpacaBroker.connect(settings, *, transport=None, close_s=BROKER_CLOSE_S)`;
   `_check_broker(connect_broker, settings, timeout_s=BROKER_CHECK_S, close_s=BROKER_CLOSE_S)`.
 
@@ -559,6 +573,12 @@ section N). Decision record: `docs/decisions.md` D28.
     With `close_s=0.05`, `connect` returns within the bound, re-raises the account error (not the close
     error), and logs `alpaca.close_failed`. A cancelled `connect` still closes (bounded) and propagates
     `CancelledError`.
+  - `test_close_quietly_returns_at_the_deadline_when_cancellation_cleanup_hangs` (Codex's case): a real
+    `AlpacaHttp` whose read and write clients' `aclose` both await unset `asyncio.Event`s.
+    `close_quietly(http.aclose, timeout_s=0.05, ...)` returns within 0.05 s plus scheduling slack
+    (assert under 0.25 s), although the cancelled task then hangs in the nested `finally`. Setting the
+    events later lets the abandoned task finish, its result is consumed (no "exception was never
+    retrieved" warning), and it leaves the module-level set.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/broker tests/unit/core/test_runtime.py -k "live_url or mode_follows or cancelled or start_tls or connect_phase or close or connect_failed" -v`.
   Expected: FAIL.
 - [ ] **Step 3: Implement.** `_send` adds `except asyncio.CancelledError:` (log the line, re-raise).

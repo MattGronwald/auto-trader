@@ -51,11 +51,12 @@ Non-goals (1.6d-2 or later):
 Anti-goals (a failure even if the code works):
 - Any change that weakens an exit: an exit must never wait on an entry or a read this WP adds,
   and nothing here may lengthen what it waits on in the journal. One wait exists and stays (owner,
-  PR #58, D28 (2)): the event bus serialises every event write under one lock, so an exit's latch
-  (`publish_tx`) can wait for one event write already in flight, a feed event's included. The bound is
-  that one write. The journal is one SQLite writer, so a write that hangs would hang the latch's own
-  write too. The feed's delivery worker holds the lock only inside one `publish()` call (its retry
-  back-off sleeps outside it).
+  PR #58, D28 (2)): the event bus serialises every event write under one FIFO lock, so an exit's latch
+  (`publish_tx`) waits for whatever holds the lock or queued first. There is no global bound (another
+  publisher or a multi-event unit may be ahead); this WP guarantees only that at most one publish from
+  the feed's delivery worker is ahead of a waiting latch: the worker holds the lock only inside one
+  `publish()` call, its retry back-off sleeps outside it, and its next publish queues behind the
+  latch.
 - A queue or delay between the pre-submit re-check and the send (PLAN §4: the order's age at
   Alpaca is the bound plus the remaining I/O budget).
 - Treating an unparseable response as proof of anything (not found, flat, no order).
