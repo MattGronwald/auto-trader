@@ -45,13 +45,14 @@ monitored (`positions.exit_unresolved` / `positions.exit_stuck` with `external=T
 settled outcomes judged; monitoring never submits anything.
 
 Flat check (end of a step with a pending request; spec 4.7 step 4). Flat means no non-dust
-broker holding, no open journal position and no unsettled order row. The completion commits
-in one `publish_tx` unit with `FlattenCompleted`, which takes the flatten-state lock first
-(clarification 16) and writes only if the order/fill generation read before the broker read
-and the request's `ts` are both unchanged; otherwise the next step runs another pass. While
-not flat, `positions.flatten_pending` and a `flat: false` `flatten_result` refresh run at most
-every 10 s, the refresh guarded by the same lock and request identity, so it never overwrites
-a `--cancel` record or a newer request.
+broker holding, no unparsed broker positions row (it may be a holding; reported as
+`{"unparsed": n}` under `remaining.holdings`), no open journal position and no unsettled order
+row. The completion commits in one `publish_tx` unit with `FlattenCompleted`, which takes the
+flatten-state lock first (clarification 16) and writes only if the order/fill generation read
+before the broker read and the request's `ts` are both unchanged; otherwise the next step runs
+another pass. While not flat, `positions.flatten_pending` and a `flat: false` `flatten_result`
+refresh run at most every 10 s, the refresh guarded by the same lock and request identity, so it
+never overwrites a `--cancel` record or a newer request.
 """
 
 import math
@@ -88,7 +89,7 @@ from autotrader.core.types import Quote
 from autotrader.journal import repo
 from autotrader.journal.models import ControlState, Order, Position
 from autotrader.risk.engine import OrderResult
-from autotrader.risk.types import FINAL, CancelResult, ExitReason, ExitRequest, HeldPosition
+from autotrader.risk.types import FINAL, CancelResult, ExitReason, ExitRequest, Sellable
 
 log = structlog.get_logger(__name__)
 
@@ -134,7 +135,7 @@ class FlattenCompleted(LedgerEvent):
 class ExitEngine(Protocol):
     async def exit(self, request: ExitRequest) -> OrderResult: ...
     async def cancel_open_entries(self, exclude: Collection[int] = ()) -> CancelResult: ...
-    async def sellable_positions(self) -> tuple[HeldPosition, ...]: ...
+    async def sellable_positions(self) -> Sellable: ...
     def can_place_orders(self) -> bool: ...
 
 
@@ -160,6 +161,15 @@ def _key_fields(key: Key) -> dict[str, Any]:
     if isinstance(key, int):
         return {"position_id": key, "external": False}
     return {"symbol": key[1], "external": True}
+
+
+def _holdings_report(holdings: Sellable) -> list[dict[str, Any]]:
+    """`remaining.holdings` of a not-flat result: each parsed holding, then an
+    `{"unparsed": n}` entry while positions rows could not be parsed (spec 5.1)."""
+    report: list[dict[str, Any]] = [{"symbol": h.symbol, "qty": str(h.qty)} for h in holdings.held]
+    if holdings.unparsed:
+        report.append({"unparsed": holdings.unparsed})
+    return report
 
 
 class PositionManager:
@@ -297,7 +307,9 @@ class PositionManager:
                         )
 
     async def _sell_external(self, reason: ExitReason, now: datetime) -> None:
-        """Sell each qualifying broker holding the journal has no position for (4.4.1)."""
+        """Sell each qualifying broker holding the journal has no position for (4.4.1). Rows
+        the broker read could not parse (`Sellable.unparsed`, spec 5.1) are not sold; the
+        parsed ones are."""
         try:
             holdings = await self._risk.sellable_positions()
         except Exception:
@@ -306,7 +318,7 @@ class PositionManager:
         async with self._sessions() as session:
             blocked = await repo.open_position_symbols(session)
             blocked |= {o.symbol for o in await repo.unsettled_orders(session) if o.symbol}
-        for held in holdings:
+        for held in holdings.held:
             if held.symbol in blocked:
                 continue
             key: Key = ("ext", held.symbol)
@@ -370,7 +382,7 @@ class PositionManager:
     async def _flat_check(self, request: FlattenRequest, now: datetime, can_trade: bool) -> None:
         async with self._sessions() as session:
             g1 = await repo.order_fill_generation(session)
-        holdings: tuple[HeldPosition, ...] | None
+        holdings: Sellable | None
         try:
             holdings = await self._risk.sellable_positions()
         except Exception:
@@ -379,7 +391,9 @@ class PositionManager:
         async with self._sessions() as session:
             positions = await repo.open_positions(session)
             unsettled = await repo.unsettled_orders(session)
-        if holdings == () and not positions and not unsettled:
+        # An unparsed positions row counts like a holding (spec 5.1): it may be one.
+        flat_holdings = holdings is not None and holdings.held == () and holdings.unparsed == 0
+        if flat_holdings and not positions and not unsettled:
             await self._complete(request, g1, now)
             return
         if not self._due_pending(request, now):
@@ -390,9 +404,7 @@ class PositionManager:
             "positions": [
                 {"position_id": p.id, "symbol": p.symbol, "qty": str(p.qty)} for p in positions
             ],
-            "holdings": "unavailable"
-            if holdings is None
-            else [{"symbol": h.symbol, "qty": str(h.qty)} for h in holdings],
+            "holdings": "unavailable" if holdings is None else _holdings_report(holdings),
             "orders": [
                 {
                     "order_row_id": o.id,

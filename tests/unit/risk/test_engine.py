@@ -30,6 +30,7 @@ from autotrader.broker.base import (
     OrderMethodsUnavailable,
     OrderRejected,
     OrderStatus,
+    PartialPositions,
     Position,
     RequestNotSent,
 )
@@ -59,6 +60,7 @@ from autotrader.risk.types import (
     OpenEntry,
     PortfolioState,
     RiskDecision,
+    Sellable,
     SyncResult,
 )
 from tests.dbhooks import CommitHook, hooked_sessionmaker
@@ -2147,7 +2149,7 @@ async def test_exit_outcomes_say_whether_the_broker_held_dust_or_nothing(
     dust = await make_engine_(dusty, sessions, gate).exit(ExitRequest(symbol=BTC, reason="stop"))
     assert (dust.no_position, dust.dust, dust.min_qty) == (False, True, RULES.min_qty)
     assert dust.decision.reasons == ("dust only in BTC/USD",) and dust.order_row_id is None
-    assert await make_engine_(dusty, sessions, gate).sellable_positions() == ()
+    assert await make_engine_(dusty, sessions, gate).sellable_positions() == Sellable((), 0)
 
 
 async def test_a_mode_mismatch_is_neither_dust_nor_no_position(
@@ -2360,10 +2362,77 @@ async def test_sellable_positions_leave_out_dust(
     sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate
 ) -> None:
     engine = make_engine_(sim, sessions, gate)
-    assert await engine.sellable_positions() == ()
+    assert await engine.sellable_positions() == Sellable((), 0)
     await _held_btc(sim)
-    (held,) = await engine.sellable_positions()
-    assert (held.symbol, held.qty, held.market_value) == (BTC, D("1"), None)
+    sellable = await engine.sellable_positions()
+    (held,) = sellable.held
+    assert (held.symbol, held.qty, held.market_value, sellable.unparsed) == (BTC, D("1"), None, 0)
+
+
+# --- partial positions (spec 5.1, N1) -------------------------------------------------
+
+
+class HidesARow(SimBroker):
+    """The adapter's answer when one positions row has an unmappable symbol: the parsed rows
+    and the skipped count, raised as `PartialPositions`."""
+
+    async def get_positions(self) -> list[Position]:
+        raise PartialPositions(tuple(await super().get_positions()), 1)
+
+
+async def test_partial_positions_exit_a_parsed_symbol(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    broker = _sim(HidesARow)
+    await _held_btc(broker)
+    result = await make_engine_(broker, sessions, gate).exit(ExitRequest(symbol=BTC, reason="stop"))
+    assert result.decision.approved and result.status == "new"
+    (row,) = await orders(sessions)
+    assert (row.symbol, row.side, row.qty) == (BTC, "sell", D("1"))
+
+
+async def test_partial_positions_reject_an_exit_of_an_unparsed_symbol_without_no_position(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    """The skipped row may be the exit's symbol: no proof that nothing is held."""
+    broker = _sim(HidesARow)
+    await _held_btc(broker)
+    engine = make_engine_(broker, sessions, gate)
+    with capture_logs() as logs:
+        result = await engine.exit(ExitRequest(symbol="ETH/USD", reason="flatten"))
+    assert result.decision.reasons == ("state unavailable: PartialPositions",)
+    assert (result.no_position, result.dust, result.order_row_id) == (False, False, None)
+    assert [line["event"] for line in logs] == ["risk.exit_state_unavailable"]
+    assert await orders(sessions) == []
+
+    empty = make_engine_(_sim(HidesARow), sessions, gate)  # no parsed row at all
+    result = await empty.exit(ExitRequest(symbol=BTC, reason="stop"))
+    assert result.decision.reasons == ("state unavailable: PartialPositions",)
+    assert result.no_position is False
+
+
+async def test_partial_positions_sellable_reports_the_unparsed_count(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    broker = _sim(HidesARow)
+    engine = make_engine_(broker, sessions, gate)
+    assert await engine.sellable_positions() == Sellable((), 1)
+    await _held_btc(broker)
+    sellable = await engine.sellable_positions()
+    assert [(h.symbol, h.qty) for h in sellable.held] == [(BTC, D("1"))]
+    assert sellable.unparsed == 1
+
+
+async def test_partial_positions_fail_entries_and_the_holdings_check(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    broker = _sim(HidesARow)
+    await _held_btc(broker)
+    engine = make_engine_(broker, sessions, gate)
+    result = await engine.check(intent(cycle_id))
+    assert result.decision.reasons == ("state unavailable: PartialPositions",)
+    with pytest.raises(PartialPositions):
+        await engine.broker_holdings()
 
 
 # --- trusted daily-loss baseline, unsettled sells, receipt-time stamps (WP 1.5d-1) ------

@@ -139,7 +139,8 @@ is `not_submitted`, as is a request the transport proved unsent (`RequestNotSent
 `asyncio.CancelledError` is never caught.
 
 `cancel_open_entries()` cancels resting entry (buy) orders under the exit lock with its own
-budget, `sellable_positions()` reads the non-dust broker holdings lock-free with its own, and
+budget, `sellable_positions()` reads the non-dust broker holdings lock-free with its own (with
+the count of unparsed positions rows, spec 5.1), and
 `broker_holdings()` reads the total qty per symbol (dust included) lock-free with its own, for
 the admission holdings check (`core/admission.py`, WP 1.5d-3).
 """
@@ -172,6 +173,8 @@ from autotrader.broker.base import (
     OrderNotFound,
     OrderRejected,
     OrderStatus,
+    PartialPositions,
+    Position,
     RequestNotSent,
     UnknownOrderStatus,
 )
@@ -203,6 +206,7 @@ from autotrader.risk.types import (
     Pause,
     PortfolioState,
     RiskDecision,
+    Sellable,
     SyncIncomplete,
     SyncResult,
 )
@@ -1092,9 +1096,26 @@ class RiskEngine:
         """Held positions from the broker alone, unpriced (`market_value` None). This is
         all an exit reads: no feed access, so a broken feed can't block a protective
         exit. `symbol` narrows the (per-symbol REST) rules lookups to one asset, so an
-        exit depends on nothing unrelated either."""
+        exit depends on nothing unrelated either.
+
+        `PartialPositions` (spec 5.1: some rows could not be parsed) is re-raised unless
+        `symbol` is set and among the parsed rows: then the exit goes on with those rows. A
+        symbol absent from them may be the skipped row, so that read proves nothing."""
+        try:
+            positions = await self._within(deadline, self._broker.get_positions)
+        except PartialPositions as e:
+            if symbol is None or symbol not in {p.symbol for p in e.positions}:
+                raise
+            positions = list(e.positions)
+        return await self._unpriced(deadline, positions, symbol)
+
+    async def _unpriced(
+        self, deadline: float, positions: Collection[Position], symbol: str | None = None
+    ) -> tuple[HeldPosition, ...]:
+        """`HeldPosition`s from broker rows (`symbol`, when set, keeps only that one), each
+        with its asset's `min_qty` read in the section's budget."""
         held = []
-        for p in await self._within(deadline, self._broker.get_positions):
+        for p in positions:
             if symbol is not None and p.symbol != symbol:
                 continue
             rules = await self._within(deadline, partial(self._broker.asset_rules, p.symbol))
@@ -1216,7 +1237,12 @@ class RiskEngine:
         """Reduce-only full exit (G1). No gate check: kill and pause never block it. Sells the
         free qty with `submit_order` as a market order whose client id (`at-{jid}-o{row}`)
         is stamped on the row when it is inserted; without a journal id it goes out with
-        none (logged), because an exit must stay possible."""
+        none (logged), because an exit must stay possible.
+
+        A positions read with unparsed rows (`PartialPositions`, spec 5.1) sizes the exit
+        when the symbol is among the parsed rows; otherwise the exit rejects as
+        `state unavailable: PartialPositions` without `no_position` (the skipped row may be
+        this symbol)."""
         async with self._exit_lock:
             deadline = self._monotonic() + self._io_timeout
             now = self._clock()
@@ -1314,11 +1340,17 @@ class RiskEngine:
                 requested=tuple(requested), failed=tuple(failed), unresolved=tuple(unresolved)
             )
 
-    async def sellable_positions(self) -> tuple[HeldPosition, ...]:
-        """Non-dust broker holdings (unpriced) with their own budget; lock-free; raises on
-        failure."""
+    async def sellable_positions(self) -> Sellable:
+        """Non-dust broker holdings (unpriced) with their own budget; lock-free. On
+        `PartialPositions` (spec 5.1) it returns the parsed rows and the skipped count
+        (`unparsed`), so a flatten sells what it can and is never flat while a row is
+        unparsed; any other failure raises."""
         deadline = self._monotonic() + self._io_timeout
-        return tuple(p for p in await self._broker_positions(deadline) if not p.is_dust)
+        try:
+            held, unparsed = await self._broker_positions(deadline), 0
+        except PartialPositions as e:
+            held, unparsed = await self._unpriced(deadline, e.positions), e.skipped
+        return Sellable(held=tuple(p for p in held if not p.is_dust), unparsed=unparsed)
 
     async def broker_holdings(self) -> dict[str, Decimal]:
         """The total broker qty per symbol, dust included, with its own budget; lock-free;

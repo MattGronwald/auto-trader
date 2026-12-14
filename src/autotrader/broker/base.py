@@ -233,6 +233,19 @@ class MalformedResponse(BrokerError):
     other 4xx stay a plain `BrokerError`."""
 
 
+class PartialPositions(BrokerError):
+    """A positions read where some rows could not be parsed (spec 5.1): only a crypto row whose
+    symbol cannot be mapped to `BASE/QUOTE` is skipped. `positions` holds the rows that did
+    parse, `skipped` counts the rest. A skipped row may be any symbol, so this is never proof
+    that a symbol outside `positions` is not held. Raised only by `AlpacaBroker.get_positions`;
+    SimBroker never raises it."""
+
+    def __init__(self, positions: tuple[Position, ...], skipped: int, detail: str = "") -> None:
+        super().__init__(f"{skipped} positions row(s) unparsed{detail}")
+        self.positions = positions
+        self.skipped = skipped
+
+
 class Broker(Protocol):
     async def get_account(self) -> Account: ...
     async def get_positions(self) -> list[Position]: ...

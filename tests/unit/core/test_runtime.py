@@ -25,6 +25,7 @@ from autotrader.broker.base import (
     BrokerOrder,
     FeeSchedule,
     OrderAck,
+    PartialPositions,
     Position,
 )
 from autotrader.broker.sim import SimBroker
@@ -646,6 +647,27 @@ async def test_discrepancy_clears_a_plain_fault_and_the_pause_rejects(
         assert rig.risk.cash_fault is None and rig.risk.health_faults() == ()
         assert await rig.paused() is True
         assert await rig.entry() == ("control: trading paused (manual resume required)",)
+
+
+async def test_snapshot_step_on_partial_positions_commits_and_sets_the_cash_fault(
+    journal_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec 5.1: one unparseable positions row. The snapshot commits its row with exposure
+    NULL and re-raises, so the step sets the cash fault `snapshot: PartialPositions`."""
+
+    async def partial() -> list[Position]:
+        raise PartialPositions((), 1)
+
+    async with cash_rig(journal_url, tmp_path / "KILL") as rig:
+        await rig.step()
+        assert rig.risk.cash_fault is None
+        monkeypatch.setattr(rig.sim, "get_positions", partial)
+        await rig.step()
+        assert rig.risk.cash_fault == "snapshot: PartialPositions"
+        async with rig.sessions() as s:
+            row = await s.get(m.EquitySnapshot, rig.clock.now)
+        assert row is not None and row.exposure is None
+        assert rig.risk.health_faults() == ("cash reconciliation failed",)
 
 
 async def test_hung_snapshot_at_the_default_interval_never_delays_kill_detection(

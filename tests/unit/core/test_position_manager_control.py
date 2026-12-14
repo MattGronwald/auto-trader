@@ -14,7 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from autotrader.broker.base import BrokerOrder, OrderAck, OrderRejected
+from autotrader.broker.base import BrokerOrder, OrderAck, OrderRejected, PartialPositions, Position
 from autotrader.broker.sim import FillPlan, SimBroker
 from autotrader.core.bus import EventBus
 from autotrader.core.flatten import (
@@ -30,7 +30,7 @@ from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
 from autotrader.risk.engine import OrderResult, RiskEngine
-from autotrader.risk.types import CancelResult, ExitRequest, HeldPosition, RiskDecision
+from autotrader.risk.types import CancelResult, ExitRequest, RiskDecision, Sellable
 from tests.dbhooks import CommitHook, hooked_sessionmaker
 from tests.pm_harness import (
     BTC,
@@ -154,7 +154,7 @@ class RacingEngine(RiskEngine):
         self.fire_on_call = 0
         self.calls = 0
 
-    async def sellable_positions(self) -> tuple[HeldPosition, ...]:
+    async def sellable_positions(self) -> Sellable:
         held = await super().sellable_positions()
         self.calls += 1
         if self.callback is not None and self.calls == self.fire_on_call:
@@ -171,8 +171,26 @@ class ExternalExitRaises(RiskEngine):
 
 
 class HoldingsDown(RiskEngine):
-    async def sellable_positions(self) -> tuple[HeldPosition, ...]:
+    async def sellable_positions(self) -> Sellable:
         raise RuntimeError("broker down")
+
+
+class HidesARow(SimBroker):
+    """One positions row the adapter could not parse (spec 5.1): the rest arrive inside
+    `PartialPositions` with `skipped=1`."""
+
+    async def get_positions(self) -> list[Position]:
+        raise PartialPositions(tuple(await super().get_positions()), 1)
+
+
+class CountingReads(RiskEngine):
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.reads = 0
+
+    async def sellable_positions(self) -> Sellable:
+        self.reads += 1
+        return await super().sellable_positions()
 
 
 class SlowCancel(RiskEngine):
@@ -894,6 +912,57 @@ async def test_a_failed_holdings_read_reports_holdings_unavailable(
     result = await result_of(h)
     assert result is not None and result["flat"] is False
     assert result["remaining"]["holdings"] == "unavailable"
+
+
+async def test_flatten_is_never_flat_while_a_row_is_unparsed(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Spec 5.1: nothing parsed is held, but a skipped row may be a holding."""
+    h = Harness(sessions, bus, sim=make_sim(cls=HidesARow))
+    request = await ask_flatten(h)
+    for _ in range(2):
+        await h.pm.step()
+        h.clock.advance(1)
+    assert await pending_request(h) == request
+    assert await event_payloads(sessions, "FlattenCompleted") == []
+    result = await result_of(h)
+    assert result is not None and result["flat"] is False
+    assert result["remaining"]["holdings"] == [{"unparsed": 1}]
+
+
+async def test_flatten_sells_parsed_holdings_and_lists_the_unparsed_row(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, sim=make_sim(cls=HidesARow))
+    await hold_externally(h, ETH)
+    await ask_flatten(h)
+    await h.pm.step()
+    (sell,) = await h.sells(ETH)
+    assert (sell.external, sell.exit_reason) == (True, "flatten")
+    result = await result_of(h)
+    assert result is not None and result["flat"] is False
+    assert result["remaining"]["holdings"] == [{"symbol": ETH, "qty": "1"}, {"unparsed": 1}]
+
+
+async def test_kill_only_flatten_sells_parsed_holdings_despite_an_unparsed_row(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Review Focus 4: the parsed external holding is sold, one holdings read per step,
+    and no flat check runs (there is no request to complete)."""
+    h = Harness(
+        sessions,
+        bus,
+        config=app_config(kill_flatten=True),
+        sim=make_sim(cls=HidesARow),
+        engine_cls=CountingReads,
+    )
+    await hold_externally(h, ETH)
+    h.controls.latest = KILLED
+    await h.pm.step()
+    (sell,) = await h.sells(ETH)
+    assert (sell.external, sell.exit_reason) == (True, "kill")
+    assert isinstance(h.engine, CountingReads) and h.engine.reads == 1
+    assert await result_of(h) is None
 
 
 async def test_a_failed_cancel_never_stops_the_position_loop(

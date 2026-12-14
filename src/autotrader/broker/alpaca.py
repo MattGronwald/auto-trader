@@ -24,7 +24,11 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   `_slash_symbol`; a position's symbol must then match `BASE/QUOTE` (it goes into the
   `/assets/{symbol}` path, which `asset_rules` checks too). The positions body must be a JSON
   array of objects that each carry a known `asset_class` (an empty array means flat, so a
-  `{}` or an unclassed or unknown-class row fails the read; Codex P2-1 and round 2). A status
+  `{}` or an unclassed or unknown-class row fails the read; Codex P2-1 and round 2). One
+  exception (spec 5.1): a crypto row whose symbol cannot be mapped is skipped, and the read
+  raises `PartialPositions` (a `BrokerError`) carrying the parsed rows and the skipped count;
+  `alpaca.position_unparsed` (error) is logged at most once per `POSITION_UNPARSED_LOG_S`,
+  never with the raw symbol. Every other fault still fails the whole read. A status
   outside the spec 3.4 table raises `UnknownOrderStatus`, checked before `filled_qty` is
   decoded (from the submit ack it first logs
   `alpaca.ack_status_unknown` with the broker order id); a mapped status contradicted by
@@ -100,6 +104,7 @@ from autotrader.broker.base import (
     OrderRejected,
     OrderState,
     OrderStatus,
+    PartialPositions,
     Position,
     UnknownOrderStatus,
     estimate_fee,
@@ -126,6 +131,8 @@ FEE_TIERS: dict[int, FeeSchedule] = {
     }.items()
 }
 ASSET_RULES_TTL_S = 300.0
+# `alpaca.position_unparsed` is logged at most once per this many seconds (spec 5.1).
+POSITION_UNPARSED_LOG_S = 60.0
 # `order_fills` (spec 6): `page_token` is the last activity id; 10 data pages are 1,000 fills.
 FILLS_PATH = "/account/activities/FILL"
 FILLS_PAGE_SIZE = 100
@@ -279,6 +286,8 @@ class AlpacaBroker:
         self._orders_enabled = orders_enabled
         self._monotonic = monotonic
         self._rules: dict[str, tuple[float, AssetRules]] = {}
+        # Monotonic time of the last `alpaca.position_unparsed` line (None = none yet).
+        self._unparsed_logged_at: float | None = None
 
     @classmethod
     async def connect(
@@ -359,11 +368,40 @@ class AlpacaBroker:
                 "unexpected alpaca positions response: not a list of positions with a "
                 f"known asset_class (request {result.request_id})"
             ) from None
-        with _parsing("positions", result.request_id):
-            positions = [_position(p) for p in raw if p.get("asset_class") == "crypto"]
+        rid = result.request_id
+        skipped: list[str] = []  # each skip's message; it withholds the raw symbol
+        positions: list[Position] = []
+        with _parsing("positions", rid):
+            for p in raw:
+                if p.get("asset_class") != "crypto":
+                    continue
+                # Spec 5.1: a crypto row whose (string) symbol cannot be mapped is skipped,
+                # so one off-pattern row no longer fails every exit. Anything else in a row
+                # still fails the whole read.
+                try:
+                    symbol = _safe_symbol(_str(p["symbol"]))
+                except BrokerError as e:
+                    skipped.append(str(e))
+                    continue
+                positions.append(_position(p, symbol))
             if len({p.symbol for p in positions}) != len(positions):
                 raise ValueError("two positions for one symbol")
-            return positions
+        if skipped:
+            self._log_unparsed(len(skipped), rid)
+            raise PartialPositions(
+                tuple(positions), len(skipped), f": {skipped[0]} (request {rid})"
+            ) from None
+        return positions
+
+    def _log_unparsed(self, skipped: int, request_id: str | None) -> None:
+        """`alpaca.position_unparsed` at most once per `POSITION_UNPARSED_LOG_S`; it names
+        the count and the request id, never a raw symbol (response data)."""
+        now = self._monotonic()
+        last = self._unparsed_logged_at
+        if last is not None and now - last < POSITION_UNPARSED_LOG_S:
+            return
+        self._unparsed_logged_at = now
+        log.error("alpaca.position_unparsed", skipped=skipped, request_id=request_id)
 
     async def asset_rules(self, symbol: str) -> AssetRules:
         _check_symbol(symbol)
@@ -813,15 +851,16 @@ def _buying_power(raw: dict[str, Any], request_id: str | None) -> Decimal | None
         return None
 
 
-def _position(raw: dict[str, Any]) -> Position:
-    """One crypto row: `0 <= qty_available <= qty`, a non-negative entry price (Fable review 2
-    M2: a negative qty would read as dust and let a flatten check pass)."""
+def _position(raw: dict[str, Any], symbol: str) -> Position:
+    """One crypto row whose symbol `get_positions` has already mapped: `0 <= qty_available <=
+    qty`, a non-negative entry price (Fable review 2 M2: a negative qty would read as dust and
+    let a flatten check pass)."""
     qty = _non_negative(raw["qty"])
     available = _non_negative(raw["qty_available"])
     if available > qty:
         raise ValueError("qty_available exceeds qty")
     return Position(
-        symbol=_safe_symbol(_str(raw["symbol"])),
+        symbol=symbol,
         qty=qty,
         qty_available=available,
         avg_entry_price=_non_negative(raw["avg_entry_price"]),

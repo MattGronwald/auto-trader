@@ -36,6 +36,7 @@ from autotrader.broker.base import (
     OrderMethodsUnavailable,
     OrderNotFound,
     OrderRejected,
+    PartialPositions,
     RequestNotSent,
     UnknownOrderStatus,
     estimate_fee,
@@ -1044,7 +1045,7 @@ def test_fee_tiers_match_published_schedule() -> None:
     }
 
 
-async def test_unmappable_position_symbol_is_a_broker_error() -> None:
+async def test_an_unmappable_position_symbol_is_skipped_as_partial_positions() -> None:
     positions = [
         {
             "symbol": "WEIRD",
@@ -1056,8 +1057,9 @@ async def test_unmappable_position_symbol_is_a_broker_error() -> None:
     ]
     r = Router()
     r.add("GET", "/v2/positions", 200, positions)
-    with pytest.raises(BrokerError) as e:
+    with pytest.raises(PartialPositions) as e:
         await (await broker(r)).get_positions()
+    assert (e.value.positions, e.value.skipped) == ((), 1)  # spec 5.1: never "flat"
     text = str(e.value)  # Codex r3: the raw symbol stays out of the message
     assert "WEIRD" not in text and "<withheld: 5 chars>" in text and "(request rid-1)" in text
     assert r.unrouted == []
@@ -1080,8 +1082,9 @@ async def test_an_unsafe_position_symbol_is_withheld_and_never_reaches_a_path(
     ]
     r = Router()
     r.add("GET", "/v2/positions", 200, positions)
-    with pytest.raises(BrokerError) as e:
+    with pytest.raises(PartialPositions) as e:  # skipped, never mapped into a path (spec 5.1)
         await (await broker(r)).get_positions()
+    assert (e.value.positions, e.value.skipped) == ((), 1)
     text = str(e.value)
     assert f"<withheld: {len(raw_symbol)} chars>" in text and "(request rid-1)" in text
     assert "account" not in text and KEY not in text and "?" not in text
@@ -1399,6 +1402,56 @@ async def test_known_non_spot_asset_classes_are_skipped(asset_class: str) -> Non
     r.add("GET", "/v2/positions", 200, [other, {**_BTC_ROW, "asset_class": "crypto"}])
     (position,) = await (await broker(r)).get_positions()
     assert position.symbol == "BTC/USD"
+    assert r.unrouted == []
+
+
+# --- partial positions (spec 5.1, N1) -------------------------------------------------
+
+_XYZ_ROW = {**_BTC_ROW, "symbol": f"XYZ{SECRET}", "asset_class": "crypto"}  # unmappable
+
+
+async def test_partial_positions_skip_an_unmappable_row_and_parse_the_rest() -> None:
+    now = [0.0]
+    r = Router()
+    rows = [_XYZ_ROW, {**_BTC_ROW, "symbol": "BTCUSD", "asset_class": "crypto"}]
+    r.add("GET", "/v2/positions", 200, rows, repeat=True)
+    b = await broker(r, monotonic=lambda: now[0])
+    with capture_logs() as logs:
+        for t in (0.0, 59.9, 60.0):
+            now[0] = t
+            with pytest.raises(PartialPositions) as e:
+                await b.get_positions()
+            (position,) = e.value.positions
+            assert (position.symbol, position.qty) == ("BTC/USD", Decimal(1))
+            assert e.value.skipped == 1
+            text = str(e.value)
+            assert "XYZ" not in text and SECRET not in text and "(request rid-" in text
+            assert e.value.__cause__ is None and e.value.__suppress_context__
+    lines = [line for line in logs if line["event"] == "alpaca.position_unparsed"]
+    assert len(lines) == 2  # at most once per 60 s: at 0 s and at 60 s
+    for line in lines:
+        assert line["log_level"] == "error" and line["skipped"] == 1
+        assert "XYZ" not in repr(line) and SECRET not in repr(line)
+    assert r.unrouted == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"positions": [_XYZ_ROW]},  # not a list
+        [_XYZ_ROW, {**_BTC_ROW, "asset_class": "cryptoo"}],  # an unknown asset_class
+        [_XYZ_ROW, {**_BTC_ROW, "asset_class": "crypto"}, {**_BTC_ROW, "asset_class": "crypto"}],
+        [_XYZ_ROW, {**_BTC_ROW, "asset_class": "crypto", "qty": "1e3"}],  # a bad decimal
+    ],
+    ids=["not-a-list", "unknown-class", "two-rows-per-symbol", "bad-decimal"],
+)
+async def test_other_positions_faults_still_fail_the_whole_read_unparsed(body: Any) -> None:
+    r = Router()
+    r.add("GET", "/v2/positions", 200, body)
+    with capture_logs() as logs, pytest.raises(BrokerError) as e:
+        await (await broker(r)).get_positions()
+    assert type(e.value) is BrokerError and "(request rid-1)" in str(e.value)
+    assert [line for line in logs if line["event"] == "alpaca.position_unparsed"] == []
     assert r.unrouted == []
 
 
