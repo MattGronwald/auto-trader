@@ -272,6 +272,12 @@ section N). Decision record: `docs/decisions.md` D28.
     announced; the stream re-sends it with different values (`_accept`, not new) and that upsert fails.
     The next finalise tick's step 0 retries it successfully: the DB holds the re-sent values, nothing
     is logged at close, and no second `BarClosed` is published.
+  - `test_unpersisted_minute_of_a_later_window_stays_unannounced_through_an_earlier_close`: after a
+    delayed tick, the 10:05 stream bar is pending when the window ending at 10:05 closes; its write and
+    the step 0 retry both fail. No `BarClosed` for 10:05 is enqueued at that close and it stays in
+    `_unannounced` and `_unpersisted`. Parametrise the next step: (a) the next tick's retry succeeds,
+    or (b) every retry fails until the 10:05 window closes. Either way exactly one `BarClosed` for 10:05
+    is delivered, and in (b) `feed.bar_unpersisted` is logged at its own close.
   - `test_finalise_skips_a_minute_already_in_history_and_logs_it`: put a minute into both `_history`
     and `_pending` by hand. It is not appended twice, and the skip is logged at error level.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/core/test_feed.py -k "finalise or write or unpersisted" -v`.
@@ -286,9 +292,11 @@ section N). Decision record: `docs/decisions.md` D28.
   - (3) every minute below `due_end` still in `_unpersisted`, announced or not (a failed REST
     correction of an announced minute is the case that is not in `_unannounced`), gets
     `feed.bar_unpersisted` and leaves `_unpersisted`. This runs before step 4 pops `_pending`, so no
-    failure is left without its bar. Then enqueue every minute in `_unannounced` in minute order and
-    clear it; announcement depends only on `_unannounced`, never on `_unpersisted`, so a corrected
-    minute is never announced twice;
+    failure is left without its bar. Then enqueue, in minute order, the minutes in `_unannounced` that
+    are not (or no longer) in `_unpersisted`, and remove only those from `_unannounced`. A minute at or
+    beyond `due_end` whose write is still failing (a later window's bar already pending after a delayed
+    tick) stays unannounced and unpersisted until a retry succeeds or its own window closes. A
+    corrected minute is never announced twice, because only `_unannounced` minutes are ever enqueued;
   - (4) pop the closed minutes and append them, skipping (with the error log) any ts the 1m history
     already holds, then the resampler adds and `close_until`, enqueueing aggregates in today's order;
   - (5) `_finalized_until = due_end`.
