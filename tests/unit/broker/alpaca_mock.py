@@ -4,6 +4,10 @@
 `Router` answers queued responses per (method, path) and records every request. A request
 with no queued response is recorded in `unrouted` and fails loudly, so a mis-keyed route
 can never pass as a broker error (review I6).
+
+An `echo=True` route answers like Alpaca's 200 ack: the queued json with the seven order fields
+(`ECHOED`) copied from the request body, and null where the request lacks one (a market order
+has no `limit_price`, which `AlpacaBroker._ack` still reads).
 """
 
 import json
@@ -23,6 +27,8 @@ PROBES = Path(__file__).parents[2] / "fixtures" / "alpaca" / "order_probes_20261
 _LOG: dict[str, list[dict[str, Any]]] = {
     run: data["log"] for run, data in json.loads(PROBES.read_text()).items() if run != "_note"
 }
+
+ECHOED = ("client_order_id", "symbol", "side", "type", "time_in_force", "qty", "limit_price")
 
 # The account shape recorded from the paper API on 2026-10-11 (decimals are strings).
 ACCOUNT: dict[str, Any] = {
@@ -70,6 +76,7 @@ class _Route:
     content: bytes | None
     repeat: bool
     raises: type[httpx.TransportError] | None
+    echo: bool = False
 
 
 class Router:
@@ -93,8 +100,9 @@ class Router:
         content: bytes | None = None,
         repeat: bool = False,
         raises: type[httpx.TransportError] | None = None,
+        echo: bool = False,
     ) -> None:
-        route = _Route(status, json, content, repeat, raises)
+        route = _Route(status, json, content, repeat, raises, echo)
         self._routes.setdefault((method, path), deque()).append(route)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -111,4 +119,8 @@ class Router:
             return httpx.Response(route.status, content=route.content, headers=headers)
         if route.json is None:
             return httpx.Response(route.status, headers=headers)
-        return httpx.Response(route.status, json=route.json, headers=headers)
+        body = route.json
+        if route.echo:
+            sent = json.loads(request.content)
+            body = {**body, **{name: sent.get(name) for name in ECHOED}}
+        return httpx.Response(route.status, json=body, headers=headers)

@@ -36,7 +36,8 @@ from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
 from autotrader.journal.models import Order, Position
 from autotrader.risk.resolve import entry_client_id
 from autotrader.risk.types import ExitRequest
-from tests.unit.broker.alpaca_mock import KEY, SECRET, Router, fills_probe, probe
+from tests.health import seed_baseline
+from tests.unit.broker.alpaca_mock import ACCOUNT, KEY, SECRET, Router, fills_probe, probe
 
 BTC, NOW = "BTC/USD", te.NOW
 SEC = tr.SEC
@@ -429,6 +430,89 @@ async def test_a_short_activities_read_falls_back_and_books(
         queries = [r.url.params for r in router.requests if r.url.path == ACTIVITIES]
         assert "order_id" in queries[0] and "after" not in queries[0]
         assert "after" in queries[1] and "until" in queries[1] and "order_id" not in queries[1]
+        assert router.unrouted == []
+    finally:
+        await broker.aclose()
+
+
+ORDER_FIELDS = (
+    "client_order_id",
+    "symbol",
+    "side",
+    "type",
+    "time_in_force",
+    "qty",
+    "limit_price",
+)
+
+
+async def test_echo_route_copies_the_order_fields_from_the_request() -> None:
+    template = {**probe("E-entry")["json"], "symbol": "OTHER", "qty": "9", "limit_price": "9"}
+    router = Router()
+    router.add("POST", "/v2/orders", 200, template, echo=True)
+    router.add("POST", "/v2/orders", 200, template, echo=True)
+    http = AlpacaHttp(base_url=PAPER_URL, key_id=KEY, secret_key=SECRET, transport=router.transport)
+    try:
+        limit = {
+            "client_order_id": "cid-1",
+            "symbol": "BTC/USD",
+            "side": "buy",
+            "type": "limit",
+            "time_in_force": "ioc",
+            "qty": "0.5",
+            "limit_price": "70000.5",
+        }
+        market = {k: v for k, v in limit.items() if k != "limit_price"} | {"type": "market"}
+        for body in (limit, market):
+            result = await http.post("/orders", "/orders", body)
+            assert isinstance(result.body, dict)
+            assert {k: result.body[k] for k in ORDER_FIELDS} == {
+                **{k: None for k in ORDER_FIELDS},
+                **body,
+            }
+            assert result.body["id"] == template["id"]  # the rest is the queued template
+        assert router.unrouted == []
+    finally:
+        await http.aclose()
+
+
+async def test_entry_and_exit_200_acks_pass_through_the_engine(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    ack = {**probe("E-entry")["json"], "status": "new", "filled_qty": "0"}
+    router = Router()
+    router.add(
+        "GET",
+        "/v2/account",
+        200,
+        {**ACCOUNT, "equity": "1000", "cash": "1000", "non_marginable_buying_power": "1000"},
+        repeat=True,
+    )
+    router.add("GET", "/v2/positions", 200, [], repeat=True)
+    router.add("GET", "/v2/assets/BTC/USD", 200, probe("0-asset")["json"], repeat=True)
+    router.add("POST", "/v2/orders", 200, {**ack, "id": ack["id"][:-1] + "1"}, echo=True)
+    router.add("POST", "/v2/orders", 200, {**ack, "id": ack["id"][:-1] + "2"}, echo=True)
+    broker = spy(router)
+    try:
+        rig = _Rig(sessions, gate, broker)
+        engine = rig.engine
+        await seed_baseline(sessions, NOW)  # the day-start equity the entry is measured against
+        entry = await engine.check(te.intent(await te.new_cycle(sessions)))
+        assert entry.decision.approved and entry.status == "new"
+        (buy,) = await te.orders(sessions)
+        assert (buy.side, buy.broker_order_id, buy.status) == ("buy", ack["id"][:-1] + "1", "new")
+        # A broker holding for the exit.
+        router._routes[("GET", "/v2/positions")].clear()
+        router.add("GET", "/v2/positions", 200, probe("H-pos-before")["json"], repeat=True)
+        exited = await engine.exit(ExitRequest(symbol=BTC, reason="stop"))
+        assert exited.decision.approved and exited.status == "new"
+        (sell,) = [o for o in await te.orders(sessions) if o.side == "sell"]
+        assert (sell.type, sell.broker_order_id, sell.status) == (
+            "market",
+            ack["id"][:-1] + "2",
+            "new",
+        )
+        assert broker.raised == []
         assert router.unrouted == []
     finally:
         await broker.aclose()
