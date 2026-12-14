@@ -191,16 +191,18 @@ stores each quote with its receipt time, and exit freshness uses the quote's eff
 timestamp `min(Quote.ts, received_at)`: a lagging host keeps a usable bid at once, and the bid
 expires `stale_alert_s` after receipt at the latest. `_accept_quote` accepts an equal
 timestamp (e.g. the same book returned again by REST); a quote identical to the stored one
-(same `ts`, bid and ask) keeps the stored first `received_at`, so a replay is not a new
-observation and cannot extend the bid's trust. Entry validation (check 2 and the
-pre-submit re-check) keeps the raw `Quote.ts` and its 2 s rule.
+(same `ts`, bid and ask) keeps the stored first `received_at` and is not observed again, so a
+replay is not a new observation: it cannot extend the bid's trust, and it cannot refresh price
+age (`_observe` of its `ts` clamped to the later now would) and so delay a stale exit. Entry
+validation (check 2 and the pre-submit re-check) keeps the raw `Quote.ts` and its 2 s rule.
 
 Acceptance: per source, a quote and a bar at `now + 60 s` are accepted and beyond it refused;
 the frozen-quote regression (a quote 1 h ahead no longer blocks later quotes); the clamp; a host
 clock 30 s behind keeps quotes, bids and stops working; a quote stamped 60 s ahead, with the
 symbol kept fresh by bars and no newer quote, is a trusted bid at once and no longer one 60 s
 after its receipt; the same with the identical quote replayed at +45 s (still untrusted at
-+60 s).
++60 s); with no bars, an identical replay (stream or REST refresh) leaves `price_age_s` and
+`is_stale` aged from the first receipt.
 
 ## 4. Order reads
 
@@ -227,22 +229,24 @@ Change:
 - `asset_rules` runs inside `_read_order` between `get_order` and `order_fills`; its failure
   is never `MalformedResponse` there and never makes the row a candidate.
 - In `_read`, `MalformedResponse` from `get_order` or `order_fills` adds the row to `failed`,
-  to a new in-memory set `_unreadable` and as a `(row, "b")` candidate, like `UnknownOrderStatus`.
-  `_unreadable` reflects the latest direct read: a successful read, `OrderNotFound` or
-  `UnknownOrderStatus` removes the row (so one malformed answer between not-found reads cannot
-  end as `unreadable_order` instead of `not_found`), and it is pruned to unsettled rows like
-  `_status_unknown` (`_resolve`).
+  to the pass's `_Read.malformed` (like `not_found`) and as a `(row, "b")` candidate, like
+  `UnknownOrderStatus`. The evidence is that sync pass's own direct read, never shared engine
+  state: a pass whose read is `OrderNotFound` or `UnknownOrderStatus` has none (so one malformed
+  answer between not-found reads cannot end as `unreadable_order` instead of `not_found`), and a
+  concurrent `check()` that reads the row cleanly while the pass awaits its client-id lookup
+  cannot change the pass's decision (a shared set it cleared made the pass fall through to
+  `lookup_inconsistent`, a durable incident; Codex r1 on PR #59).
 - Evidence follows the read stage that produced it. Today `_status_unknown` is cleared only
   when the whole `_read_order` succeeds (`engine.py` `_read`, the `else` branch), so a row
   whose direct status now decodes but whose `order_fills` stays malformed keeps an old
   unmapped-status marker and would end `unknown_status` (which `repair fills-missing` does not
   take). Change: a `get_order` that decodes clears `_status_unknown` for the row at once, even
   if the executions read that follows fails; a `MalformedResponse` from `order_fills` then adds
-  the row to `_unreadable`. Likewise a malformed `get_order` does not clear `_status_unknown`
+  the row to the pass's `malformed`. Likewise a malformed `get_order` does not clear `_status_unknown`
   (no decoded status), and `unknown_status` keeps its precedence at the bound only while its
   marker stands.
 - `_decide` at the bound: `unknown_status` first (today), then `unreadable_order` for a row in
-  `_unreadable`, then today's outcome. The type (b) rules are unchanged: all entries reject until
+  the pass's `malformed`, then today's outcome. The type (b) rules are unchanged: all entries reject until
   the bound, then only the row's symbol.
 - New incident reason `unreadable_order` (`IncidentReason`, fits `String(24)`, no migration).
   It clears the way `fills_missing` does **(builder call)**: the ledger lets a row with this
@@ -293,8 +297,9 @@ stays set (the cash check skips while a row is unsettled, D20 (5)) and admission
 every symbol even once the incident is recorded, so the test cannot pass by weakening startup
 reconciliation; a clean
 re-read books and the settling unit clears the incident; re-reads every 30 s, not every pass;
-`OrderNotFound` after a malformed read ends `not_found`; a restart inside the window forgets
-`_unreadable`; `repair fills-missing` on an `unreadable_order` sell row, refused on a buy row.
+`OrderNotFound` after a malformed read ends `not_found`; a restart inside the window keeps the
+bound (the persisted clock); a concurrent clean `check()` read during the pass's lookup at the
+bound leaves the pass `unreadable_order`, never `lookup_inconsistent`, and the row books; `repair fills-missing` on an `unreadable_order` sell row, refused on a buy row.
 
 ### 4.2 Linked row without a client id (1.6a M1)
 
@@ -303,8 +308,8 @@ before the bound, so one unmapped-status read of a linked exit sent without a cl
 (`risk.journal_id_missing`) is a permanent incident.
 
 Change: a type (b) row (it has a broker order id) without a provable client id that is in
-`_status_unknown` or `_unreadable` skips the lookup and waits for the bound, then returns
-`unknown_status` / `unreadable_order`. A later successful direct read clears it as for any row.
+`_status_unknown` or whose direct read this pass was malformed skips the lookup and waits for
+the bound, then returns `unknown_status` / `unreadable_order`. A later successful direct read clears it as for any row.
 Type (a) rows and type (b) rows that came from `OrderNotFound` keep `no_ownership_proof` at once.
 Acceptance: a (b) row without a client id and an unmapped status waits to the bound, then
 `unknown_status`; the same with a malformed read ends `unreadable_order`.

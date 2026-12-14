@@ -64,7 +64,7 @@ pass reads it), after every other row and after the resolver, with what is left 
 a row the spent budget did not reach stays due, and one without a broker id goes to `failed`
 with no broker call. Its failures (`OrderNotFound`, `UnknownOrderStatus` and
 `MalformedResponse` included) go to `failed` only (never a type (b) candidate, never
-`_status_unknown` or `_unreadable`), its update to the ledger, which books its fills and, when
+`_status_unknown`), its update to the ledger, which books its fills and, when
 they settle the row, clears the incident; an update of an open row is never a shortfall. A row
 flagged by `repair fills-missing` (`fills_override`, spec 6.2) is read the same way, except that
 a failing executions read (error or timeout) does not fail it: `risk.override_fills_unread`,
@@ -79,8 +79,8 @@ failed read); while remembered, every inconclusive outcome at the bound (`lookup
 `not_found`, `lookup_inconsistent`, not looked up) becomes the incident `unknown_status`, which
 `repair link` accepts only once the broker order is final. Only `no_ownership_proof` and
 `client_id_mismatch` (both returned before this check) still win. A type (b) row without a
-provable client id that is in `_status_unknown` or `_unreadable` skips the lookup and waits for
-the bound (`unknown_status` / `unreadable_order`) unless this pass's direct read was
+provable client id that is in `_status_unknown` or whose direct read this pass was malformed skips
+the lookup and waits for the bound (`unknown_status` / `unreadable_order`) unless that read was
 `OrderNotFound`, which is `no_ownership_proof` at once (WP 1.6d-1 spec 4.2); a type (a) row
 without one is `no_ownership_proof` at once. A restart inside the window forgets the evidence.
 A type (a) row (no broker id, e.g. the submit ack carried the unmapped status) is remembered
@@ -91,17 +91,20 @@ then fails; a malformed status read does not (no status decoded).
 
 Unreadable order (WP 1.6d-1 spec 4.1): a `MalformedResponse` from a linked row's `get_order` or
 `order_fills` (the broker answered about this order and the answer cannot be used) makes it a
-type (b) candidate and puts it in `_unreadable`, which follows the latest direct read: a
-successful read, `OrderNotFound` or `UnknownOrderStatus` removes it, and it is pruned like
-`_status_unknown`. At the bound, after `unknown_status`, a row in `_unreadable` becomes the
-incident `unreadable_order` (type (b) clock guard in the ledger; the row may still be `new`).
+type (b) candidate. The evidence belongs to the sync pass whose read raised it (`_Read.malformed`,
+like `not_found`), never to shared state: a concurrent `check()` that reads the row cleanly while
+the pass awaits its lookup cannot change what the pass decides (Codex r1 on PR #59), and a pass
+whose read was `OrderNotFound` or `UnknownOrderStatus` has no malformed evidence. At the bound,
+after `unknown_status`, a row whose direct read this pass was malformed becomes the incident
+`unreadable_order` (type (b) clock guard in the ledger; the row may still be `new`).
 A malformed client-id lookup is `lookup_failed`, never `unreadable_order`, and an asset rules
 failure never makes a row a candidate. The incident books, is re-read and clears itself like
 `fills_missing` (above): a readable re-read of a still-open order books its fills and keeps the
 incident until the row settles, and a final status whose fills fall short stays
 `unreadable_order` (no second reason is written). `repair fills-missing` accepts a final sell
-row with it; `repair link` and `repair not-submitted` refuse it. A restart inside the window
-forgets `_unreadable` (the persisted clock keeps the bound).
+row with it; `repair link` and `repair not-submitted` refuse it. Nothing about it is kept in
+memory across passes, so a restart inside the window loses nothing (the persisted clock keeps the
+bound).
 
 Every read failure in the read step and the re-read logs `risk.order_sync_failed`
 (`_log_sync_failure`): with its traceback the first time a row fails with an exception type,
@@ -244,6 +247,10 @@ class _Read:
     # Rows whose direct read raised `OrderNotFound` in this pass (spec 4.2): such a row without
     # a provable client id is `no_ownership_proof` at once, whatever `_status_unknown` holds.
     not_found: set[int] = field(default_factory=set)
+    # Rows whose direct read (`get_order` or `order_fills`) raised `MalformedResponse` in this
+    # pass (spec 4.1): at the bound `unreadable_order`. Per pass, so a concurrent `check()` that
+    # reads the row cleanly cannot change this pass's decision (Codex r1 on PR #59).
+    malformed: set[int] = field(default_factory=set)
     # Final rows whose fills read short of the status (spec 6.1); `_resolve` decides them.
     shortfalls: list[Order] = field(default_factory=list)
     # Open self-clearing incident rows (`SELF_CLEARING_INCIDENTS`) due for a re-read: only
@@ -380,10 +387,6 @@ class RiskEngine:
         # r2, r3; Fable I1): kept until a direct read succeeds, a lookup links the row, or it
         # leaves resolution. Per process, like _last_outcome.
         self._status_unknown: set[int] = set()
-        # Rows whose latest direct read (`get_order` or `order_fills`) raised
-        # `MalformedResponse` (WP 1.6d-1 spec 4.1): a successful read, `OrderNotFound` or
-        # `UnknownOrderStatus` removes the row; pruned like _status_unknown. Per process.
-        self._unreadable: set[int] = set()
         # `risk.order_sync_failed` rate limit (spec 4.1, plan call 8): the exception types
         # already logged per row and the monotonic time of each row's last line; pruned to
         # unsettled rows.
@@ -676,7 +679,7 @@ class RiskEngine:
         pass: one final in the journal gets its incident on the next one (plan call 13), one
         whose booking raised keeps failing `check()`. A successful read of a row with a type
         (b) clock clears exactly the clock it observed. A `MalformedResponse` from `get_order`
-        or `order_fills` is a type (b) candidate remembered in `_unreadable` (spec 4.1)."""
+        or `order_fills` is a type (b) candidate in `read.malformed` (spec 4.1)."""
         now = self._clock()
         async with self._sessions() as session:
             rows = await repo.unsettled_orders(session)
@@ -739,7 +742,6 @@ class RiskEngine:
                 update = await self._read_order(row, broker_id, min_qty, deadline, track=True)
             except OrderNotFound as e:  # the broker no longer knows the id: type (b)
                 self._log_sync_failure(row.id, e)
-                self._unreadable.discard(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
                 read.not_found.add(row.id)
@@ -747,13 +749,12 @@ class RiskEngine:
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
                 self._status_unknown.add(row.id)
-                self._unreadable.discard(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
             except MalformedResponse as e:  # answered, unusable: bounded path, type (b)
                 self._log_sync_failure(row.id, e)
-                self._unreadable.add(row.id)
+                read.malformed.add(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
@@ -765,7 +766,6 @@ class RiskEngine:
                 read.updates.append(update)
                 if held:  # recorded on success only: a failed read stays due
                     self._fills_missing_read_at[row.id] = self._monotonic()
-                self._unreadable.discard(row.id)  # readable again: the evidence is gone
                 if update.status in FINAL and update.filled_qty > row.filled_qty:
                     await self._check_shortfall(row, update, read)
                 if row.resolve_since is not None:
@@ -810,7 +810,6 @@ class RiskEngine:
         self._last_outcome = {k: v for k, v in self._last_outcome.items() if k in live}
         # a generic read failure is not a candidate but still inside its window (Codex r3)
         self._status_unknown &= live | set(read.failed)
-        self._unreadable &= live | set(read.failed)
         resolutions = read.resolutions
         incidents = dict(read.incidents)
         failed = read.failed
@@ -838,6 +837,7 @@ class RiskEngine:
                 now,
                 resolutions,
                 read.not_found,
+                read.malformed,
             )
             if reason is None:
                 continue
@@ -888,8 +888,8 @@ class RiskEngine:
         the spent budget did not reach goes to `failed` unrecorded, so it stays due; a read
         that started is recorded first, so one that hangs waits 30 s. A failure (any
         exception, `OrderNotFound`, `UnknownOrderStatus` and `MalformedResponse` included) goes
-        to `failed` only: never a type (b) candidate, never `_status_unknown` or `_unreadable`
-        (the read is untracked); so does a row without a broker
+        to `failed` only: never a type (b) candidate, never `_status_unknown` (the read is
+        untracked); so does a row without a broker
         id, unread and unrecorded. An update is never a shortfall: the open incident already
         reports the row."""
         updates = list(result.updates)
@@ -945,14 +945,16 @@ class RiskEngine:
         now: datetime,
         resolutions: list[OrderResolution],
         not_found: set[int],
+        malformed: set[int],
     ) -> IncidentReason | None:
         """One candidate: appends a link, or returns the incident reason (None = wait).
         A direct read or a lookup (either kind of row, type (a) included) that met an
         unmapped status is remembered in `_status_unknown`; read at the bound, after this
-        pass's lookup, it makes any inconclusive outcome `unknown_status`. Otherwise a row in
-        `_unreadable` (its latest direct read was malformed) becomes `unreadable_order`; a
+        pass's lookup, it makes any inconclusive outcome `unknown_status`. Otherwise a row whose
+        direct read this pass was malformed (`malformed`, this pass's own evidence, never
+        re-read from shared state after the lookup's await) becomes `unreadable_order`; a
         malformed lookup is only `lookup_failed` (spec 4.1). A row without a provable client id is
-        `no_ownership_proof` at once, except a type (b) row in `_status_unknown` or `_unreadable`
+        `no_ownership_proof` at once, except a type (b) row in `_status_unknown` or `malformed`
         whose direct read this pass was not `OrderNotFound` (`not_found`): it skips the lookup
         and waits for the bound, then is `unknown_status` / `unreadable_order` (spec 4.2)."""
         cid = row.client_order_id
@@ -960,7 +962,7 @@ class RiskEngine:
         if not provable and not (
             kind == "b"
             and row.id not in not_found
-            and (row.id in self._status_unknown or row.id in self._unreadable)
+            and (row.id in self._status_unknown or row.id in malformed)
         ):
             return "no_ownership_proof"
         outcome: IncidentReason | None = None  # None: not looked up this pass
@@ -1013,7 +1015,7 @@ class RiskEngine:
             # (a row waiting without a client id is in one of the two sets, spec 4.2)
             if row.id in self._status_unknown:  # read after this pass's lookup (Fable I1)
                 return "unknown_status"
-            if row.id in self._unreadable:  # the latest direct read was malformed (4.1)
+            if row.id in malformed:  # this pass's direct read was malformed (4.1)
                 return "unreadable_order"
             return outcome or self._last_outcome.get(row.id, "lookup_failed")
         expected = (

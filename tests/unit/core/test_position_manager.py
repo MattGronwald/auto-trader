@@ -5,6 +5,7 @@ Prices: entry 100, stop 95, TP 110, ATR 2, R 5, trailing activation 105, trail d
 quote fees 25 bps."""
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Callable, MutableMapping
 from datetime import datetime, timedelta
 from decimal import Decimal as D
@@ -919,7 +920,9 @@ async def test_latch_waits_for_at_most_one_feed_publish(
         assert commits[:4] == ["SymbolFresh", "Marker", "ExitTriggered", "BarClosed"]
         assert (await h.position(pid)).exit_trigger == "stop"
         assert len(await h.sells()) == 1  # and the step went on to exit()
-    finally:
+    finally:  # drain before cancelling: never cancel the worker inside a SQLite publish
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(feed.stop_delivery(), 1.0)
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 

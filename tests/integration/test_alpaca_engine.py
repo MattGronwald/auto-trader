@@ -4,7 +4,7 @@ handling (Task 3) and the adapter's mapping (Task 5) that each side's own stubs 
 """
 
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from decimal import Decimal as D
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ import httpx
 import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 import autotrader.journal.models as m
 import tests.unit.risk.test_engine as te
@@ -41,6 +42,15 @@ from tests.unit.broker.alpaca_mock import ACCOUNT, KEY, SECRET, Router, fills_pr
 
 BTC, NOW = "BTC/USD", te.NOW
 SEC = tr.SEC
+
+
+def malformed_rows(logs: list[MutableMapping[str, Any]]) -> list[int]:
+    """Rows whose direct read failed with `MalformedResponse` (the pass's type (b) evidence)."""
+    return [
+        e["order_row"]
+        for e in logs
+        if e["event"] == "risk.order_sync_failed" and e["error_type"] == "MalformedResponse"
+    ]
 
 
 @pytest.fixture
@@ -186,11 +196,12 @@ async def test_a_filled_status_with_no_fill_leaves_the_row_unsettled(
         clock = te.Clock(NOW)
         ledger = Ledger(EventBus(sessions), sessions, clock=clock)
         engine = te.make_engine_(broker, sessions, gate, clock=clock, ledger=ledger)
-        synced = await engine.sync_orders()
+        with capture_logs() as logs:
+            synced = await engine.sync_orders()
         assert row in synced.failed and not synced.complete
         assert [u for u in synced.updates if u.order_row_id == row] == []
         assert [(x.order_row_id, x.action) for x in synced.resolutions] == [(row, "start_clock")]
-        assert engine._unreadable == {row}
+        assert malformed_rows(logs) == [row]
         await ledger.apply_all(synced)
         stored = await tr.order(sessions, row)
         assert (stored.status, stored.settled_at, stored.incident) == ("new", None, None)
@@ -229,10 +240,11 @@ async def test_a_filled_status_short_of_its_qty_leaves_a_partly_booked_row_unset
         clock = te.Clock(NOW)
         ledger = Ledger(EventBus(sessions), sessions, clock=clock)
         engine = te.make_engine_(broker, sessions, gate, clock=clock, ledger=ledger)
-        synced = await engine.sync_orders()
+        with capture_logs() as logs:
+            synced = await engine.sync_orders()
         assert row in synced.failed and not synced.complete
         assert [(x.order_row_id, x.action) for x in synced.resolutions] == [(row, "start_clock")]
-        assert engine._unreadable == {row}
+        assert malformed_rows(logs) == [row]
         await ledger.apply_all(synced)
         stored = await tr.order(sessions, row)
         assert (stored.status, stored.settled_at) == ("partially_filled", None)

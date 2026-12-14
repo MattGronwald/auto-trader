@@ -492,7 +492,7 @@ can never be accepted or become visible (PLAN.md section 3.2 item 4).
 The same resolver pass also raises two self-clearing kinds of incident. `fills_missing`: a linked
 order the broker reports final with more filled than Alpaca shows fills for, 80 s after
 `submitted_at`; it needs no lookup (see "Missing fills (`fills_missing`)"). `unreadable_order`: a
-(b) row whose latest direct read was still unusable at its bound (see "Unreadable order
+(b) row whose direct read at its bound was still unusable (see "Unreadable order
 (`unreadable_order`)"). Both book what their re-reads bring and clear themselves when the row
 settles.
 

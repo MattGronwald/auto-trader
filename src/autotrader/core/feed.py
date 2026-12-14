@@ -77,8 +77,9 @@ now (`_observe`), so a forming bar or a quote up to 60 s ahead reads no fresher 
 Each stored quote keeps its receipt time; `quote_effective_ts` = `min(quote.ts, received_at)`
 is what exit freshness ages, so a quote stamped ahead stops being a trusted bid
 `stale_alert_s` after receipt at the latest. A quote equal to the stored one (ts, bid, ask)
-is accepted but keeps the first receipt time (a replay is no new observation); an equal `ts`
-with a different book is a new observation. Entry validation keeps the raw `Quote.ts`.
+is accepted but keeps the first receipt time and leaves price age and staleness alone (a replay
+is no new observation); an equal `ts` with a different book is a new observation. Entry
+validation keeps the raw `Quote.ts`.
 
 **Late bars.** A stream bar for a minute before the finalised window (`late_bars`,
 `feed.late_bar`) never reaches history or aggregates. A finalised minute wins, of any
@@ -726,7 +727,9 @@ class MarketFeed:
         elif stored is not None and quote.ts < stored.ts:
             reason = "out of order"
         else:
-            # A replay of the stored quote is no new observation: it keeps the first receipt.
+            # A replay of the stored quote is no new observation: it keeps the first receipt
+            # and leaves price age alone (observing its ts again, clamped to the later now,
+            # would refresh the stale clock and delay a stale exit; Codex r1 on PR #59).
             replay = stored is not None and (stored.ts, stored.bid, stored.ask) == (
                 quote.ts,
                 quote.bid,
@@ -735,7 +738,7 @@ class MarketFeed:
             self._quotes[quote.symbol] = quote
             if not replay:
                 self._quote_received[quote.symbol] = now
-            self._observe(quote.symbol, quote.ts)
+                self._observe(quote.symbol, quote.ts)
             return True
         log.info(
             "feed.quote_rejected",

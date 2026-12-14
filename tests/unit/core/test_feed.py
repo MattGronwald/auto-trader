@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import io
 import json
@@ -132,14 +133,24 @@ async def sessions(db_url: str) -> AsyncIterator[async_sessionmaker[AsyncSession
     await engine.dispose()
 
 
-# Delivery workers `make_feed` started; the bus fixtures cancel them before closing the bus.
+# Feeds `make_feed` made and their delivery workers; the bus fixtures stop them before closing
+# the bus.
+_FEEDS: list[MarketFeed] = []
 _WORKERS: list["asyncio.Task[None]"] = []
 
 
 async def stop_workers() -> None:
+    """Drain each feed first (`stop_delivery`: the queue and any publish in flight, stopping at
+    the first failed publish), bounded for a test that holds a publish on purpose; only then
+    cancel. A worker cancelled inside a real SQLite publish leaves aiosqlite's thread posting
+    to a closed event loop, which fails the next test (Codex r1 on PR #59)."""
+    for feed in _FEEDS:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(feed.stop_delivery(), 1.0)
     for task in _WORKERS:
         task.cancel()
     await asyncio.gather(*_WORKERS, return_exceptions=True)
+    _FEEDS.clear()
     _WORKERS.clear()
 
 
@@ -170,19 +181,21 @@ def make_feed(
     symbols: Sequence[str] = (BTC,),
     timeframes: Sequence[str] = ("5m", "1h"),
     publish_retry_s: float = 0.01,
+    stale_alert_s: int = 60,
 ) -> MarketFeed:
-    """A feed with its delivery worker running (cancelled by the bus fixture)."""
+    """A feed with its delivery worker running (stopped by the bus fixture)."""
     feed = MarketFeed(
         source,
         sessions,
         bus,
         symbols=list(symbols),
         timeframes=list(timeframes),
-        stale_alert_s=60,
+        stale_alert_s=stale_alert_s,
         lookback=10,
         clock=clock,
         publish_retry_s=publish_retry_s,
     )
+    _FEEDS.append(feed)
     _WORKERS.append(asyncio.create_task(feed.deliver()))
     return feed
 
@@ -2280,6 +2293,7 @@ async def test_equal_ts_new_book_is_a_new_observation(
 
     assert feed.quote(BTC) == second
     assert feed.quote_effective_ts(BTC) == T0 + 10 * S
+    assert feed.price_age_s(BTC) == 0.0  # a new observation, clamped to now
 
 
 async def test_identical_quote_replay_keeps_the_first_receipt(
@@ -2296,3 +2310,44 @@ async def test_identical_quote_replay_keeps_the_first_receipt(
 
     assert feed.quote(BTC) == q
     assert feed.quote_effective_ts(BTC) == T0  # min(ts, first receipt)
+    assert feed.price_age_s(BTC) == 20.0  # no new observation: the clock is not refreshed
+
+
+async def test_identical_rest_quote_does_not_refresh_the_stale_clock(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Codex r1 on PR #59: a quote stamped T+60 received at T; at T+61 the REST refresh
+    returns the identical quote. No bar in between: the symbol goes stale, aged from T."""
+    clock = Clock(T0)
+    source = FakeSource()
+    feed = make_feed(source, sessions, bus, clock)
+    q = Quote(symbol=BTC, ts=T0 + 60 * S, bid=100.0, ask=100.1)
+    await feed.on_quote(q)
+
+    clock.now = T0 + 61 * S
+    source.latest_quote[BTC] = q
+    await feed.tick()
+
+    assert source.latest_calls == 1  # the REST refresh ran and answered the same quote
+    assert feed.quote(BTC) == q
+    assert feed.price_age_s(BTC) == 61.0
+    assert feed.is_stale(BTC)
+
+
+async def test_identical_stream_replay_does_not_delay_the_stale_bound(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """Codex r1 on PR #59: the same quote replayed by the stream at T+45, no bars, a 300 s
+    stale bound: at T+301 the symbol is 301 s old and stale (not 256 s and fresh)."""
+    clock = Clock(T0)
+    feed = make_feed(FakeSource(), sessions, bus, clock, stale_alert_s=300)
+    q = Quote(symbol=BTC, ts=T0 + 60 * S, bid=100.0, ask=100.1)
+    await feed.on_quote(q)
+    clock.now = T0 + 45 * S
+    await feed.on_quote(q)
+
+    clock.now = T0 + 301 * S
+    await feed.tick()
+
+    assert feed.price_age_s(BTC) == 301.0
+    assert feed.is_stale(BTC)

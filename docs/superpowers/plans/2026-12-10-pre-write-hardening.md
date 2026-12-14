@@ -142,7 +142,7 @@ section N). Decision record: `docs/decisions.md` D28.
    observation. Expected: it replaces the stored quote and refreshes `received_at`; only an identical
    quote keeps the first receipt (Task 3 `test_equal_ts_new_book_is_a_new_observation`).
 3. **A malformed client-id lookup during resolution.** Expected: `lookup_failed`, never
-   `unreadable_order` (that comes only from direct reads), and the row does not enter `_unreadable`
+   `unreadable_order` (that comes only from direct reads), and the row gets no malformed evidence
    (Task 5 `test_a_malformed_lookup_is_lookup_failed_not_unreadable`).
 4. **A kill-only flatten while one positions row is unparseable.** Expected: the parsed external
    holdings are still sold, there is one positions read per step, and no flat check runs (Task 7
@@ -401,7 +401,7 @@ section N). Decision record: `docs/decisions.md` D28.
 **Files:**
 - Modify: `src/autotrader/risk/resolve.py` (`IncidentReason` gains `"unreadable_order"`;
   `SELF_CLEARING_INCIDENTS`)
-- Modify: `src/autotrader/risk/engine.py` (`__init__` gets `_unreadable` and the log state; `_read`,
+- Modify: `src/autotrader/risk/engine.py` (`_Read` gets `malformed`, `__init__` the log state; `_read`,
   `_resolve`, `_decide`, `_reread_incidents`, `_read_order(track=)`, `_log_sync_failure`, module
   docstring lines ~24-81)
 - Modify: `src/autotrader/core/ledger.py` (the `_book` guard, docstring ~54-70)
@@ -413,7 +413,7 @@ section N). Decision record: `docs/decisions.md` D28.
 
 **Interfaces:**
 - Consumes: `MalformedResponse` (Task 4).
-- Produces: `SELF_CLEARING_INCIDENTS`, `RiskEngine._unreadable: set[int]`,
+- Produces: `SELF_CLEARING_INCIDENTS`, `_Read.malformed: set[int]` (per sync pass),
   `RiskEngine._log_sync_failure(row_id: int, error: BaseException) -> None`.
 
 - [ ] **Step 1: Write the failing tests** in `test_unreadable.py`. The broker is a `SimBroker` subclass
@@ -452,11 +452,13 @@ section N). Decision record: `docs/decisions.md` D28.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/risk/test_unreadable.py tests/unit/core/test_repair.py tests/unit/core/test_ledger.py -k "unreadable" -v`.
   Expected: FAIL.
 - [ ] **Step 3: Implement.** In `_read`, `except MalformedResponse` comes before `except Exception`:
-  log the failure, add the row to `_unreadable`, `ahead`, `failed` and `candidates` as `(row, "b")`.
-  Discard the row from `_unreadable` on `OrderNotFound`, `UnknownOrderStatus` and success.
+  log the failure, add the row to `read.malformed`, `ahead`, `failed` and `candidates` as `(row, "b")`.
+  The evidence is the pass's own (like `not_found`), never shared engine state: a concurrent `check()`
+  that reads the row cleanly while the pass awaits its lookup must not change the pass's decision
+  (Codex r1 on PR #59, `test_a_check_reading_the_row_during_the_lookup_leaves_the_pass_its_evidence`).
   `open_missing` becomes `row.incident in SELF_CLEARING_INCIDENTS` (the variable is renamed
-  `self_clearing`, and so are the docstrings). `_resolve` prunes `_unreadable &= live | set(read.failed)`.
-  `_decide` at the bound checks `unknown_status` first, then `unreadable_order`.
+  `self_clearing`, and so are the docstrings). `_resolve` passes `read.malformed` to `_decide`, which
+  at the bound checks `unknown_status` first, then `unreadable_order`.
 - [ ] **Step 4: Run the full suite with risk coverage.** `uv run pytest --cov -q && uv run coverage report --include='src/autotrader/risk/*' --fail-under=100 --show-missing && uv run mypy && uv run ruff check`.
   Expected: PASS with 100 % coverage.
 - [ ] **Step 5: Commit** with `git commit -m "feat(risk): bound deterministically unreadable order rows as unreadable_order"`.
@@ -483,7 +485,7 @@ section N). Decision record: `docs/decisions.md` D28.
 - [ ] **Step 3: Implement.** `_Read` gains `not_found: set[int]` (rows whose direct read raised
   `OrderNotFound` in this pass), and `_resolve` passes it to `_decide`. In `_decide`, before the
   ownership return: if `kind == "b"`, the client id is missing or not owned, the row is **not** in this
-  pass's `not_found`, and it is in `_status_unknown | _unreadable`, then skip the lookup. Before the
+  pass's `not_found`, and it is in `_status_unknown` or this pass's `malformed`, then skip the lookup. Before the
   bound return None; at the bound return `unknown_status` or `unreadable_order`. A row in `not_found`
   without a provable client id returns `no_ownership_proof` as today. The remembered evidence of owned
   rows is untouched.

@@ -1,6 +1,6 @@
 """Order reads that fail deterministically (WP 1.6d-1 spec 4.1, plan calls 6-8): a direct read
 whose answer cannot be used (`MalformedResponse` from `get_order` or `order_fills`) makes a
-linked row a type (b) candidate remembered in `_unreadable`; at the bound it becomes the
+linked row a type (b) candidate, evidence of that sync pass only; at the bound it becomes the
 incident `unreadable_order`, which books, is re-read every 30 s and clears itself like
 `fills_missing`. `risk.order_sync_failed` logs its traceback once per row and exception type,
 then at most once per 60 s per row.
@@ -10,6 +10,7 @@ SQLite journal, the engine `Clock`/`Mono`, and `ledger.apply_all(await engine.sy
 as one sync pass. The rig's clock starts at `NOW`, so an entry's `submitted_at` is `NOW`.
 """
 
+import asyncio
 from collections.abc import AsyncIterator, MutableMapping
 from datetime import datetime
 from decimal import Decimal as D
@@ -59,7 +60,8 @@ class Unreadable(SimBroker):
     `MalformedResponse`; `hidden` ids read no fills. `read_steps` scripts the next `get_order`
     calls of any id (an exception is raised, None reads for real). The asset rules raise
     `MalformedResponse` while `bad_rules` is set; the client-id lookup raises a 429
-    (`lookup_fails`) or `MalformedResponse` (`lookup_malformed`). Records every `get_order`
+    (`lookup_fails`) or `MalformedResponse` (`lookup_malformed`), and with `lookup_gate`
+    (started, go) it sets `started` and waits for `go` first. Records every `get_order`
     (`reads`), `order_fills` (`fill_reads`) and lookup (`lookups`)."""
 
     def __init__(self, **kw: Any) -> None:
@@ -71,6 +73,7 @@ class Unreadable(SimBroker):
         self.bad_rules = False
         self.lookup_fails = False
         self.lookup_malformed = False
+        self.lookup_gate: tuple[asyncio.Event, asyncio.Event] | None = None
         self.reads: list[str] = []
         self.fill_reads: list[str] = []
         self.lookups: list[str] = []
@@ -101,6 +104,10 @@ class Unreadable(SimBroker):
 
     async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrderView | None:
         self.lookups.append(client_order_id)
+        if self.lookup_gate is not None:
+            started, go = self.lookup_gate
+            started.set()
+            await go.wait()
         if self.lookup_fails:
             raise BrokerError("alpaca GET /orders:by_client_order_id returned 429 (request r)")
         if self.lookup_malformed:
@@ -176,7 +183,6 @@ def test_self_clearing_incidents() -> None:
 async def test_malformed_read_of_a_new_row_ends_in_one_unreadable_order_incident(r: Rig) -> None:
     with capture_logs() as logs:
         row, oid = await unreadable_entry(r)
-    assert r.engine._unreadable == {row}
     (line,) = sync_failed(logs)
     assert line["order_row"] == row and line["error_type"] == "MalformedResponse"
     assert (await tr.order(r.sessions, row)).resolve_since == NOW
@@ -210,6 +216,49 @@ async def test_a_decision_with_an_outdated_clock_writes_no_unreadable_incident(r
     assert await tr.events(r.sessions, "OrderIncident") == []
 
 
+async def test_a_check_reading_the_row_during_the_lookup_leaves_the_pass_its_evidence(
+    r: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex r1 on PR #59: at the bound the sync pass's direct read is malformed and it awaits
+    the client-id lookup; a concurrent `check()` reads the row cleanly and pauses before its
+    `ledger.apply_all`. The pass still decides from its own read (`unreadable_order`, never
+    `lookup_inconsistent`), and the row books and settles from the check's read."""
+    row, oid = await unreadable_entry(r)
+    r.clock.now, r.mono.t = NOW + 80 * SEC, 80
+    lookup_started, lookup_go = asyncio.Event(), asyncio.Event()
+    sim(r).lookup_gate = (lookup_started, lookup_go)
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(lookup_started.wait(), 1.0)  # malformed read, lookup in flight
+    sim(r).lookup_gate = None
+    sim(r).bad_reads.discard(oid)
+    r.sim.process_bar(tr.bar(31, BTC))  # filled: the check's read sees it final
+    real = r.ledger.apply_all
+    at_ledger, ledger_go = asyncio.Event(), asyncio.Event()
+
+    async def paused(result: SyncResult) -> frozenset[str]:
+        at_ledger.set()
+        await ledger_go.wait()
+        return await real(result)
+
+    monkeypatch.setattr(r.ledger, "apply_all", paused)
+    check = asyncio.create_task(r.entry(ETH))
+    await asyncio.wait_for(at_ledger.wait(), 1.0)  # the check read the row cleanly
+    lookup_go.set()
+    decided = await asyncio.wait_for(sync, 1.0)
+    assert tr.actions(decided) == [(row, "incident", "unreadable_order")]
+    await real(decided)
+    ledger_go.set()
+    await asyncio.wait_for(check, 1.0)
+    assert [e.payload["reason"] for e in await tr.events(r.sessions, "OrderIncident")] == [
+        "unreadable_order"
+    ]
+    booked = await tr.order(r.sessions, row)
+    assert booked.settled_at is not None
+    assert (booked.incident, booked.resolve_since) == (None, None)
+    (cleared,) = await tr.events(r.sessions, "OrderIncidentCleared")
+    assert cleared.payload["reason"] == "unreadable_order"
+
+
 async def test_decoded_status_then_malformed_fills_ends_unreadable_not_unknown_status(
     r: Rig,
 ) -> None:
@@ -218,10 +267,10 @@ async def test_decoded_status_then_malformed_fills_ends_unreadable_not_unknown_s
     sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
     sim(r).bad_fills.add(oid)
     assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
-    assert (r.engine._status_unknown, r.engine._unreadable) == ({row}, set())
+    assert r.engine._status_unknown == {row}
     second = await at(r, 40)  # the status decodes, the executions read is malformed
     assert second.failed == (row,) and tr.actions(second) == []
-    assert (r.engine._status_unknown, r.engine._unreadable) == (set(), {row})
+    assert r.engine._status_unknown == set()
     last = await at(r, 80)
     assert tr.actions(last) == [(row, "incident", "unreadable_order")]
     assert (await tr.order(r.sessions, row)).incident == "unreadable_order"
@@ -234,7 +283,7 @@ async def test_a_malformed_status_read_keeps_the_unknown_status_evidence(r: Rig)
     sim(r).read_steps = [UnknownOrderStatus("held", "rid-1"), malformed("GET /orders/x")]
     await at(r, 0)
     await at(r, 40)
-    assert (r.engine._status_unknown, r.engine._unreadable) == ({row}, {row})
+    assert r.engine._status_unknown == {row}
     sim(r).read_steps = [malformed("GET /orders/x")]
     assert tr.actions(await at(r, 80)) == [(row, "incident", "unknown_status")]
 
@@ -247,7 +296,7 @@ async def test_not_found_after_a_malformed_read_ends_not_found(r: Rig) -> None:
     r.sim.rekey(oid)  # the old id now raises OrderNotFound
     r.sim.hide(cid, lambda: False)  # and the lookup finds nothing
     second = await at(r, 40)
-    assert second.failed == (row,) and r.engine._unreadable == set()
+    assert second.failed == (row,)
     assert tr.actions(await at(r, 80)) == [(row, "incident", "not_found")]
 
 
@@ -395,7 +444,7 @@ async def test_a_failing_reread_of_an_unreadable_row_is_failed_only(r: Rig) -> N
         result = await at(r, s)
         assert result.failed == (row,)
         assert tr.actions(result) == []  # no clock, no candidate, no incident
-        assert (r.engine._unreadable, r.engine._status_unknown) == (set(), set())
+        assert r.engine._status_unknown == set()
         kept = await tr.order(r.sessions, row)
         assert (kept.incident, kept.resolve_since) == ("unreadable_order", None)
     assert sim(r).lookups == []
@@ -424,11 +473,8 @@ async def test_final_status_with_a_fill_shortfall_keeps_unreadable_order(r: Rig)
 
 async def test_restart_inside_the_window_forgets_unreadable(r: Rig) -> None:
     row, _ = await unreadable_entry(r)
-    assert r.engine._unreadable == {row}
     again = r.restart()
-    assert again.engine._unreadable == set()
-    assert tr.actions(await at(again, 40)) == []
-    assert again.engine._unreadable == {row}  # its own read, not the memory
+    assert tr.actions(await at(again, 40)) == []  # its own read, no memory
     assert (await tr.order(r.sessions, row)).resolve_since == NOW  # the persisted clock
     assert tr.actions(await at(again, 80)) == [(row, "incident", "unreadable_order")]
 
@@ -439,7 +485,7 @@ async def test_asset_rules_failure_is_not_a_candidate(r: Rig) -> None:
     for t in (0, 80, 200):
         result = await at(r, t)
         assert result.failed == (row,) and tr.actions(result) == []
-    assert r.engine._unreadable == set() and sim(r).lookups == []
+    assert sim(r).lookups == []
     assert (await tr.order(r.sessions, row)).incident is None
 
 
@@ -449,9 +495,7 @@ async def test_a_malformed_lookup_is_lookup_failed_not_unreadable(r: Rig) -> Non
     sim(r).lookup_malformed = True
     for t in (0, 40):
         assert row in (await at(r, t)).failed
-        assert r.engine._unreadable == set()
     assert tr.actions(await at(r, 80)) == [(row, "incident", "lookup_failed")]
-    assert r.engine._unreadable == set()
 
 
 # --- the rate-limited sync-failure log (plan call 8) ------------------------------------
@@ -573,7 +617,7 @@ async def test_b_row_without_client_id_cleared_by_a_successful_read(r: Rig) -> N
     assert r.engine._status_unknown == {row}
     second = await at(r, 80)  # the read succeeds: the evidence is gone, the clock is cleared
     assert tr.actions(second) == [(row, "clear_clock", None)]
-    assert (r.engine._status_unknown, r.engine._unreadable) == (set(), set())
+    assert r.engine._status_unknown == set()
     assert (await tr.order(r.sessions, row)).incident is None
     assert tr.actions(await at(r, 120)) == []
 

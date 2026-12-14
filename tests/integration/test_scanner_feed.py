@@ -1,6 +1,7 @@
 """Scanner on the real MarketFeed (PR #12 review): FakeMarket hid the feed's ordering."""
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -147,7 +148,9 @@ async def test_reconnect_backlog_yields_only_the_current_bar(
         await feed.tick()  # verifies the whole gap and announces its 24 5m bars
         await feed.delivered()
         await bus.drain()
-    finally:
+    finally:  # drain before cancelling: never cancel the worker inside a SQLite publish
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(feed.stop_delivery(), 1.0)
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
         await bus.close()
