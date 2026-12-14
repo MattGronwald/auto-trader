@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from autotrader.core.config import (
+    RUNNER_CLOSE_BUDGET_S,
     ConfigError,
     Settings,
     load_config,
@@ -406,3 +407,29 @@ def test_shutdown_timeout_is_required_finite_and_bounded(tmp_path: Path, value: 
 
     with pytest.raises(ConfigError, match="timeout_s"):
         load_config(path, paper_settings())
+
+
+@pytest.mark.parametrize(
+    ("flatten", "timeout_s", "ok"),
+    [
+        (True, 29.9, False),
+        (True, 30, True),
+        (True, 300, True),
+        (False, 0.5, True),
+        (False, 29.9, True),
+    ],
+)
+def test_shutdown_timeout_covers_the_runner_budget_when_flattening(
+    tmp_path: Path, flatten: bool, timeout_s: float, ok: bool
+) -> None:
+    path = _write_config(tmp_path, shutdown={"flatten": flatten, "timeout_s": timeout_s})
+
+    if ok:
+        assert load_config(path, paper_settings()).shutdown.timeout_s == timeout_s
+    else:
+        with pytest.raises(ConfigError, match="timeout_s"):
+            load_config(path, paper_settings())
+
+
+def test_runner_close_budget_is_twenty_seconds() -> None:
+    assert RUNNER_CLOSE_BUDGET_S == 20.0

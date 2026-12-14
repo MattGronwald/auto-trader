@@ -443,6 +443,7 @@ async def run_core(
             ledger,
             partial(journal_holdings, sessions),
             waiting_after_s=3 * snapshot_s,
+            manage_stall_s=MANAGE_STALL_S,
             disabled=disabled,
         )
         supervisor = Supervisor(

@@ -101,6 +101,7 @@ async def restart(h: Harness) -> Restarted:
         h.ledger,
         partial(journal_holdings, h.sessions),
         waiting_after_s=180,
+        manage_stall_s=30.0,
         clock=lambda: 0.0,  # ordering uses the tracker's counter, not this clock
     )
     return Restarted(h, runner, h.new_pm(), readiness)

@@ -4,7 +4,9 @@
 disabled (static: the broker can place orders, the backfill and `recover()` succeeded); (b) the
 engine's cash fault is clear, and the first clear observation records `T_b` (the proof that every
 order the journal knows of was settled and booked); (c) a Position Manager step that started
-after `T_b` reported every open position `evaluated` or `latched` (an empty report counts); (d)
+after `T_b` reported every open position `evaluated` or `latched` (an empty report counts), the
+latest finished step did not raise (a cancelled step counts as raised), and no step has been in
+flight longer than `manage_stall_s` (a shorter overrun does not block); (d)
 the one-sided holdings check passed after `T_b`. (b) comes first, then (c) and (d). "After" is
 decided by a private event counter that `T_b` and every step start draw from, never by the
 clock (a clock that does not move would make a step start equal `T_b`); the injected monotonic
@@ -56,6 +58,8 @@ HOLDINGS_RETRY_S = 10.0  # the holdings check re-reads at most this often after 
 
 _NO_STEP = "no position manager step since the cash check"
 _NOT_EVALUATED = "positions not evaluated"
+_STEP_FAILED = "position manager step failed"
+_STEP_HUNG = "position manager step hung"
 _SHORT = "holdings short"
 _NOT_COMPLETED = "holdings check not completed"
 _UNSETTLED = "unsettled order rows"
@@ -100,6 +104,7 @@ class AdmissionReadiness:
         journal: JournalHoldings,
         *,
         waiting_after_s: float,
+        manage_stall_s: float,
         disabled: Sequence[str] = (),
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -107,6 +112,7 @@ class AdmissionReadiness:
         self._ledger = ledger
         self._journal = journal
         self._waiting_after_s = waiting_after_s
+        self._manage_stall_s = manage_stall_s
         self._disabled = tuple(disabled)
         self._clock = clock
         self._created = clock()
@@ -114,6 +120,8 @@ class AdmissionReadiness:
         self._seq = 0
         self._t_b: int | None = None
         self._last: tuple[int, StepReport] | None = None
+        self._running: tuple[int, float] | None = None  # the step in flight: (seq, start time)
+        self._last_failed = False  # the latest finished step raised or was cancelled
         self._passed: tuple[int, int] | None = None  # the generation the holdings check passed on
         self._short: list[str] = []  # short symbols of the last completed comparison
         self._skipped = False  # the last holdings check was skipped on an unsettled guard
@@ -130,11 +138,24 @@ class AdmissionReadiness:
         return None if self._last is None else self._last[1]
 
     async def manage(self, step: Callable[[], Awaitable[StepReport]]) -> None:
-        """Run one Position Manager step and keep its report with its start; a raising step
-        re-raises and keeps the previous report."""
+        """Run one Position Manager step and keep its report with its start; a raising or
+        cancelled step re-raises, keeps the previous report and marks the latest step failed
+        until a later step completes."""
         started = self._next_seq()
-        report = await step()
-        self._last = (started, report)
+        self._running = (started, self._clock())
+        try:
+            report = await step()
+        except BaseException:
+            self._last_failed = True
+            raise
+        else:
+            self._last = (started, report)
+            self._last_failed = False
+        finally:
+            self._running = None
+
+    def _hung(self, now: float) -> bool:
+        return self._running is not None and now - self._running[1] > self._manage_stall_s
 
     def _reset(self) -> None:
         self._t_b = None
@@ -150,6 +171,8 @@ class AdmissionReadiness:
             and self._last is not None
             and self._last[0] > self._t_b
             and self._last[1].complete
+            and not self._last_failed
+            and not self._hung(self._clock())
         )
 
     def _read_failed(self, error: Exception) -> None:
@@ -263,6 +286,10 @@ class AdmissionReadiness:
                 unmet.append(_NO_STEP)
             elif not self._last[1].complete:
                 unmet.append(_NOT_EVALUATED)
+            if self._last_failed:
+                unmet.append(_STEP_FAILED)
+            if self._hung(now):
+                unmet.append(_STEP_HUNG)
             if self._passed is None:
                 if self._skipped:
                     unmet.append(_UNSETTLED)

@@ -16,8 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from autotrader.agents.stub import StubBuy, StubSkip
+from autotrader.core import cycle as cycle_module
 from autotrader.core.bus import CommitUncertain, EventBus
-from autotrader.core.config import StrategyProfile, parse_profile
+from autotrader.core.config import RUNNER_CLOSE_BUDGET_S, StrategyProfile, parse_profile
 from autotrader.core.cycle import CycleRunner, CycleSnapshot, CycleState, Decision, _Cursor
 from autotrader.core.kill import ControlGate, ControlStatus, write_kill_file
 from autotrader.core.scanner import CandidateSignal
@@ -1213,3 +1214,7 @@ async def test_recover_after_a_closed_runner_dropped_a_candidate_raises(
     await runner.on_candidate(candidate())
     with pytest.raises(RuntimeError, match="before admission"):
         await runner.recover()
+
+
+def test_runner_uses_the_config_close_budget() -> None:
+    assert cycle_module.CLOSE_BUDGET_S == RUNNER_CLOSE_BUDGET_S

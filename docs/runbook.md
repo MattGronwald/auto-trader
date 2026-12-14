@@ -140,6 +140,12 @@ exit. Check `mode` against `ALPACA_PAPER` in `.env`; nothing runs until they agr
 - **`no position manager step since the cash check`** (`unmet`): transient, clears on the next
   `positions.manage` step. If it persists, look for `positions.manage` stalls or
   `positions.step_failed`.
+- **`position manager step failed`** (`unmet`): the latest `positions.manage` step raised (or was
+  cancelled at shutdown); admission stays closed until a later step completes. Look for
+  `positions.step_failed` and the loop's error log.
+- **`position manager step hung`** (`unmet`): a step has been running longer than 30 s
+  (`MANAGE_STALL_S`); admission is closed while it runs and reopens when a step completes.
+  Look for `positions.manage` stall logs (a broker or journal call that does not return).
 - **`holdings short`** (`admission.holdings_short`, error: `symbol`, `journal_qty`, `dust`,
   `broker_qty`): the journal claims more than the broker holds. Investigate (a manual sale, a
   missed fill, a withdrawal) and correct the journal by hand; this includes a dust-only symbol

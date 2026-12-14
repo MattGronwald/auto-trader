@@ -105,6 +105,7 @@ class Rig:
             self.journal,
             waiting_after_s=waiting_after_s,
             disabled=disabled,
+            manage_stall_s=30.0,
             clock=self.clock,
         )
 
@@ -182,7 +183,7 @@ async def test_failing_step_reraises_and_keeps_the_previous_report(rig: Rig) -> 
     with pytest.raises(RuntimeError):
         await rig.tracker.manage(boom)
     assert rig.tracker.last_report == kept
-    assert await rig.tracker.ready() is True
+    assert await rig.tracker.ready() is False  # M1: the failure blocks until a step completes
 
 
 async def test_fault_set_again_resets_t_b(rig: Rig) -> None:
@@ -789,3 +790,114 @@ async def test_journal_holdings_combines_a_position_and_dust_on_one_symbol(
         s.add_all([_position(BTC, "1"), m.SymbolDust(symbol=BTC, qty=D("0.001"), updated_at=T0)])
         await s.commit()
     assert await journal_holdings(sessions) == {BTC: (D(1), D("0.001"))}
+
+
+async def _raise_step() -> StepReport:
+    raise RuntimeError("step failed")
+
+
+async def test_a_raising_step_keeps_admission_closed_until_a_later_step_completes(
+    rig: Rig,
+) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True  # a good report before the failure
+    with pytest.raises(RuntimeError):
+        await rig.tracker.manage(_raise_step)
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True
+
+
+async def test_a_cancelled_step_counts_as_raised(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    started = asyncio.Event()
+
+    async def hang() -> StepReport:
+        started.set()
+        await asyncio.Event().wait()
+        return StepReport()
+
+    task = asyncio.create_task(rig.tracker.manage(hang))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True
+
+
+async def test_waiting_log_names_a_failed_or_hung_step(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    with pytest.raises(RuntimeError):
+        await rig.tracker.manage(_raise_step)
+    rig.clock.advance(180)
+    with capture_logs() as logs:
+        assert await rig.tracker.ready() is False
+    (failed,) = events(logs, "cycle.admission_waiting")
+    assert "position manager step failed" in failed["unmet"]
+    await rig.manage()
+    release = asyncio.Event()
+
+    async def slow() -> StepReport:
+        await release.wait()
+        return StepReport()
+
+    task = asyncio.create_task(rig.tracker.manage(slow))
+    await asyncio.sleep(0)
+    rig.clock.advance(WAITING_REPEAT_S + 31)
+    with capture_logs() as logs:
+        assert await rig.tracker.ready() is False
+    (hung,) = events(logs, "cycle.admission_waiting")
+    assert "position manager step hung" in hung["unmet"]
+    assert hung["unmet"] != []
+    release.set()
+    await task
+
+
+async def test_a_step_in_flight_past_30_s_closes_admission(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    assert await rig.tracker.ready() is True
+    release = asyncio.Event()
+
+    async def slow() -> StepReport:
+        await release.wait()
+        return StepReport()
+
+    task = asyncio.create_task(rig.tracker.manage(slow))
+    await asyncio.sleep(0)
+    rig.clock.advance(30.0)
+    assert await rig.tracker.ready() is True  # at the bound, not past it
+    rig.clock.advance(0.001)
+    assert await rig.tracker.ready() is False
+    release.set()
+    await task
+    assert await rig.tracker.ready() is True
+
+
+async def test_continuous_1_2_s_steps_still_open_admission(rig: Rig) -> None:
+    rig.risk.cash_fault = None
+    assert await rig.tracker.ready() is False
+    await rig.manage()
+    gate = asyncio.Event()
+
+    async def step() -> StepReport:
+        await gate.wait()
+        return StepReport()
+
+    for _ in range(5):
+        gate.clear()
+        task = asyncio.create_task(rig.tracker.manage(step))
+        await asyncio.sleep(0)
+        rig.clock.advance(1.2)
+        assert await rig.tracker.ready() is True  # a step in flight under the bound
+        gate.set()
+        await task
