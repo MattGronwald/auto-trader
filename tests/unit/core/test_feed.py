@@ -1812,3 +1812,304 @@ async def test_publish_retry_backoff_does_not_hold_the_bus_lock(
     unit = await asyncio.wait_for(sbus.publish_tx(build, verify), timeout=1)
     assert isinstance(unit, FeedConnected)
     assert await event_types(sessions) == ["FeedConnected"]
+
+
+# --- write failures (spec 3.1, second half) -------------------------------------------
+
+ETH = "ETH/USD"
+PAIR = (BTC, ETH)
+TFS = ("5m", "15m")
+
+
+class Writes:
+    """Patches `repo.upsert_bars`: a single-bar write for which `fail(bar)` holds raises,
+    at most `times` times (None: every time). Swap `fail` to change the outcome later."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, fail: Callable[[Bar], bool], times: int | None = None
+    ) -> None:
+        self.fail = fail
+        self.times = times
+        self.failed: list[Bar] = []
+        real = repo.upsert_bars
+
+        async def upsert(
+            session: AsyncSession, bars: Sequence[Bar], *, overwrite: bool = True
+        ) -> None:
+            if (
+                len(bars) == 1
+                and self.fail(bars[0])
+                and (self.times is None or len(self.failed) < self.times)
+            ):
+                self.failed.append(bars[0])
+                raise ConnectionError("db down")
+            await real(session, bars, overwrite=overwrite)
+
+        monkeypatch.setattr(repo, "upsert_bars", upsert)
+
+
+def bars_of(received: list[DomainEvent], symbol: str) -> list[str]:
+    return [label(e) for e in received if isinstance(e, BarClosed) and e.symbol == symbol]
+
+
+async def stored_closes(
+    sessions: async_sessionmaker[AsyncSession], symbol: str
+) -> dict[int, float]:
+    """Minute (after T0) -> close of the 1m rows in the DB."""
+    async with sessions() as s:
+        rows = await repo.get_bars(s, symbol, "1m", since=T0)
+    return {int((b.ts - T0) / M): b.close for b in rows}
+
+
+def logged(logs: list[MutableMapping[str, Any]], event: str) -> list[tuple[object, ...]]:
+    return [(e["log_level"], e["symbol"], e["ts"]) for e in logs if e["event"] == event]
+
+
+async def test_failed_on_bar_write_is_written_and_announced_by_the_finalise_tick(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes = Writes(monkeypatch, lambda b: b.symbol == BTC and b.ts == T0, times=1)
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource([bar(0, symbol=s) for s in PAIR]), sessions, sbus, clock, PAIR, TFS)
+    with capture_logs() as logs:
+        for s in PAIR:
+            await feed.on_bar(bar(0, symbol=s))  # BTC's write fails: no exception
+    await settle(feed, sbus)
+
+    assert writes.failed == [bar(0)]
+    assert logged(logs, "feed.bar_write_failed") == [("warning", BTC, T0.isoformat())]
+    assert bars_of(received, BTC) == []  # not announced while unpersisted
+    assert bars_of(received, ETH) == ["BarClosed ETH/USD 1m 0"]
+    assert await stored_closes(sessions, BTC) == {}
+
+    clock.now = T0 + 5 * M + GRACE
+    await feed.tick()
+    await settle(feed, sbus)
+
+    assert await stored_closes(sessions, BTC) == {0: 100.0}
+    assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0", "BarClosed BTC/USD 5m 0"]
+    assert bars_of(received, ETH) == ["BarClosed ETH/USD 1m 0", "BarClosed ETH/USD 5m 0"]
+
+
+async def test_failed_write_mid_merge_announces_the_minutes_accepted_before_it(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The stream sent minute 0; REST adds 1-4 and the write of BTC minute 3 fails. Today the
+    # failure raised out of the tick: minutes 1-2 sat in `_pending` unannounced for good.
+    Writes(monkeypatch, lambda b: b.symbol == BTC and b.ts == T0 + 3 * M, times=1)
+    rest = [bar(i, symbol=s) for i in range(5) for s in PAIR]
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource(rest), sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(0, symbol=s))
+    await feed.tick()  # connected, nothing due
+
+    clock.now = T0 + 5 * M + GRACE
+    await feed.tick()
+    await settle(feed, sbus)
+
+    for s in PAIR:
+        assert bars_of(received, s) == [f"BarClosed {s} 1m {i}" for i in range(5)] + [
+            f"BarClosed {s} 5m 0"
+        ]
+        assert [b.ts for b in feed.history(s, "1m")] == [T0 + i * M for i in range(5)]
+    assert sorted(await stored_closes(sessions, BTC)) == [0, 1, 2, 4]
+    assert sorted(await stored_closes(sessions, ETH)) == [0, 1, 2, 3, 4]
+
+
+async def test_minute_still_unpersisted_at_close_is_logged_kept_and_announced_before_its_aggregates(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes = Writes(monkeypatch, lambda b: b.symbol == BTC and b.ts == T0 + 4 * M)  # always
+    rest = [bar(i, symbol=s) for i in (0, 4) for s in PAIR]
+    clock = Clock(T0 + 4 * M + 30 * S)
+    feed = make_feed(FakeSource(rest), sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(4, symbol=s))
+
+    clock.now = T0 + 5 * M + GRACE
+    with capture_logs() as logs:
+        await feed.tick()
+    await settle(feed, sbus)
+
+    assert len(writes.failed) == 2  # on_bar, then the finalise tick's retry
+    assert logged(logs, "feed.bar_unpersisted") == [("error", BTC, (T0 + 4 * M).isoformat())]
+    assert [b.ts for b in feed.history(BTC, "1m")] == [T0, T0 + 4 * M]  # kept in history
+    assert feed.history(BTC, "5m")[-1].close == 100
+    assert bars_of(received, BTC) == [
+        "BarClosed BTC/USD 1m 0",
+        "BarClosed BTC/USD 1m 4",
+        "BarClosed BTC/USD 5m 0",
+    ]
+    assert await stored_closes(sessions, BTC) == {0: 100.0}
+    assert feed._unpersisted[BTC] == set() and feed._unannounced[BTC] == set()
+
+
+async def test_unpersisted_minutes_are_retried_even_when_the_verify_fetch_fails(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Writes(monkeypatch, lambda b: b.symbol == BTC and b.ts == T0, times=1)
+    source = FakeSource([bar(0, symbol=s) for s in PAIR])
+    clock = Clock(T0 + M)
+    feed = make_feed(source, sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(0, symbol=s))
+
+    source.fail_history = True
+    clock.now = T0 + 5 * M + GRACE
+    await feed.tick()
+
+    assert source.history_calls  # the verify fetch ran and failed
+    assert feed.history(BTC, "5m") == []  # still retrying the window
+    assert await stored_closes(sessions, BTC) == {0: 100.0}  # but the write was retried
+
+    source.fail_history = False
+    clock.now += S
+    await feed.tick()
+    await settle(feed, sbus)
+    assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0", "BarClosed BTC/USD 5m 0"]
+
+
+async def test_failed_rest_correction_write_is_logged_at_close_and_not_announced_twice(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes = Writes(monkeypatch, lambda b: b.symbol == BTC and b.close == 200)
+    source = FakeSource([bar(0, 200), bar(0, symbol=ETH)])  # REST corrects BTC to 200
+    clock = Clock(T0 + M)
+    feed = make_feed(source, sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(0, 100, symbol=s))  # persisted and announced
+    await settle(feed, sbus)
+
+    clock.now = T0 + 5 * M + GRACE
+    with capture_logs() as logs:
+        await feed.tick()
+    await settle(feed, sbus)
+
+    assert len(writes.failed) == 1  # no second attempt: the same tick closed the window
+    assert logged(logs, "feed.bar_unpersisted") == [("error", BTC, T0.isoformat())]
+    assert [b.close for b in feed.history(BTC, "1m")] == [200]  # history holds the correction
+    assert await stored_closes(sessions, BTC) == {0: 100.0}  # the DB keeps the stream value
+    assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0", "BarClosed BTC/USD 5m 0"]
+    assert feed._unpersisted[BTC] == set()
+
+
+async def test_failed_stream_correction_write_is_retried_by_step_0(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes = Writes(monkeypatch, lambda b: b.symbol == BTC and b.close == 150, times=1)
+    source = FakeSource([bar(0, 150), bar(0, symbol=ETH)])  # REST agrees with the re-send
+    clock = Clock(T0 + M)
+    feed = make_feed(source, sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(0, 100, symbol=s))
+    await feed.on_bar(bar(0, 150))  # re-sent with other values; its write fails
+    await settle(feed, sbus)
+    assert len(writes.failed) == 1
+    assert await stored_closes(sessions, BTC) == {0: 100.0}
+
+    clock.now = T0 + 5 * M + GRACE
+    with capture_logs() as logs:
+        await feed.tick()
+    await settle(feed, sbus)
+
+    assert await stored_closes(sessions, BTC) == {0: 150.0}  # step 0 wrote the re-sent values
+    assert logged(logs, "feed.bar_unpersisted") == []
+    assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0", "BarClosed BTC/USD 5m 0"]
+
+
+@pytest.mark.parametrize("retry", ["succeeds", "fails"])
+async def test_unpersisted_minute_of_a_later_window_stays_unannounced_through_an_earlier_close(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    monkeypatch: pytest.MonkeyPatch,
+    retry: str,
+) -> None:
+    five = T0 + 5 * M
+    writes = Writes(monkeypatch, lambda b: b.symbol == BTC and b.ts == five)
+    rest = [bar(i, symbol=s) for i in (0, 5) for s in PAIR]
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource(rest), sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(0, symbol=s))
+    await feed.tick()  # connected, nothing due
+
+    # The tick that closes the window ending at minute 5 is late: minute 5 is already pending.
+    clock.now = T0 + 6 * M + 10 * S
+    for s in PAIR:
+        await feed.on_bar(bar(5, symbol=s))  # BTC's write fails
+    clock.now = T0 + 6 * M + 30 * S
+    await feed.tick()  # closes [0, 5); the step 0 retry of BTC minute 5 fails too
+    await settle(feed, sbus)
+
+    assert len(writes.failed) == 2
+    assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0", "BarClosed BTC/USD 5m 0"]
+    assert bars_of(received, ETH) == [
+        "BarClosed ETH/USD 1m 0",
+        "BarClosed ETH/USD 1m 5",
+        "BarClosed ETH/USD 5m 0",
+    ]
+    assert five in feed._unannounced[BTC] and five in feed._unpersisted[BTC]
+
+    if retry == "succeeds":
+        writes.fail = lambda b: False
+    clock.now = T0 + 10 * M + GRACE
+    with capture_logs() as logs:
+        await feed.tick()  # closes [5, 10)
+    await settle(feed, sbus)
+
+    assert bars_of(received, BTC) == [
+        "BarClosed BTC/USD 1m 0",
+        "BarClosed BTC/USD 5m 0",
+        "BarClosed BTC/USD 1m 5",
+        "BarClosed BTC/USD 5m 5",
+    ]
+    if retry == "succeeds":
+        assert logged(logs, "feed.bar_unpersisted") == []
+        assert sorted(await stored_closes(sessions, BTC)) == [0, 5]
+    else:
+        assert logged(logs, "feed.bar_unpersisted") == [("error", BTC, five.isoformat())]
+        assert sorted(await stored_closes(sessions, BTC)) == [0]
+    assert feed._unannounced[BTC] == set() and feed._unpersisted[BTC] == set()
+
+
+async def test_finalise_skips_a_minute_already_in_history_and_logs_it(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+) -> None:
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource([bar(0, symbol=s) for s in PAIR]), sessions, sbus, clock, PAIR, TFS)
+    for s in PAIR:
+        await feed.on_bar(bar(0, symbol=s))
+    feed._history[(BTC, "1m")].append(bar(0))  # by hand: in history and still pending
+
+    clock.now = T0 + 5 * M + GRACE
+    with capture_logs() as logs:
+        await feed.tick()
+    await settle(feed, sbus)
+
+    assert [b.ts for b in feed.history(BTC, "1m")] == [T0]  # not appended twice
+    assert feed.history(BTC, "5m") == []  # nor added to the resampler again
+    assert [b.ts for b in feed.history(ETH, "5m")] == [T0]
+    assert logged(logs, "feed.finalise_duplicate_skipped") == [("error", BTC, T0.isoformat())]
+    assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0"]

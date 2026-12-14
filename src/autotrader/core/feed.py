@@ -20,18 +20,30 @@ restart, as before: the backfill rebuilds history but announces nothing.
 **Verify before finalising.** Alpaca's crypto feed is sparse (minutes without any bar
 are normal), so a missing minute in the stream can't be told apart from a minute
 without trades. Stream bars are therefore only *pending*: persisted and announced as 1m
-right away, but not resampled. When a window of the smallest higher timeframe is due
-(its end + `grace` has passed), one REST fetch for all symbols covers it. REST is
+right away (announced once persisted, see below), but not resampled. When a window of
+the smallest higher timeframe is due (its end + `grace` has passed), one REST fetch for
+all symbols covers it. REST is
 authoritative for valid bars: it adds minutes the stream missed and replaces minutes the
 stream sent differently (persisted, logged as `feed.bar_corrected`, not re-announced).
 Accepted (valid) bars from either source update price age, and stale symbols are marked
 fresh *before* the recovered bars and aggregates are announced, so subscribers see the
-final state. The window is then fed to the resampler in order.
+final state. The window is then fed to the resampler in order, skipping (and logging
+`feed.finalise_duplicate_skipped`) a minute the 1m history already holds. Everything
+after the merge runs without an await: the whole batch is queued, and history, resampler
+and the finalised watermark advance together, before any of it can be published.
 Higher timeframes are built from these verified minutes, so they are complete too.
 If REST keeps failing, the window is closed from stream data after `unverified_after`
 and logged as `feed.unverified_close`. While disconnected nothing is finalised (no flat
 bars made up while blind). A lock serialises stream input and finalising, so nothing
 slips in while a REST request is in flight.
+
+**A failed bar write never raises** (spec 3.1). The minute stays pending (and is resampled
+when its window closes) and is logged `feed.bar_write_failed`; a 1m `BarClosed` is queued
+only once its minute is persisted. Each finalise tick first retries the failed writes
+(before the REST fetch, so a failing fetch does not skip them); the next `on_bar` for the
+symbol or finalise tick then announces it. A minute still unpersisted when its window
+closes is logged `feed.bar_unpersisted`, kept in history (the scanner reads history) and
+announced then, ahead of the window's aggregates; its DB row stays missing or stale.
 
 **Health is split (D11).** Feed health is the websocket connection; before the first
 connection the feed is starting up (no event). Per symbol, price age is the time since
@@ -222,6 +234,10 @@ class MarketFeed:
         }
         self._lock = asyncio.Lock()
         self._pending: dict[str, dict[datetime, Bar]] = {s: {} for s in symbols}
+        # Pending minutes whose latest version's DB write has not succeeded (retried by the
+        # next finalise tick), and minutes accepted but not yet queued as `BarClosed`.
+        self._unpersisted: dict[str, set[datetime]] = {s: set() for s in symbols}
+        self._unannounced: dict[str, set[datetime]] = {s: set() for s in symbols}
         # Traded bars that arrived after their window was finalised, for a minute the
         # finalised 1m history does not hold; latest version per minute. Risk pricing
         # only (`last_trade`), never history or aggregates, so signals stay unchanged.
@@ -365,12 +381,11 @@ class MarketFeed:
                 log.warning("feed.late_bar", symbol=bar.symbol, ts=bar.ts.isoformat())
                 await self._on_late_bar(bar)
             else:
-                new = await self._accept(bar, announce=False)
+                await self._accept(bar)
                 # Freshness before the announcement, as in finalising: subscribers must
                 # never see a fresh bar while the symbol still reads as stale.
                 self._mark_fresh(bar.symbol)
-                if new:
-                    self._announce(bar)
+                self._announce_persisted(bar.symbol)
                 return
         self._mark_fresh(bar.symbol)
 
@@ -496,6 +511,11 @@ class MarketFeed:
         if due_end <= self._finalized_until:
             return
         async with self._lock:
+            # 0. Retry failed bar writes first, so a failing verify fetch (the early
+            #    return below) does not also skip them.
+            for symbol in self._symbols:
+                for ts in sorted(self._unpersisted[symbol]):
+                    await self._persist(self._pending[symbol][ts])
             start = self._finalized_until
             try:
                 verified = await self._source.history(self._symbols, start, due_end)
@@ -511,24 +531,39 @@ class MarketFeed:
             #    stream missed and corrects minutes the stream delivered differently.
             #    Persisted and price age updated, but nothing announced yet. An invalid
             #    REST bar is dropped: the stream's version (if any) stays.
-            recovered: list[Bar] = []
             for b in verified:
                 if not _valid_bar(b, source="rest"):
                     continue
                 old = self._pending[b.symbol].get(b.ts)
                 if old is not None and old != b:
                     log.info("feed.bar_corrected", symbol=b.symbol, ts=b.ts.isoformat())
-                if old != b and await self._accept(b, announce=False):
-                    recovered.append(b)
+                if old != b:
+                    await self._accept(b)
+            # Steps 2-5 never await: the whole batch is decided and queued before any
+            # publish can run, and history, resampler and `_finalized_until` advance together.
             # 2. Freshness first, so subscribers of the bars below see the final state.
             for symbol in self._symbols:
                 self._mark_fresh(symbol)
-            # 3. Announce recovered minutes, then the verified aggregates.
-            for b in recovered:
-                self._announce(b)
+            # 3. A closing minute whose write still fails is logged and kept in history (the
+            #    scanner reads history), announced or not (a failed REST correction of an
+            #    announced minute is not in `_unannounced`). Then announce the persisted
+            #    unannounced minutes; a later window's minute still failing to write stays
+            #    unannounced until a retry succeeds or its own window closes.
+            for symbol in self._symbols:
+                for ts in sorted(t for t in self._unpersisted[symbol] if t < due_end):
+                    self._unpersisted[symbol].discard(ts)
+                    log.error("feed.bar_unpersisted", symbol=symbol, ts=ts.isoformat())
+                self._announce_persisted(symbol)
+            # 4. History and the verified aggregates. A minute the 1m history already holds
+            #    is skipped (should never happen: it would be counted twice).
             for symbol in self._symbols:
                 for ts in sorted(t for t in self._pending[symbol] if t < due_end):
                     b = self._pending[symbol].pop(ts)
+                    if self._finalised(symbol, ts):
+                        log.error(
+                            "feed.finalise_duplicate_skipped", symbol=symbol, ts=ts.isoformat()
+                        )
+                        continue
                     self._append(b)
                     for higher in self._resampler.add(b):
                         self._append(higher)
@@ -536,6 +571,7 @@ class MarketFeed:
             for higher in self._resampler.close_until(due_end + self._grace):
                 self._append(higher)
                 self._announce(higher)
+            # 5. The window is final.
             self._finalized_until = due_end
             for symbol in self._symbols:
                 self._prune_late(symbol)
@@ -563,12 +599,9 @@ class MarketFeed:
             async with self._sessions() as session:
                 await repo.upsert_bars(session, [bar], overwrite=False)
             return
-        for b in reversed(history):
-            if b.ts <= bar.ts:
-                if b.ts == bar.ts:
-                    log.info("feed.late_bar_ignored", symbol=bar.symbol, ts=bar.ts.isoformat())
-                    return
-                break
+        if self._finalised(bar.symbol, bar.ts):
+            log.info("feed.late_bar_ignored", symbol=bar.symbol, ts=bar.ts.isoformat())
+            return
         async with self._sessions() as session:
             await repo.upsert_bars(session, [bar])
         late = self._late.setdefault(bar.symbol, {})
@@ -594,20 +627,46 @@ class MarketFeed:
 
     # --- internals -------------------------------------------------------------------
 
-    async def _accept(self, bar: Bar, *, announce: bool = True) -> bool:
+    async def _accept(self, bar: Bar) -> bool:
         """New, duplicate or corrected bar for an unfinalised window: keep the latest
-        version, persist it, update price age. Returns whether the minute is new; it is
-        announced (if `announce`) only the first time."""
+        version, persist it, update price age. Returns whether the minute is new; a new
+        minute joins `_unannounced` (the caller queues it once persisted). A failed write
+        never raises: the minute joins `_unpersisted`."""
         new = bar.ts not in self._pending[bar.symbol]
         self._pending[bar.symbol][bar.ts] = bar
         self._observe(bar.symbol, bar.ts + ONE_MINUTE)
-        async with self._sessions() as session:
-            await repo.upsert_bars(session, [bar])
         if new:
             self._density[bar.symbol] += 1
-            if announce:
-                self._announce(bar)
+            self._unannounced[bar.symbol].add(bar.ts)
+        await self._persist(bar)
         return new
+
+    async def _persist(self, bar: Bar) -> None:
+        """Write `bar`; on failure keep its minute in `_unpersisted` and log a warning."""
+        try:
+            async with self._sessions() as session:
+                await repo.upsert_bars(session, [bar])
+        except Exception as e:
+            self._unpersisted[bar.symbol].add(bar.ts)
+            log.warning(
+                "feed.bar_write_failed", symbol=bar.symbol, ts=bar.ts.isoformat(), error=repr(e)
+            )
+            return
+        self._unpersisted[bar.symbol].discard(bar.ts)
+
+    def _announce_persisted(self, symbol: str) -> None:
+        """Queue `symbol`'s unannounced minutes that are persisted, in minute order."""
+        ready = self._unannounced[symbol] - self._unpersisted[symbol]
+        for ts in sorted(ready):
+            self._announce(self._pending[symbol][ts])
+        self._unannounced[symbol] -= ready
+
+    def _finalised(self, symbol: str, ts: datetime) -> bool:
+        """Whether the 1m history holds minute `ts`."""
+        for b in reversed(self._history.get((symbol, "1m"), ())):
+            if b.ts <= ts:
+                return b.ts == ts
+        return False
 
     def _append(self, bar: Bar) -> None:
         self._history.setdefault((bar.symbol, bar.timeframe), deque()).append(bar)
