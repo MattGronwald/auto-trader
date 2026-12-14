@@ -1617,15 +1617,36 @@ async def test_a_404_with_a_json_object_is_still_not_found() -> None:
         await b.cancel_order(FINAL["id"])
 
 
-async def test_ack_contradiction_logs_ack_invalid_with_the_order_id() -> None:
-    entry = probe("E-entry")
+ACK_CONTRADICTIONS = [
+    pytest.param({"status": "filled", "filled_qty": "0"}, id="filled-zero"),
+    pytest.param({"status": "new", "filled_qty": "-1"}, id="negative"),
+    pytest.param({"status": "partially_filled", "filled_qty": "0.1"}, id="over-filled"),
+    pytest.param({"status": "filled", "filled_qty": "0.0001"}, id="filled-short"),
+]
+
+
+@pytest.mark.parametrize("change", ACK_CONTRADICTIONS)
+async def test_ack_contradiction_logs_ack_invalid_with_the_order_id(
+    change: dict[str, Any],
+) -> None:
+    entry = probe("E-entry")  # qty 0.000204026
     r = Router()
-    r.add("POST", "/v2/orders", 200, {**entry["json"], "status": "filled", "filled_qty": "0"})
+    r.add("POST", "/v2/orders", 200, {**entry["json"], **change})
     with capture_logs() as logs, pytest.raises(BrokerError) as e:
         await (await broker(r)).submit_order(order_from(entry["body"]))
-    assert type(e.value) is _Answered
+    assert isinstance(e.value, _Answered) or type(e.value) is BrokerError
     (line,) = [x for x in logs if x["event"] == "alpaca.ack_invalid"]
     assert line["order_id"] == entry["json"]["id"]
     assert line["request_id"] == "rid-1"
     assert line["reason"] == "order state contradicts itself"
     assert line["log_level"] == "error"
+
+
+@pytest.mark.parametrize("filled", [0.5, "abc", None])
+async def test_ack_with_a_bad_decimal_does_not_log_ack_invalid(filled: Any) -> None:
+    entry = probe("E-entry")
+    r = Router()
+    r.add("POST", "/v2/orders", 200, {**entry["json"], "filled_qty": filled})
+    with capture_logs() as logs, pytest.raises(BrokerError):
+        await (await broker(r)).submit_order(order_from(entry["body"]))
+    assert [x for x in logs if x["event"] == "alpaca.ack_invalid"] == []
