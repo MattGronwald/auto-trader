@@ -427,7 +427,7 @@ def test_not_submitted_of_an_incident_that_proves_the_order_exists_is_refused(
     assert rig.rows() == [] and rig.order(row).status != "not_submitted"
 
 
-def fills_missing_row(rig: Rig, oid: str) -> int:
+def fills_missing_row(rig: Rig, oid: str, incident: str = "fills_missing") -> int:
     row = rig.insert(cid=None, status="canceled", broker_order_id=oid)
 
     async def mark(s: Any) -> None:
@@ -435,7 +435,7 @@ def fills_missing_row(rig: Rig, oid: str) -> int:
             await session.execute(
                 update(m.Order)
                 .where(m.Order.id == row)
-                .values(side="sell", incident="fills_missing", incident_at=tr.NOW)
+                .values(side="sell", incident=incident, incident_at=tr.NOW)
             )
             await session.commit()
 
@@ -455,10 +455,11 @@ def canceled_with_fill(cls: type[SimBroker] = SimBroker) -> SimBroker:
     return sim
 
 
+@pytest.mark.parametrize("incident", ["fills_missing", "unreadable_order"])
 def test_fills_missing_reads_the_status_and_closes_the_broker(
-    rig: Rig, capsys: pytest.CaptureFixture[str]
+    rig: Rig, capsys: pytest.CaptureFixture[str], incident: str
 ) -> None:
-    row = fills_missing_row(rig, "B-1")
+    row = fills_missing_row(rig, "B-1", incident)
     sim = canceled_with_fill(ClosingSim)
 
     code = rig.run("fills_missing", row, broker=connect_to(sim), yes=True)

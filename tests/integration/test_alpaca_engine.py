@@ -162,8 +162,10 @@ async def test_a_filled_status_with_no_fill_leaves_the_row_unsettled(
     sessions: async_sessionmaker[AsyncSession], gate: ControlGate
 ) -> None:
     # Codex P2-2 (PR #43): `filled` with `filled_qty` "0" contradicts itself; the read fails
-    # (`BrokerError`, not `UnknownOrderStatus`), so the ledger books nothing and the row stays
-    # open, instead of settling a filled order with no fill.
+    # (`MalformedResponse`, WP 1.6d-1 spec 4.1), so the ledger books nothing and the row stays
+    # open, instead of settling a filled order with no fill. The row is now a type (b)
+    # candidate bound to `unreadable_order`: its clock starts and the resolver looks it up (no
+    # route here, so the lookup fails).
     final = {**probe("E-final")["json"], "filled_qty": "0"}
     oid = final["id"]
     cid = entry_client_id(await tr.jid_of(sessions), 1)
@@ -186,10 +188,12 @@ async def test_a_filled_status_with_no_fill_leaves_the_row_unsettled(
         synced = await engine.sync_orders()
         assert row in synced.failed and not synced.complete
         assert [u for u in synced.updates if u.order_row_id == row] == []
+        assert [(x.order_row_id, x.action) for x in synced.resolutions] == [(row, "start_clock")]
+        assert engine._unreadable == {row}
         await ledger.apply_all(synced)
         stored = await tr.order(sessions, row)
         assert (stored.status, stored.settled_at, stored.incident) == ("new", None, None)
-        assert router.unrouted == []
+        assert router.unrouted == ["GET /v2/orders:by_client_order_id"]
     finally:
         await broker.aclose()
 
@@ -199,7 +203,8 @@ async def test_a_filled_status_short_of_its_qty_leaves_a_partly_booked_row_unset
 ) -> None:
     # Codex round 3 (PR #43): qty 0.01 with 0.005 already booked. A `filled` read reporting
     # 0.005 asked for no executions (nothing beyond the booked qty) and settled the row, so
-    # later passes could never book the rest. The read now fails and the row stays open.
+    # later passes could never book the rest. The read now fails (`MalformedResponse`) and the
+    # row stays open, a type (b) candidate like the one above.
     final = {**probe("E-final")["json"], "qty": "0.01", "filled_qty": "0.005"}
     oid = final["id"]
     cid = entry_client_id(await tr.jid_of(sessions), 1)
@@ -225,11 +230,13 @@ async def test_a_filled_status_short_of_its_qty_leaves_a_partly_booked_row_unset
         engine = te.make_engine_(broker, sessions, gate, clock=clock, ledger=ledger)
         synced = await engine.sync_orders()
         assert row in synced.failed and not synced.complete
+        assert [(x.order_row_id, x.action) for x in synced.resolutions] == [(row, "start_clock")]
+        assert engine._unreadable == {row}
         await ledger.apply_all(synced)
         stored = await tr.order(sessions, row)
         assert (stored.status, stored.settled_at) == ("partially_filled", None)
         assert stored.filled_qty == D("0.005")
-        assert router.unrouted == []
+        assert router.unrouted == ["GET /v2/orders:by_client_order_id"]
     finally:
         await broker.aclose()
 

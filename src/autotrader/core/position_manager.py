@@ -648,9 +648,10 @@ class PositionManager:
 
     def _alert_unsettled(self, key: Key, sells: Sequence[Order], now: datetime) -> None:
         # An incident row (WP 1.5d-2) is unresolved whatever its broker id, so it is never
-        # reported as in flight: most reasons wait for the operator, and a `fills_missing` row
-        # (WP 1.6b spec 6.1) waits for fills that may never show up; the sync loop books and
-        # clears it if they do.
+        # reported as in flight: most reasons wait for the operator, and a self-clearing one
+        # (`fills_missing`, WP 1.6b spec 6.1; `unreadable_order`, WP 1.6d-1 spec 4.1) waits for
+        # a readable order and fills that may never show up; the sync loop books and clears it
+        # if they do.
         unresolved = [
             r.id
             for r in sells

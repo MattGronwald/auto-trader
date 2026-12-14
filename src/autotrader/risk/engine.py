@@ -26,14 +26,16 @@ resolves, after the same read step and under the same budget; `check()` only rea
 are (a) rows without a broker id that are not locally final (`rejected` / `not_submitted`) and
 not in flight, which in practice means `pending`/`unknown` (no other status is written without a
 broker id; the ledger's type (a) writes require it), and (b) rows whose `get_order` raised
-`OrderNotFound` or `UnknownOrderStatus` (clock `resolve_since`, persisted at the first miss and
-kept until a successful read). A row is looked up by its own journal-namespaced client id: a match
+`OrderNotFound` or `UnknownOrderStatus`, or whose direct read (`get_order` or `order_fills`)
+raised `MalformedResponse` (clock `resolve_since`, persisted at the first miss and kept until a
+successful read). A row is looked up by its own journal-namespaced client id: a match
 links a type (a) row; a row without ownership proof or with a mismatching hit becomes an
 incident at once; otherwise the row becomes an incident once `order_resolution_timeout_s` has
 passed since `submitted_at` (a) or `resolve_since` (b). A lookup the budget did not reach is
 "not looked up", never a zero match. Incident rows are never read by the read step and never
-resolved; they hold their symbol until an operator repairs them, except an open
-`fills_missing` row (below), which the sync loop alone re-reads and which clears itself;
+resolved; they hold their symbol until an operator repairs them, except an open self-clearing
+row (`SELF_CLEARING_INCIDENTS`: `fills_missing` and `unreadable_order`, below), which the sync
+loop alone re-reads and which clears itself;
 `risk.order_incident_open` reminds every 60 s. The resolver never marks a row `not_submitted`
 (D20.2): a zero match is no proof that an order cannot exist.
 
@@ -54,18 +56,19 @@ without an update, so it holds its symbol and stays an open row. A shortfall wit
 ahead of it is read every pass (a booking that raises keeps failing `check()`), so a row stops
 being held on the pass after the earlier row settles or gets an update.
 `check()` sees such a row only as an unsettled row: before the bound it reads it like any other,
-and it never reads an open `fills_missing` row (plan call 14), which blocks only its own
+and it never reads an open self-clearing row (plan call 14), which blocks only its own
 symbol. The sync loop re-reads an
 open one at most every `FILLS_MISSING_REREAD_S` (30 s, per process: after a restart the first
 pass reads it), after every other row and after the resolver, with what is left of its budget;
 a row the spent budget did not reach stays due, and one without a broker id goes to `failed`
-with no broker call. Its failures go to `failed` only (never a type (b) candidate, never
-`_status_unknown`), its update to the ledger, which books its fills and, when they settle the
-row, clears the incident. A row flagged by `repair fills-missing` (`fills_override`, spec 6.2)
-is read the same way, except that a failing executions read (error or timeout) does not fail
-it: `risk.override_fills_unread`, and the status alone goes to the ledger, which settles the
-row with one synthetic fill priced from the status's `avg_fill_price`. Its failing status
-read still fails it.
+with no broker call. Its failures (`OrderNotFound`, `UnknownOrderStatus` and
+`MalformedResponse` included) go to `failed` only (never a type (b) candidate, never
+`_status_unknown` or `_unreadable`), its update to the ledger, which books its fills and, when
+they settle the row, clears the incident; an update of an open row is never a shortfall. A row
+flagged by `repair fills-missing` (`fills_override`, spec 6.2) is read the same way, except that
+a failing executions read (error or timeout) does not fail it: `risk.override_fills_unread`,
+and the status alone goes to the ledger, which settles the row with one synthetic fill priced
+from the status's `avg_fill_price`. Its failing status read still fails it.
 
 Unknown status (spec 3.4): a status read or lookup that meets an unmapped broker status
 (`UnknownOrderStatus`) means the order exists in a state we cannot book. A row whose direct read
@@ -78,7 +81,26 @@ failed read); while remembered, every inconclusive outcome at the bound (`lookup
 forgets the evidence. A type (a) row (no broker id, e.g. the submit ack carried the unmapped
 status) is remembered from its first lookup that meets the status, so a later failed lookup
 cannot downgrade it to `lookup_failed` (Fable review I1, 2026-11-23). `repair not-submitted`
-refuses an `unknown_status` row.
+refuses an `unknown_status` row. A direct read whose status decodes clears the marker at once,
+even if its executions read then fails; a malformed status read does not (no status decoded).
+
+Unreadable order (WP 1.6d-1 spec 4.1): a `MalformedResponse` from a linked row's `get_order` or
+`order_fills` (the broker answered about this order and the answer cannot be used) makes it a
+type (b) candidate and puts it in `_unreadable`, which follows the latest direct read: a
+successful read, `OrderNotFound` or `UnknownOrderStatus` removes it, and it is pruned like
+`_status_unknown`. At the bound, after `unknown_status`, a row in `_unreadable` becomes the
+incident `unreadable_order` (type (b) clock guard in the ledger; the row may still be `new`).
+A malformed client-id lookup is `lookup_failed`, never `unreadable_order`, and an asset rules
+failure never makes a row a candidate. The incident books, is re-read and clears itself like
+`fills_missing` (above): a readable re-read of a still-open order books its fills and keeps the
+incident until the row settles, and a final status whose fills fall short stays
+`unreadable_order` (no second reason is written). `repair fills-missing` accepts a final sell
+row with it; `repair link` and `repair not-submitted` refuse it. A restart inside the window
+forgets `_unreadable` (the persisted clock keeps the bound).
+
+Every read failure in the read step and the re-read logs `risk.order_sync_failed`
+(`_log_sync_failure`): with its traceback the first time a row fails with an exception type,
+then at most once per 60 s per row without one.
 
 Daily-loss baseline (D19, spec 2026-11-09 3): the equity of the latest snapshot observed in
 the `2 x snapshot_interval_s` before the trading-day start; without one, entries are rejected
@@ -134,10 +156,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from autotrader.broker.base import (
     Account,
     Broker,
+    BrokerError,
     BrokerOrder,
     BrokerOrderView,
     DustRemainder,
     Fill,
+    MalformedResponse,
     Mode,
     OrderAck,
     OrderMethodsUnavailable,
@@ -155,7 +179,13 @@ from autotrader.core.types import Bar, Quote
 from autotrader.journal import repo
 from autotrader.journal.models import Order
 from autotrader.risk.checks import check_entry, check_exit, market_age_faults
-from autotrader.risk.resolve import IncidentReason, exit_client_id, mismatches, owns
+from autotrader.risk.resolve import (
+    SELF_CLEARING_INCIDENTS,
+    IncidentReason,
+    exit_client_id,
+    mismatches,
+    owns,
+)
 from autotrader.risk.types import (
     FINAL,
     CancelResult,
@@ -183,15 +213,19 @@ _LOCAL_FINAL = ("not_submitted", "rejected")
 _INCIDENT_REMINDER_S = 60.0
 # How often `risk.fills_pending` repeats per row (the incident reminder's period).
 _FILLS_PENDING_S = 60.0
-# How often the sync loop re-reads an open `fills_missing` row (WP 1.6b spec 6.1).
+# How often the sync loop re-reads an open self-clearing incident row (`fills_missing`,
+# `unreadable_order`; WP 1.6b spec 6.1, WP 1.6d-1 spec 4.1) and a held past-bound shortfall.
 FILLS_MISSING_REREAD_S = 30.0
+# How often `risk.order_sync_failed` repeats per row for an exception type it already logged
+# (WP 1.6d-1 spec 4.1); a new type is logged at once, with its traceback.
+_SYNC_FAILED_LOG_S = 60.0
 
 
 @dataclass
 class _Read:
     """The read step of one sync pass: the ledger's `SyncResult` parts plus the resolver's
     candidates, in row order (`b` = `get_order` raised `OrderNotFound` or
-    `UnknownOrderStatus`)."""
+    `UnknownOrderStatus`, or the direct read raised `MalformedResponse`)."""
 
     updates: list[OrderUpdate] = field(default_factory=list)
     failed: list[int] = field(default_factory=list)
@@ -200,8 +234,8 @@ class _Read:
     incidents: dict[int, str] = field(default_factory=dict)  # unsettled rows already marked
     # Final rows whose fills read short of the status (spec 6.1); `_resolve` decides them.
     shortfalls: list[Order] = field(default_factory=list)
-    # Open `fills_missing` rows due for a re-read: only `sync_orders` reads them, last
-    # (plan call 14); `check()` ignores them.
+    # Open self-clearing incident rows (`SELF_CLEARING_INCIDENTS`) due for a re-read: only
+    # `sync_orders` reads them, last (plan call 14); `check()` ignores them.
     due_incidents: list[Order] = field(default_factory=list)
 
     def result(self) -> SyncResult:
@@ -334,13 +368,22 @@ class RiskEngine:
         # r2, r3; Fable I1): kept until a direct read succeeds, a lookup links the row, or it
         # leaves resolution. Per process, like _last_outcome.
         self._status_unknown: set[int] = set()
+        # Rows whose latest direct read (`get_order` or `order_fills`) raised
+        # `MalformedResponse` (WP 1.6d-1 spec 4.1): a successful read, `OrderNotFound` or
+        # `UnknownOrderStatus` removes the row; pruned like _status_unknown. Per process.
+        self._unreadable: set[int] = set()
+        # `risk.order_sync_failed` rate limit (spec 4.1, plan call 8): the exception types
+        # already logged per row and the monotonic time of each row's last line; pruned to
+        # unsettled rows.
+        self._sync_failed_types: dict[int, set[type[BaseException]]] = {}
+        self._sync_failed_logged_at: dict[int, float] = {}
         self._incident_logged_at: float | None = None  # monotonic time of the last reminder
         # Monotonic time of the last `risk.fills_pending` per row; pruned to unsettled rows.
         self._fills_pending_logged: dict[int, float] = {}
-        # Monotonic time of the last read attempt of each open `fills_missing` row and each
-        # past-bound shortfall (the 30 s cadence, spec 6.1); pruned to unsettled rows that are
-        # open `fills_missing` or carry no incident. Per process: after a restart the first
-        # pass reads the row.
+        # Monotonic time of the last read attempt of each open self-clearing incident row and
+        # each past-bound shortfall (the 30 s cadence, spec 6.1); pruned to unsettled rows
+        # that are open self-clearing incidents or carry no incident. Per process: after a
+        # restart the first pass reads the row.
         self._fills_missing_read_at: dict[int, float] = {}
 
     async def _journal_id(self) -> str | None:
@@ -611,15 +654,17 @@ class RiskEngine:
         """Per-order failures (incl. `OrderNotFound` and a spent budget) are collected,
         never raised: the caller decides, and `check()` then fails closed. No incident row is
         read here: each lands in `read.incidents` (its symbol stays held), and an open
-        `fills_missing` row whose last read attempt is 30 s old (or unrecorded) is also due
-        (`read.due_incidents`), which only `sync_orders` reads, last. A held past-bound
+        self-clearing incident row (`SELF_CLEARING_INCIDENTS`) whose last read attempt is 30 s
+        old (or unrecorded) is also due (`read.due_incidents`), which only `sync_orders` reads,
+        last. A held past-bound
         shortfall (stamped, not final in the journal, behind an earlier row on its symbol that
         this pass already leaves held) is read, in both paths, only once its stamp is 30 s
         old, and stamped again only by a successful read (a failed one stays due); a skipped
         read is no update, so the ledger holds its symbol. Any other stamped row is read every
         pass: one final in the journal gets its incident on the next one (plan call 13), one
         whose booking raised keeps failing `check()`. A successful read of a row with a type
-        (b) clock clears exactly the clock it observed."""
+        (b) clock clears exactly the clock it observed. A `MalformedResponse` from `get_order`
+        or `order_fills` is a type (b) candidate remembered in `_unreadable` (spec 4.1)."""
         now = self._clock()
         async with self._sessions() as session:
             rows = await repo.unsettled_orders(session)
@@ -627,9 +672,16 @@ class RiskEngine:
         self._fills_pending_logged = {
             k: v for k, v in self._fills_pending_logged.items() if k in unsettled
         }
-        open_missing = {row.id for row in rows if row.incident == "fills_missing"}
-        # Only open `fills_missing` rows and past-bound shortfalls (no incident) are stamped.
-        kept = open_missing | {row.id for row in rows if row.incident is None}
+        self._sync_failed_types = {
+            k: v for k, v in self._sync_failed_types.items() if k in unsettled
+        }
+        self._sync_failed_logged_at = {
+            k: v for k, v in self._sync_failed_logged_at.items() if k in unsettled
+        }
+        self_clearing = {row.id for row in rows if row.incident in SELF_CLEARING_INCIDENTS}
+        # Only open self-clearing incident rows and past-bound shortfalls (no incident) are
+        # stamped.
+        kept = self_clearing | {row.id for row in rows if row.incident is None}
         self._fills_missing_read_at = {
             k: v for k, v in self._fills_missing_read_at.items() if k in kept
         }
@@ -648,7 +700,7 @@ class RiskEngine:
                 ahead.add(sym)
                 read.incidents[row.id] = row.incident
                 last = self._fills_missing_read_at.get(row.id)
-                if row.id in open_missing and (
+                if row.id in self_clearing and (
                     last is None or self._monotonic() - last >= FILLS_MISSING_REREAD_S
                 ):
                     read.due_incidents.append(row)
@@ -672,27 +724,35 @@ class RiskEngine:
                     read.candidates.append((row, "a"))
                 continue
             try:
-                update = await self._read_order(row, broker_id, min_qty, deadline)
-            except OrderNotFound:  # the broker no longer knows the id: type (b)
-                log.exception("risk.order_sync_failed", order_row=row.id)
+                update = await self._read_order(row, broker_id, min_qty, deadline, track=True)
+            except OrderNotFound as e:  # the broker no longer knows the id: type (b)
+                self._log_sync_failure(row.id, e)
+                self._unreadable.discard(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
                 self._status_unknown.add(row.id)
+                self._unreadable.discard(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
-            except Exception:  # the order is known, the read failed: not resolution
-                log.exception("risk.order_sync_failed", order_row=row.id)
+            except MalformedResponse as e:  # answered, unusable: bounded path, type (b)
+                self._log_sync_failure(row.id, e)
+                self._unreadable.add(row.id)
+                ahead.add(sym)
+                read.failed.append(row.id)
+                read.candidates.append((row, "b"))
+            except Exception as e:  # the order is known, the read failed: not resolution
+                self._log_sync_failure(row.id, e)
                 ahead.add(sym)
                 read.failed.append(row.id)
             else:
                 read.updates.append(update)
                 if held:  # recorded on success only: a failed read stays due
                     self._fills_missing_read_at[row.id] = self._monotonic()
-                self._status_unknown.discard(row.id)  # readable again: the evidence is gone
+                self._unreadable.discard(row.id)  # readable again: the evidence is gone
                 if update.status in FINAL and update.filled_qty > row.filled_qty:
                     await self._check_shortfall(row, update, read)
                 if row.resolve_since is not None:
@@ -737,6 +797,7 @@ class RiskEngine:
         self._last_outcome = {k: v for k, v in self._last_outcome.items() if k in live}
         # a generic read failure is not a candidate but still inside its window (Codex r3)
         self._status_unknown &= live | set(read.failed)
+        self._unreadable &= live | set(read.failed)
         resolutions = read.resolutions
         incidents = dict(read.incidents)
         failed = read.failed
@@ -807,12 +868,14 @@ class RiskEngine:
     async def _reread_incidents(
         self, due: list[Order], result: SyncResult, deadline: float
     ) -> SyncResult:
-        """Read the due open `fills_missing` rows with what is left of the sync loop's budget,
+        """Read the due open self-clearing incident rows (`fills_missing`, `unreadable_order`)
+        with what is left of the sync loop's budget,
         after every other row and the resolver's lookups (plan call 14), in row order. A row
         the spent budget did not reach goes to `failed` unrecorded, so it stays due; a read
         that started is recorded first, so one that hangs waits 30 s. A failure (any
-        exception, `OrderNotFound` and `UnknownOrderStatus` included) goes to `failed` only:
-        never a type (b) candidate, never `_status_unknown`; so does a row without a broker
+        exception, `OrderNotFound`, `UnknownOrderStatus` and `MalformedResponse` included) goes
+        to `failed` only: never a type (b) candidate, never `_status_unknown` or `_unreadable`
+        (the read is untracked); so does a row without a broker
         id, unread and unrecorded. An update is never a shortfall: the open incident already
         reports the row."""
         updates = list(result.updates)
@@ -820,23 +883,43 @@ class RiskEngine:
         min_qty: dict[str, Decimal] = {}
         for row in due:
             if self._monotonic() >= deadline:
-                log.error("risk.order_sync_failed", order_row=row.id, error="budget spent")
+                self._log_sync_failure(row.id, TimeoutError("budget spent"))
                 failed.append(row.id)
                 continue
             broker_id = row.broker_order_id
-            if broker_id is None:  # fail closed: `fills_missing` is raised on read rows only
-                log.error("risk.order_sync_failed", order_row=row.id, error="no broker order id")
+            if broker_id is None:  # fail closed: both kinds are raised on linked rows only
+                self._log_sync_failure(row.id, LookupError("no broker order id"))
                 failed.append(row.id)
                 continue
             self._fills_missing_read_at[row.id] = self._monotonic()
             try:
                 update = await self._read_order(row, broker_id, min_qty, deadline)
-            except Exception:
-                log.exception("risk.order_sync_failed", order_row=row.id)
+            except Exception as e:
+                self._log_sync_failure(row.id, e)
                 failed.append(row.id)
             else:
                 updates.append(update)
         return result.model_copy(update={"updates": tuple(updates), "failed": tuple(failed)})
+
+    def _log_sync_failure(self, row_id: int, error: BaseException) -> None:
+        """`risk.order_sync_failed` (spec 4.1, plan call 8): with its traceback the first time
+        the row fails with this exception type, then a line without one at most every
+        `_SYNC_FAILED_LOG_S` per row."""
+        now = self._monotonic()
+        seen = self._sync_failed_types.setdefault(row_id, set())
+        first = type(error) not in seen
+        if not first and now - self._sync_failed_logged_at[row_id] < _SYNC_FAILED_LOG_S:
+            return
+        seen.add(type(error))
+        self._sync_failed_logged_at[row_id] = now
+        fields: dict[str, object] = {
+            "order_row": row_id,
+            "error": str(error) or type(error).__name__,
+            "error_type": type(error).__name__,
+        }
+        if first:
+            fields["exc_info"] = error
+        log.error("risk.order_sync_failed", **fields)
 
     async def _decide(
         self,
@@ -851,7 +934,9 @@ class RiskEngine:
         """One candidate: appends a link, or returns the incident reason (None = wait).
         A direct read or a lookup (either kind of row, type (a) included) that met an
         unmapped status is remembered in `_status_unknown`; read at the bound, after this
-        pass's lookup, it makes any inconclusive outcome `unknown_status`."""
+        pass's lookup, it makes any inconclusive outcome `unknown_status`. Otherwise a row in
+        `_unreadable` (its latest direct read was malformed) becomes `unreadable_order`; a
+        malformed lookup is only `lookup_failed` (spec 4.1)."""
         cid = row.client_order_id
         if cid is None or not owns(cid, jid):
             return "no_ownership_proof"
@@ -904,6 +989,8 @@ class RiskEngine:
             # only no_ownership_proof and client_id_mismatch (both returned before this check) win
             if row.id in self._status_unknown:  # read after this pass's lookup (Fable I1)
                 return "unknown_status"
+            if row.id in self._unreadable:  # the latest direct read was malformed (4.1)
+                return "unreadable_order"
             return outcome or self._last_outcome.get(row.id, "lookup_failed")
         expected = (
             row.submitted_at + timedelta(seconds=self._io_timeout) + self._visibility_allowance
@@ -927,7 +1014,13 @@ class RiskEngine:
         )
 
     async def _read_order(
-        self, row: Order, broker_id: str, min_qty: dict[str, Decimal], deadline: float
+        self,
+        row: Order,
+        broker_id: str,
+        min_qty: dict[str, Decimal],
+        deadline: float,
+        *,
+        track: bool = False,
     ) -> OrderUpdate:
         """Status, the asset rules (once per symbol and pass), then (only if more filled
         than booked) executions: two reads, so the executions may be ahead of the status
@@ -936,11 +1029,19 @@ class RiskEngine:
         or timeout, does not: the operator authorised booking from the status, so it logs
         `risk.override_fills_unread` and passes the status with no fills (the ledger books
         the synthetic fill from `avg_fill_price`). The rules are read first so such a row
-        never lacks them."""
+        never lacks them. With `track` (only `_read`), a decoded status clears the row's
+        unmapped-status evidence at once, even if the executions read then fails (spec 4.1:
+        evidence follows the read stage). An asset rules failure is never `MalformedResponse`
+        here: it says nothing about this order, so it never makes the row a candidate."""
         status = await self._within(deadline, partial(self._broker.get_order, broker_id))
+        if track:
+            self._status_unknown.discard(row.id)
         symbol = row.symbol or ""
         if symbol not in min_qty:
-            rules = await self._within(deadline, partial(self._broker.asset_rules, symbol))
+            try:
+                rules = await self._within(deadline, partial(self._broker.asset_rules, symbol))
+            except MalformedResponse as e:
+                raise BrokerError(str(e)) from e
             min_qty[symbol] = rules.min_qty
         fills: list[Fill] = []
         if status.filled_qty > row.filled_qty:

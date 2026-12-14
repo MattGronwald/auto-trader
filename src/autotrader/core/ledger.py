@@ -56,16 +56,19 @@ only while the row still has the decision's broker id and a final status; a cloc
 moves an existing clock, and a clear only erases the clock it observed. A write that matched
 no row writes nothing and publishes nothing.
 
-Booking never touches an incident row other than `fills_missing`: `_book` checks `incident`
-inside its own transaction and defers, so an update read before the incident committed books
-nothing and the row keeps holding back its symbol's later rows until an operator repair
-clears it (D20.10). A `fills_missing` row (WP 1.6b spec 6.1) is booked: its update (read by
-the sync loop at most every 30 s) books whatever fills it brings, and the unit that settles
-the row also clears `incident` and `incident_at` (`OrderIncidentCleared`), so it books and
-clears itself. Until then it holds its symbol on every pass, also on one where its own update
-booked or settled it (`apply_all`, plan call 7).
+Booking never touches an incident row other than a self-clearing one
+(`SELF_CLEARING_INCIDENTS`: `fills_missing`, WP 1.6b spec 6.1, and `unreadable_order`, WP 1.6d-1
+spec 4.1): `_book` checks `incident` inside its own transaction and defers, so an update read
+before the incident committed books nothing and the row keeps holding back its symbol's later
+rows until an operator repair clears it (D20.10). A self-clearing row is booked: its update
+(read by the sync loop at most every 30 s) books whatever fills it brings, and the unit that
+settles the row also clears `incident` and `incident_at` (`OrderIncidentCleared`), so it books
+and clears itself. Until then it holds its symbol on every pass, also on one where its own
+update booked or settled it (`apply_all`, plan call 7). An `unreadable_order` incident is
+written under the type (b) guard (it carries the clock its decision observed; its row may still
+be `new`), not under the `fills_missing` one.
 
-A `fills_missing` sell row an operator flagged (`repair fills-missing` sets
+A sell row with a self-clearing incident an operator flagged (`repair fills-missing` sets
 `orders.fills_override`, WP 1.6b spec 6.2) whose final update reports more filled qty than is
 booked gets one synthetic fill for the shortfall, `override:<broker order id>`, priced from
 the update's `avg_fill_price` so the row's fills reach its notional, at the row's
@@ -98,6 +101,7 @@ from autotrader.journal import repo
 from autotrader.journal.models import ControlState, Order, Position, RiskDecision, SymbolDust
 from autotrader.journal.models import Event as EventRow
 from autotrader.journal.models import Fill as FillRow
+from autotrader.risk.resolve import SELF_CLEARING_INCIDENTS
 from autotrader.risk.types import FINAL, OrderResolution, OrderUpdate, SyncResult
 
 log = structlog.get_logger(__name__)
@@ -189,8 +193,9 @@ class OrderIncident(LedgerEvent):
 
 
 class OrderIncidentCleared(LedgerEvent):
-    """A `fills_missing` row settled once its fills showed up (WP 1.6b spec 6.1): the unit
-    that settled it cleared its incident."""
+    """A self-clearing incident row (`fills_missing`, `unreadable_order`) settled once its
+    fills showed up (WP 1.6b spec 6.1, WP 1.6d-1 spec 4.1): the unit that settled it cleared
+    its incident."""
 
     order_row_id: int
     reason: str
@@ -482,7 +487,7 @@ class Ledger:
         without an update (failed lookup, or pending/unknown with no broker id), and an
         update that was deferred or anomalous, hold back the later rows of its symbol, so a
         catch-up never books an exit before its entry. A row that was an open incident when
-        the pass read it (a `fills_missing` row is booked) holds its symbol whatever its
+        the pass read it (a self-clearing one is booked) holds its symbol whatever its
         outcome, also when its update settled it (plan call 7): the later rows book on the
         next pass.
 
@@ -712,11 +717,11 @@ class Ledger:
         if order is None:
             raise LookupError(f"no order row {u.order_row_id}")
         unit.cycle_id = order.cycle_id
-        if order.incident not in (None, "fills_missing"):
+        if order.incident is not None and order.incident not in SELF_CLEARING_INCIDENTS:
             # Read inside the booking transaction: an update read before the incident
             # committed (check() and the sync loop overlap) must not book it. Only an
             # operator repair clears it (D20.10); deferring holds the symbol's later rows.
-            # A `fills_missing` row books, and the unit that settles it clears it (spec 6.1).
+            # A self-clearing row books, and the unit that settles it clears it (spec 6.1).
             raise _Deferred(f"order row {order.id} is an open incident ({order.incident})")
         fills = _dedupe(u.fills)
         for fill in fills:
@@ -822,7 +827,7 @@ class Ledger:
                 unit.external = await self._external_sale(session, order, now)
             if unit.external is not None:
                 extra.append(unit.external)
-            if order.incident is not None:  # fills_missing: its fills arrived (spec 6.1)
+            if order.incident is not None:  # self-clearing: its fills arrived (spec 6.1)
                 unit.cleared = OrderIncidentCleared(
                     ts=now,
                     cycle_id=order.cycle_id,
