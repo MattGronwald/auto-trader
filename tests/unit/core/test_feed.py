@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import io
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -11,11 +12,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from autotrader.core.bus import EventBus
+from autotrader.core.bus import DomainEvent, EventBus
 from autotrader.core.feed import (
     BACKFILL_DEADLINE_S,
+    DELIVERY_STALL_S,
     HISTORY_DEADLINE_S,
     LATE_MINUTES_CAP,
+    PUBLISH_LOG_EVERY_S,
+    PUBLISH_RETRY_S,
     BarClosed,
     FeedConnected,
     FeedDisconnected,
@@ -127,10 +131,22 @@ async def sessions(db_url: str) -> AsyncIterator[async_sessionmaker[AsyncSession
     await engine.dispose()
 
 
+# Delivery workers `make_feed` started; the bus fixtures cancel them before closing the bus.
+_WORKERS: list["asyncio.Task[None]"] = []
+
+
+async def stop_workers() -> None:
+    for task in _WORKERS:
+        task.cancel()
+    await asyncio.gather(*_WORKERS, return_exceptions=True)
+    _WORKERS.clear()
+
+
 @pytest.fixture
 async def bus(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[EventBus]:
     b = EventBus(sessions)
     yield b
+    await stop_workers()
     await b.close()
 
 
@@ -151,17 +167,23 @@ def make_feed(
     bus: EventBus,
     clock: Clock,
     symbols: Sequence[str] = (BTC,),
+    timeframes: Sequence[str] = ("5m", "1h"),
+    publish_retry_s: float = 0.01,
 ) -> MarketFeed:
-    return MarketFeed(
+    """A feed with its delivery worker running (cancelled by the bus fixture)."""
+    feed = MarketFeed(
         source,
         sessions,
         bus,
         symbols=list(symbols),
-        timeframes=["5m", "1h"],
+        timeframes=list(timeframes),
         stale_alert_s=60,
         lookback=10,
         clock=clock,
+        publish_retry_s=publish_retry_s,
     )
+    _WORKERS.append(asyncio.create_task(feed.deliver()))
+    return feed
 
 
 async def event_types(sessions: async_sessionmaker[AsyncSession]) -> list[str]:
@@ -232,6 +254,7 @@ async def test_backfill_persists_and_warms_history_without_events(
     feed = make_feed(source, sessions, bus, clock)
 
     await feed.backfill()
+    await feed.delivered()
     await bus.drain()
 
     assert await bar_count(sessions) == 30
@@ -268,6 +291,7 @@ async def test_backfilled_current_window_is_finalised_later(
 
     clock.now = T0 + 35 * M + GRACE
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     assert [(e.timeframe, e.bar_ts) for e in announced] == [("5m", T0 + 30 * M)]
@@ -298,6 +322,7 @@ async def test_live_bar_is_persisted_and_announced_once(
 
     await feed.on_bar(bar(0))
     await feed.on_bar(bar(0))  # duplicate (backfill overlap / reconnect)
+    await feed.delivered()
     await bus.drain()
 
     assert await bar_count(sessions) == 1
@@ -317,6 +342,7 @@ async def test_window_is_finalised_only_after_grace_and_verification(
     assert feed.history(BTC, "5m") == []  # still within grace
     clock.now += S
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     assert source.history_calls[-1][1:] == (T0, T0 + 5 * M)  # one REST check for the window
@@ -336,6 +362,7 @@ async def test_bar_missed_by_the_stream_is_in_the_aggregate(
 
     clock.now = T0 + 5 * M + GRACE
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     (five,) = feed.history(BTC, "5m")
@@ -363,6 +390,7 @@ async def test_live_bar_before_the_reconnect_tick_keeps_the_gap(
     await feed.on_bar(bar(5, 105))  # the stream is back before the next tick
     clock.now = T0 + 5 * M + GRACE
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     (five,) = feed.history(BTC, "5m")
@@ -464,6 +492,7 @@ async def test_not_yet_connected_at_startup_is_not_an_outage(
     await feed.tick()
     source.is_connected = True
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     types = await event_types(sessions)
@@ -650,6 +679,7 @@ async def test_symbol_goes_stale_once_and_recovers(
     assert feed.is_stale(BTC)
 
     await feed.on_bar(bar(2))
+    await feed.delivered()
     await bus.drain()
 
     assert not feed.is_stale(BTC)
@@ -677,6 +707,7 @@ async def test_rest_refresh_prevents_false_stale_on_a_quiet_market(
     await feed.tick()
 
     assert not feed.is_stale(BTC)
+    await feed.delivered()
     assert "SymbolStale" not in await event_types(sessions)
 
 
@@ -757,6 +788,7 @@ async def test_rest_corrections_replace_pending_stream_values(
 
     clock.now = T0 + 5 * M + GRACE
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     (five,) = feed.history(BTC, "5m")
@@ -784,6 +816,7 @@ async def test_recovered_bar_refreshes_price_age(
 
     clock.now = T0 + 5 * M + GRACE  # minute-4 bar ended 20 s ago (< 60 s)
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     assert not feed.is_stale(BTC)
@@ -811,11 +844,13 @@ async def test_subscribers_see_fresh_state_when_recovered_bars_arrive(
     clock.now = T0 + 2 * M + 2 * S
     await feed.tick()
     assert feed.is_stale(BTC) and feed.is_stale(eth)
+    await feed.delivered()
     await bus.drain()
     seen.clear()
 
     clock.now = T0 + 5 * M + GRACE
     await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     assert {(s, tf) for s, tf, _ in seen} >= {(BTC, "5m"), (eth, "5m"), (BTC, "1m"), (eth, "1m")}
@@ -845,10 +880,12 @@ async def test_subscribers_see_fresh_state_for_a_live_bar_ending_a_stale_spell(
     clock.now = T0 + 2 * M + 2 * S
     await feed.tick()
     assert feed.is_stale(BTC)
+    await feed.delivered()  # bar 0's event goes out before the subscription
     bus.subscribe(BarClosed, on_closed)
 
     clock.now = T0 + 3 * M + 2 * S
     await feed.on_bar(bar(2))
+    await feed.delivered()
     await bus.drain()
 
     assert seen == [False]
@@ -921,6 +958,7 @@ async def test_invalid_stream_bar_is_dropped_and_does_not_refresh(
 
     with capture_logs() as logs:
         await feed.on_bar(bad(1, change))
+    await feed.delivered()
     await bus.drain()
 
     assert rejections(logs) == [("stream", reason)]
@@ -981,6 +1019,7 @@ async def test_invalid_rest_bar_is_not_recovered(
     clock.now = T0 + 5 * M + GRACE
     with capture_logs() as logs:
         await feed.tick()
+    await feed.delivered()
     await bus.drain()
 
     assert rejections(logs) == [("rest", "high < low")]
@@ -1369,3 +1408,407 @@ async def test_late_minutes_are_capped_per_symbol(
         await feed.on_bar(vbar(minute, 1000 + minute, 1))
     assert feed.late_minutes(BTC) == LATE_MINUTES_CAP
     assert feed.last_trade(BTC) == (999.0, T0)
+
+
+# --- event queue and delivery worker (WP 1.6d-1 spec 3.1) ---------------------------
+
+
+class ScriptedBus(EventBus):
+    """The real bus. Publish attempt n (1-based) waits while `hold[n]` is unset, then fails
+    under the bus lock (as a failed event write does) if n is in `fail`."""
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        super().__init__(sessions)
+        self.attempts: list[str] = []
+        self.attempt_times: list[float] = []
+        self.fail: set[int] = set()
+        self.hold: dict[int, asyncio.Event] = {}
+        self.holding = asyncio.Event()
+
+    async def publish(self, event: DomainEvent) -> None:
+        self.attempts.append(type(event).__name__)
+        self.attempt_times.append(asyncio.get_running_loop().time())
+        n = len(self.attempts)
+        release = self.hold.get(n)
+        if release is not None:
+            self.holding.set()
+            await release.wait()
+        if n in self.fail:
+            async with self._lock:
+                raise ConnectionError("journal down")
+        await super().publish(event)
+
+
+@pytest.fixture
+async def sbus(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[ScriptedBus]:
+    b = ScriptedBus(sessions)
+    yield b
+    await stop_workers()
+    await b.close()
+
+
+@pytest.fixture
+async def received(sbus: ScriptedBus) -> list[DomainEvent]:
+    events: list[DomainEvent] = []
+
+    async def on_event(e: DomainEvent) -> None:
+        events.append(e)
+
+    sbus.subscribe(DomainEvent, on_event)
+    return events
+
+
+def label(e: DomainEvent) -> str:
+    """`BarClosed BTC/USD 5m 0` (minutes after T0), `SymbolStale ETH/USD`, `FeedConnected`."""
+    if isinstance(e, BarClosed):
+        return f"BarClosed {e.symbol} {e.timeframe} {int((e.bar_ts - T0) / M)}"
+    symbol = getattr(e, "symbol", None)
+    return type(e).__name__ if symbol is None else f"{type(e).__name__} {symbol}"
+
+
+async def settle(feed: MarketFeed, bus: EventBus) -> None:
+    await feed.delivered()
+    await bus.drain()
+
+
+async def until(predicate: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+async def make_stale(feed: MarketFeed, clock: Clock) -> None:
+    """BTC: bar 0 at 12:01, then 62 s without input: the tick marks it stale."""
+    await feed.on_bar(bar(0))
+    clock.now = T0 + M + 62 * S
+    await feed.tick()
+    assert feed.is_stale(BTC)
+
+
+def test_delivery_constants_are_the_spec_values() -> None:
+    assert (PUBLISH_RETRY_S, PUBLISH_LOG_EVERY_S, DELIVERY_STALL_S) == (1.0, 60.0, 30.0)
+    assert inspect.signature(MarketFeed).parameters["publish_retry_s"].default == PUBLISH_RETRY_S
+
+
+async def test_events_go_through_the_queue_in_decision_order(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource(), sessions, sbus, clock)
+    await make_stale(feed, clock)
+
+    await feed.on_bar(bar(2))
+    await settle(feed, sbus)
+
+    assert [label(e) for e in received] == [
+        "BarClosed BTC/USD 1m 0",
+        "FeedConnected",
+        "SymbolStale BTC/USD",
+        "SymbolFresh BTC/USD",  # freshness first, then the bar that ended the stale spell
+        "BarClosed BTC/USD 1m 2",
+    ]
+
+
+async def test_failed_on_bar_publish_is_delivered_on_the_next_drain(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    sbus.fail = {1}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + M), publish_retry_s=0.05)
+
+    await feed.on_bar(bar(0))
+    await settle(feed, sbus)
+
+    assert [label(e) for e in received] == ["BarClosed BTC/USD 1m 0"]
+    assert sbus.attempts == ["BarClosed", "BarClosed"]
+    assert sbus.attempt_times[1] - sbus.attempt_times[0] >= 0.05  # the back-off
+    assert await event_types(sessions) == ["BarClosed"]
+
+
+async def test_failed_symbol_fresh_keeps_its_place_ahead_of_bars(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource(), sessions, sbus, clock)
+    await make_stale(feed, clock)
+    await settle(feed, sbus)
+    sbus.fail = {len(sbus.attempts) + 1}
+
+    await feed.on_bar(bar(2))
+    await settle(feed, sbus)
+
+    assert sbus.attempts[-3:] == ["SymbolFresh", "SymbolFresh", "BarClosed"]
+    assert [label(e) for e in received][-2:] == ["SymbolFresh BTC/USD", "BarClosed BTC/USD 1m 2"]
+
+
+async def test_enqueue_while_publishing_keeps_order_and_publishes_nothing_twice(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + 3 * M))
+
+    await feed.on_bar(bar(0))
+    await sbus.holding.wait()
+    await feed.on_bar(bar(1))
+    await feed.on_bar(bar(2))
+    release.set()
+    await settle(feed, sbus)
+
+    assert [label(e) for e in received] == [f"BarClosed BTC/USD 1m {i}" for i in range(3)]
+    assert sbus.attempts == ["BarClosed"] * 3
+    assert await event_types(sessions) == ["BarClosed"] * 3
+
+
+async def test_held_publish_does_not_block_quotes_or_the_tick(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    eth = "ETH/USD"
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource([bar(0)]), sessions, sbus, clock, symbols=(BTC, eth))
+    await feed.on_bar(bar(0))
+    await sbus.holding.wait()  # the worker is inside publish() with the 1m bar
+
+    clock.now = T0 + 5 * M + GRACE
+    quote = Quote(symbol=BTC, ts=clock.now, bid=99.0, ask=99.1)
+    await asyncio.wait_for(feed.on_quote(quote), timeout=1)
+    assert feed.quote(BTC) == quote
+    await asyncio.wait_for(feed.tick(), timeout=1)
+    assert [b.ts for b in feed.history(BTC, "5m")] == [T0]  # finalised
+    assert feed.is_stale(eth) and not feed.is_stale(BTC)
+    assert received == []  # nothing delivered yet
+
+    release.set()
+    await settle(feed, sbus)
+    assert [label(e) for e in received] == [
+        "BarClosed BTC/USD 1m 0",
+        "FeedConnected",
+        "BarClosed BTC/USD 5m 0",
+        "SymbolStale ETH/USD",
+    ]
+
+
+async def test_reconnect_while_a_publish_is_held_does_not_delay_the_tick(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    source = FakeSource()
+    feed = make_feed(source, sessions, sbus, Clock(T0))
+    await feed.tick()  # connected: its FeedConnected is held
+    await sbus.holding.wait()
+
+    source.is_connected = False
+    await asyncio.wait_for(feed.tick(), timeout=1)
+    source.is_connected = True
+    await asyncio.wait_for(feed.tick(), timeout=1)
+    release.set()
+    await settle(feed, sbus)
+
+    assert [label(e) for e in received if type(e).__name__.startswith("Feed")] == [
+        "FeedConnected",
+        "FeedDisconnected",
+        "FeedConnected",
+    ]
+
+
+@pytest.mark.parametrize("failing", ["first", "middle"])
+async def test_failed_publish_in_the_finalise_batch_keeps_history_and_events_exact(
+    sessions: async_sessionmaker[AsyncSession],
+    sbus: ScriptedBus,
+    received: list[DomainEvent],
+    failing: str,
+) -> None:
+    # PLAN §4: two symbols close the same window. The stream sent minutes 0-1, REST adds 2-4:
+    # the batch is 6 recovered 1m bars, then 2 5m bars.
+    eth = "ETH/USD"
+    symbols = (BTC, eth)
+    rest = [bar(i, symbol=s) for i in range(15) for s in symbols]
+    clock = Clock(T0 + 2 * M)
+    feed = make_feed(FakeSource(rest), sessions, sbus, clock, symbols, ("5m", "15m"))
+    for i in range(2):
+        for s in symbols:
+            await feed.on_bar(bar(i, symbol=s))
+    await feed.tick()  # connected, nothing due
+    await settle(feed, sbus)
+    first = len(sbus.attempts) + 1
+    sbus.fail = {first if failing == "first" else first + 3}
+
+    clock.now = T0 + 5 * M + GRACE
+    await feed.tick()
+    await settle(feed, sbus)
+
+    assert len(sbus.attempts) == first + 8  # 8 events, one retried
+    for s in symbols:
+        assert [b.ts for b in feed.history(s, "1m")] == [T0 + i * M for i in range(5)]
+        assert [b.ts for b in feed.history(s, "5m")] == [T0]
+        bars = [label(e) for e in received if isinstance(e, BarClosed) and e.symbol == s]
+        assert bars == [f"BarClosed {s} 1m {i}" for i in range(5)] + [f"BarClosed {s} 5m 0"]
+    # The still open 15m bucket holds every minute once: closing it sums 15 minutes.
+    for end in (10, 15):
+        clock.now = T0 + end * M + GRACE
+        await feed.tick()
+    for s in symbols:
+        (fifteen,) = feed.history(s, "15m")
+        assert (fifteen.ts, fifteen.volume) == (T0, 15.0)
+
+
+async def test_publish_failed_logs_at_most_once_per_60_s_then_recovered(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    release = asyncio.Event()
+    sbus.fail = {1, 2, 3, 4}
+    sbus.hold = {3: release}
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource(), sessions, sbus, clock)
+    with capture_logs() as logs:
+        await feed.on_bar(bar(0))
+        await sbus.holding.wait()  # attempts 1 and 2 failed within the same minute
+        clock.now += timedelta(seconds=PUBLISH_LOG_EVERY_S)
+        release.set()  # attempt 3 fails 60 s later, attempt 4 right after it
+        await settle(feed, sbus)
+
+    failed = [e for e in logs if e["event"] == "feed.publish_failed"]
+    assert len(failed) == 2
+    assert all(
+        (e["log_level"], e["event_type"], e["symbol"], e["queue_len"])
+        == ("warning", "BarClosed", BTC, 1)
+        for e in failed
+    )
+    recovered = [e for e in logs if e["event"] == "feed.publish_recovered"]
+    assert len(recovered) == 1
+    assert [e["event"] for e in logs].index("feed.publish_recovered") > logs.index(failed[-1])
+    assert len(sbus.attempts) == 5 and [label(e) for e in received] == ["BarClosed BTC/USD 1m 0"]
+
+
+async def test_hung_publish_raises_delivery_stalled_and_exits_keep_working(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus
+) -> None:
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    clock = Clock(T0 + M)
+    feed = make_feed(FakeSource(), sessions, sbus, clock)
+    await feed.on_bar(bar(0))
+    await sbus.holding.wait()
+
+    with capture_logs() as logs:
+        clock.now += timedelta(seconds=DELIVERY_STALL_S)
+        await feed.tick()  # 30 s is not yet a stall
+        clock.now += S
+        quote = Quote(symbol=BTC, ts=clock.now, bid=99.0, ask=99.1)
+        await feed.on_quote(quote)
+        await feed.tick()
+        await feed.tick()  # once per 60 s
+    stalled = [e for e in logs if e["event"] == "feed.delivery_stalled"]
+    assert [(e["log_level"], e["waited_s"], e["queue_len"]) for e in stalled] == [
+        ("error", DELIVERY_STALL_S + 1, 2)  # the held bar and the first tick's FeedConnected
+    ]
+    assert feed.quote(BTC) == quote and not feed.is_stale(BTC)
+    clock.now += 61 * S
+    await feed.tick()
+    assert feed.is_stale(BTC)  # staleness still tracked while the write hangs
+    release.set()
+    await feed.delivered()
+
+
+async def test_stop_delivery_drains_then_stops(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + 2 * M))
+    worker = _WORKERS[-1]
+    await feed.on_bar(bar(0))
+    await feed.on_bar(bar(1))
+    await sbus.holding.wait()
+
+    with capture_logs() as logs:
+        stop = asyncio.create_task(feed.stop_delivery())
+        await asyncio.sleep(0.01)
+        assert not stop.done()  # waits for the held publish and the event behind it
+        release.set()
+        await asyncio.wait_for(stop, timeout=1)
+    await sbus.drain()
+
+    assert worker.done()
+    assert [label(e) for e in received] == ["BarClosed BTC/USD 1m 0", "BarClosed BTC/USD 1m 1"]
+    assert "feed.events_dropped" not in [e["event"] for e in logs]
+
+
+async def test_stop_delivery_stops_at_the_first_failed_publish_and_drops_the_rest(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus, received: list[DomainEvent]
+) -> None:
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    sbus.fail = {1}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + 3 * M), publish_retry_s=60)
+    worker = _WORKERS[-1]
+    for i in range(3):
+        await feed.on_bar(bar(i))
+    await sbus.holding.wait()
+
+    with capture_logs() as logs:
+        stop = asyncio.create_task(feed.stop_delivery())
+        await asyncio.sleep(0)
+        release.set()  # the head fails: no retry, the queue is dropped
+        await asyncio.wait_for(stop, timeout=1)
+
+    assert worker.done() and sbus.attempts == ["BarClosed"]
+    (dropped,) = [e for e in logs if e["event"] == "feed.events_dropped"]
+    assert (dropped["log_level"], dropped["count"]) == ("error", 3)
+    await feed.delivered()  # nothing is left in flight
+    assert received == []
+
+
+async def test_stop_delivery_during_the_backoff_returns_at_once(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus
+) -> None:
+    sbus.fail = {1}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + M), publish_retry_s=60)
+    await feed.on_bar(bar(0))
+    await until(lambda: len(sbus.attempts) == 1)
+    await asyncio.sleep(0)  # the worker is in its 60 s back-off
+
+    with capture_logs() as logs:
+        await asyncio.wait_for(feed.stop_delivery(), timeout=1)
+
+    (dropped,) = [e for e in logs if e["event"] == "feed.events_dropped"]
+    assert dropped["count"] == 1 and sbus.attempts == ["BarClosed"]
+
+
+async def test_delivered_waits_for_an_in_flight_publish(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus
+) -> None:
+    release = asyncio.Event()
+    sbus.hold = {1: release}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + M))
+    await feed.on_bar(bar(0))
+    await sbus.holding.wait()
+
+    waiter = asyncio.create_task(feed.delivered())
+    await asyncio.sleep(0.01)
+    assert not waiter.done()
+    release.set()
+    await asyncio.wait_for(waiter, timeout=1)
+    assert await event_types(sessions) == ["BarClosed"]
+
+
+async def test_publish_retry_backoff_does_not_hold_the_bus_lock(
+    sessions: async_sessionmaker[AsyncSession], sbus: ScriptedBus
+) -> None:
+    sbus.fail = {1}
+    feed = make_feed(FakeSource(), sessions, sbus, Clock(T0 + M), publish_retry_s=60)
+    await feed.on_bar(bar(0))
+    await until(lambda: len(sbus.attempts) == 1)
+    await asyncio.sleep(0)  # the worker is in its 60 s back-off
+
+    async def build(session: AsyncSession) -> DomainEvent:
+        return FeedConnected()
+
+    async def verify(session: AsyncSession, event: DomainEvent) -> bool:
+        return True
+
+    unit = await asyncio.wait_for(sbus.publish_tx(build, verify), timeout=1)
+    assert isinstance(unit, FeedConnected)
+    assert await event_types(sessions) == ["FeedConnected"]

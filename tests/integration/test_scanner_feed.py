@@ -1,5 +1,6 @@
 """Scanner on the real MarketFeed (PR #12 review): FakeMarket hid the feed's ordering."""
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -114,7 +115,9 @@ async def test_reconnect_backlog_yields_only_the_current_bar(
         stale_alert_s=60,
         lookback=10,
         clock=clock,
+        publish_retry_s=0.01,
     )
+    worker = asyncio.create_task(feed.deliver())
     scanner = Scanner(
         profile, feed, ControlGate(tmp_path / "KILL", sessions), sessions, bus, clock=clock
     )
@@ -142,8 +145,11 @@ async def test_reconnect_backlog_yields_only_the_current_bar(
         source.is_connected = True
         await feed.on_quote(Quote(symbol=BTC, ts=clock.now, bid=109.99, ask=110.01))
         await feed.tick()  # verifies the whole gap and announces its 24 5m bars
+        await feed.delivered()
         await bus.drain()
     finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
         await bus.close()
 
     assert len(announced) == 24

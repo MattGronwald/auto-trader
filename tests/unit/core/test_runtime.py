@@ -30,7 +30,7 @@ from autotrader.broker.base import (
 from autotrader.broker.sim import SimBroker
 from autotrader.core import runtime
 from autotrader.core.admission import AdmissionReadiness
-from autotrader.core.bus import CommitUncertain, EventBus
+from autotrader.core.bus import CommitUncertain, DomainEvent, EventBus
 from autotrader.core.config import AppConfig, Settings, load_config, load_profile
 from autotrader.core.cycle import CloseReport, CycleRunner
 from autotrader.core.feed import HISTORY_DEADLINE_S, BarClosed, Latest, MarketFeed
@@ -1046,6 +1046,23 @@ async def test_stop_lets_a_bar_in_flight_finish_its_journal_writes(
         await real_on_bar(self, bar)
 
     monkeypatch.setattr(MarketFeed, "on_bar", gated_on_bar)
+    delivered: list[BarClosed] = []  # what subscribers got by the time `bus.close` returned
+    at_close: list[BarClosed] = []
+
+    class RecordingBus(EventBus):
+        def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+            super().__init__(sessions)
+
+            async def record(e: BarClosed) -> None:
+                delivered.append(e)
+
+            self.subscribe(BarClosed, record)
+
+        async def close(self, budget_s: float = 10.0) -> None:
+            await super().close(budget_s=budget_s)
+            at_close.extend(delivered)
+
+    monkeypatch.setattr("autotrader.core.runtime.EventBus", RecordingBus)
     control, _ = make_control()
     task = start_core(cfg, lock, control)
     await asyncio.wait_for(in_second.wait(), timeout=5)
@@ -1062,6 +1079,62 @@ async def test_stop_lets_a_bar_in_flight_finish_its_journal_writes(
     finally:
         await engine.dispose()
     assert [p["timeframe"] for p in closed].count("1m") == 2
+    # Delivered too: the feed's worker drained its queue before the bus closed.
+    assert [e.timeframe for e in at_close].count("1m") == 2
+
+
+async def test_teardown_drops_queued_events_at_the_deadline(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    real_publish, real_close = EventBus.publish, EventBus.close
+    held = asyncio.Event()
+    closed: list[bool] = []
+
+    async def publish(self: EventBus, event: DomainEvent) -> None:
+        if isinstance(event, BarClosed):  # the worker hangs in the first bar's write
+            held.set()
+            await asyncio.Event().wait()
+        await real_publish(self, event)
+
+    async def close(self: EventBus, budget_s: float = 10.0) -> None:
+        closed.append(True)  # reached; past the deadline its own bound may cut it short
+        await real_close(self, budget_s=budget_s)
+
+    monkeypatch.setattr(EventBus, "publish", publish)
+    monkeypatch.setattr(EventBus, "close", close)
+    control, _ = make_control(timeout_s=0.3)
+    task = start_core(cfg, lock, control)
+    await asyncio.wait_for(held.wait(), timeout=5)
+    control.begin("stop")
+
+    assert await asyncio.wait_for(task, timeout=5) == EXIT_FAILED
+    forced = next(ln for ln in _log_lines(buf) if ln["event"] == "core.shutdown_forced")
+    assert "feed.deliver" in forced["steps"]
+    dropped = next(ln for ln in _log_lines(buf) if ln["event"] == "feed.events_dropped")
+    assert dropped["level"] == "error" and dropped["count"] >= 1
+    assert closed == [True]  # bus.close still ran
+
+
+async def test_dead_delivery_worker_stops_the_core(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+
+    async def deliver(self: MarketFeed) -> None:
+        await asyncio.sleep(0)
+        raise RuntimeError("worker died")
+
+    monkeypatch.setattr(MarketFeed, "deliver", deliver)
+    control, _ = make_control()
+
+    with pytest.raises(RuntimeError, match="worker died"):
+        await asyncio.wait_for(start_core(cfg, lock, control), timeout=5)
+    assert control.cause == "delivery_death"
+    failed = next(ln for ln in _log_lines(buf) if ln["event"] == "core.failed")
+    assert failed["cause"] == "delivery_death" and "worker died" in failed["exception"]
 
 
 # --- WP 1.5c: order-sync and Position Manager loops, shutdown.flatten -------------------

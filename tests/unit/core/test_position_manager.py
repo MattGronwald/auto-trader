@@ -4,7 +4,8 @@ RiskEngine and Ledger and a migrated SQLite journal.
 Prices: entry 100, stop 95, TP 110, ATR 2, R 5, trailing activation 105, trail distance 3,
 quote fees 25 bps."""
 
-from collections.abc import AsyncIterator, MutableMapping
+import asyncio
+from collections.abc import AsyncIterator, Callable, MutableMapping
 from datetime import timedelta
 from decimal import Decimal as D
 from pathlib import Path
@@ -24,8 +25,10 @@ from autotrader.broker.base import (
     RequestNotSent,
 )
 from autotrader.broker.sim import FillPlan, SimBroker
-from autotrader.core.bus import EventBus
-from autotrader.core.position_manager import PositionCheck, StepReport
+from autotrader.core.bus import DomainEvent, EventBus
+from autotrader.core.feed import MarketFeed
+from autotrader.core.position_manager import PositionCheck, PositionManager, StepReport
+from autotrader.core.types import Bar, Quote
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
@@ -45,6 +48,7 @@ from tests.pm_harness import (
     event_payloads,
     make_sim,
 )
+from tests.unit.core.test_feed import FakeSource
 
 Logs = list[MutableMapping[str, Any]]
 
@@ -839,3 +843,81 @@ async def test_report_is_empty_without_positions(
     report = await h.pm.step()
     assert report == StepReport()
     assert report.complete
+
+
+# --- the latch and the feed's delivery worker (WP 1.6d-1 spec 2 anti-goals) -----------
+
+
+class Marker(DomainEvent):
+    """A non-feed event from a third publisher."""
+
+
+async def _until(predicate: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+async def test_latch_waits_for_at_most_one_feed_publish(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex on PR #58: the bus lock is FIFO, so a latch waits for whatever holds or queued for
+    # the lock first, but never for the feed's queue: one feed publish at most.
+    h = Harness(sessions, bus)
+    pid = await h.open_position()
+    feed = MarketFeed(
+        FakeSource(),
+        sessions,
+        bus,
+        symbols=[BTC],
+        timeframes=["5m"],
+        stale_alert_s=60,
+        clock=h.clock,
+        publish_retry_s=0.01,
+    )
+    worker = asyncio.create_task(feed.deliver())
+    pm = PositionManager(
+        h.engine, feed, sessions, bus, h.controls, profile=PROFILE, config=h.config, clock=h.clock
+    )
+    commits: list[str] = []
+    held, release = asyncio.Event(), asyncio.Event()
+    real_append = repo.append_event
+
+    async def append_event(session: AsyncSession, event_type: str, *a: Any, **kw: Any) -> Any:
+        if event_type == "SymbolFresh" and not held.is_set():
+            held.set()
+            await release.wait()
+        row = await real_append(session, event_type, *a, **kw)
+        commits.append(event_type)
+        return row
+
+    def lock_waiters() -> int:
+        return len(bus._lock._waiters or ())
+
+    try:
+        await feed.tick()  # never observed: BTC goes stale
+        await feed.delivered()
+        monkeypatch.setattr(repo, "append_event", append_event)
+        bar = Bar(symbol=BTC, timeframe="1m", ts=T0, open=95, high=95, low=95, close=95, volume=1)
+        await feed.on_bar(bar)  # queues SymbolFresh, then BarClosed behind it
+        await feed.on_quote(Quote(symbol=BTC, ts=h.clock.now, bid=95.0, ask=95.01))
+        await asyncio.wait_for(held.wait(), timeout=5)  # the worker holds the lock
+        third = asyncio.create_task(bus.publish(Marker()))
+        await _until(lambda: lock_waiters() == 1)
+        step = asyncio.create_task(pm.step())  # the stop fires at bid 95 and queues its latch
+        await _until(lambda: lock_waiters() == 2)
+        assert commits == []
+        assert (await h.position(pid)).exit_trigger is None  # not committed while held
+
+        release.set()
+        await asyncio.wait_for(step, timeout=5)
+        await third
+        await feed.delivered()
+        assert commits[:4] == ["SymbolFresh", "Marker", "ExitTriggered", "BarClosed"]
+        assert (await h.position(pid)).exit_trigger == "stop"
+        assert len(await h.sells()) == 1  # and the step went on to exit()
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
