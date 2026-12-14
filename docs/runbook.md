@@ -301,7 +301,7 @@ the real fills by a few cents, so one `CashDiscrepancy` right after the row sett
   the journal. It stays in memory and is retried by the next finalise tick; its `BarClosed` is
   published once the write succeeds. `feed.bar_unpersisted` (error: `symbol`, `ts`): the
   minute's window closed with the write still failing. The bar is in history (signals use it)
-  and announced, but its DB row is missing or stale; the next restart's backfill rewrites it.
+  and announced, but its DB row is missing or stale; the next restart's backfill rewrites it within the backfill window.
   Check the journal database if either repeats.
 - `feed.future_ts_dropped` (error: `symbol`, `source`, `kind`, `ts`, `now`; at most once per
   symbol and source per 60 s): a quote or bar stamped more than 60 s ahead of the host clock was

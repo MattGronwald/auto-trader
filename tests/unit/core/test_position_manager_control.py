@@ -1099,6 +1099,30 @@ async def test_generation_is_read_before_the_shared_holdings_read(
     assert h.engine.calls == ["order_fill_generation", "holdings"]
 
 
+async def test_failed_generation_read_never_blocks_the_external_sale(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(sessions, bus, engine_cls=CountingReads)
+    await hold_externally(h, ETH)
+    await ask_flatten(h)
+
+    async def broken(*args: Any, **kw: Any) -> Any:
+        raise RuntimeError("journal read down")
+
+    monkeypatch.setattr(repo, "order_fill_generation", broken)
+    with capture_logs() as logs:
+        await h.pm.step()
+    (sale,) = await h.sells(ETH)
+    assert (sale.external, sale.exit_reason) == (True, "flatten")
+    assert counting(h).reads == 1
+    (failed,) = named(logs, "positions.flatten_read_failed")
+    assert failed["what"] == "generation"
+    assert await pending_request(h) is not None
+    assert await event_payloads(sessions, "FlattenCompleted") == []
+
+
 async def test_a_failed_cancel_never_stops_the_position_loop(
     sessions: async_sessionmaker[AsyncSession], bus: EventBus
 ) -> None:

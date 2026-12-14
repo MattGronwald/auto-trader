@@ -272,7 +272,9 @@ class PositionManager:
         fill generation is read next, then the holdings, once for the whole step: the flat
         check reuses both. A kill-only step reads the holdings only for its external sales
         (`kill.flatten` and the broker can trade); any other step reads none. A failed read
-        stays "unavailable" for the step: no external sale and never flat."""
+        stays "unavailable" for the step: no external sale and never flat. A failed generation
+        read (logged `positions.flatten_read_failed`, `what="generation"`) leaves it `None`:
+        the step is never flat, but the holdings read and the external sales go ahead."""
         request: FlattenRequest | None = None
         generation: tuple[int, int] | None = None
         holdings: Sellable | None = None
@@ -291,8 +293,11 @@ class PositionManager:
             if reason is not None:
                 await self._latch_all(reason)
             if request is not None:
-                async with self._sessions() as session:
-                    generation = await repo.order_fill_generation(session)
+                try:  # a failed generation read never blocks the holdings read or the sales
+                    async with self._sessions() as session:
+                        generation = await repo.order_fill_generation(session)
+                except Exception:
+                    log.exception("positions.flatten_read_failed", what="generation")
             if request is not None or (reason is not None and can_trade):
                 try:
                     holdings = await self._risk.sellable_positions()
