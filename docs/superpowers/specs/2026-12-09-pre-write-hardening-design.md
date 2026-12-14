@@ -1,7 +1,7 @@
 # Pre-write hardening design (WP 1.6d-1)
 
 Date: 2026-12-09. Status: approach and decisions approved by the owner in chat (`docs/decisions.md` D28); this
-written spec is in review. Revised 2026-12-09 after a builder check and the Fable review (owner
+written spec merged in PR #57. Revised 2026-12-09 after a builder check and the Fable review (owner
 go): feed skew tolerance 60 s instead of 2 s (D28 (7)), `unreadable_order` recovery, partial
 positions in `exit()`, unannounced-minute tracking, admission M1 rule, acceptance cases. Revised again
 after the Codex review of PR #57 (owner go): a delivery worker for feed events, an exit-side
@@ -49,8 +49,14 @@ Non-goals (1.6d-2 or later):
 - Slower order-status polls during a flatten: only if the 1.6d-2 measurement fails.
 
 Anti-goals (a failure even if the code works):
-- Any change that weakens an exit: an exit must never wait on an entry, a feed event or a
-  read this WP adds.
+- Any change that weakens an exit: an exit must never wait on an entry or a read this WP adds,
+  and nothing here may lengthen what it waits on in the journal. One wait exists and stays (owner,
+  PR #58, D28 (2)): the event bus serialises every event write under one FIFO lock, so an exit's latch
+  (`publish_tx`) waits for whatever holds the lock or queued first. There is no global bound (another
+  publisher or a multi-event unit may be ahead); this WP guarantees only that at most one publish from
+  the feed's delivery worker is ahead of a waiting latch: the worker holds the lock only inside one
+  `publish()` call, its retry back-off sleeps outside it, and its next publish queues behind the
+  latch.
 - A queue or delay between the pre-submit re-check and the send (PLAN §4: the order's age at
   Alpaca is the bound plus the remaining I/O budget).
 - Treating an unparseable response as proof of anything (not found, flat, no order).
