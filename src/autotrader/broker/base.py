@@ -225,6 +225,14 @@ class OrderNotFound(BrokerError):
     pass
 
 
+class MalformedResponse(BrokerError):
+    """The broker answered about this order and the answer cannot be used.
+
+    Raised only by `get_order`, `get_order_by_client_id` and `order_fills`: a 2xx answer that
+    fails validation, or a 404 whose body is not a JSON object. Timeouts, 5xx, 429, 401 and
+    other 4xx stay a plain `BrokerError`."""
+
+
 class Broker(Protocol):
     async def get_account(self) -> Account: ...
     async def get_positions(self) -> list[Position]: ...

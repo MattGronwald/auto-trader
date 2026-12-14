@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from autotrader.broker.alpaca import FILLS_LOOKAHEAD, FILLS_LOOKBACK
-from autotrader.broker.base import BrokerError
+from autotrader.broker.base import BrokerError, MalformedResponse
 from autotrader.risk.engine import RiskEngine
 from autotrader.risk.resolve import CREATED_AT_SKEW
 from tests.unit.broker.alpaca_mock import Router, fills_probe
@@ -352,3 +352,66 @@ def test_the_lookback_is_the_resolvers_created_at_skew() -> None:
 def test_the_lookahead_is_the_engines_io_budget() -> None:
     default = inspect.signature(RiskEngine.__init__).parameters["io_timeout_s"].default
     assert timedelta(seconds=default) == FILLS_LOOKAHEAD
+
+
+# --- MalformedResponse (spec 4.1 adapter part) --------------------------------------------
+
+
+@pytest.mark.parametrize("body", [{"a": 1}, "x"])
+async def test_a_non_list_page_is_malformed_response(body: Any) -> None:
+    r = Router()
+    r.add("GET", PATH, 200, body)
+    with pytest.raises(MalformedResponse, match=r"rid-1") as e:
+        await read(r)
+    assert type(e.value) is MalformedResponse
+
+
+async def test_an_unparsed_2xx_page_is_malformed_response() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, content=b"<html></html>")
+    with pytest.raises(MalformedResponse, match=r"rid-1"):
+        await read(r)
+
+
+async def test_a_malformed_activity_is_malformed_response() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [activity(1, qty="0")])
+    with pytest.raises(MalformedResponse, match=r"rid-1"):
+        await read(r)
+
+
+async def test_the_page_cap_is_malformed_response() -> None:
+    r = Router()
+    for p in range(10):
+        r.add("GET", PATH, 200, [activity(p * 100 + n) for n in range(100)])
+    r.add("GET", PATH, 200, [{"not": "validated"}])
+    with pytest.raises(MalformedResponse, match=r"more than 1000 fills"):
+        await read(r)
+
+
+async def test_an_activity_that_differs_between_reads_is_malformed_response() -> None:
+    page1 = [activity(n) for n in range(100)]
+    r = Router()
+    r.add("GET", PATH, 200, page1)
+    r.add("GET", PATH, 200, [activity(5, qty="0.5")])
+    with pytest.raises(MalformedResponse, match=r"differs between reads"):
+        await read(r)
+    r = Router()
+    r.add("GET", PATH, 200, [activity(1)])
+    r.add("GET", PATH, 200, [activity(1, qty="0.5")])
+    with pytest.raises(MalformedResponse, match=r"differs between reads"):
+        await read(r, filled_qty=Decimal(1))
+
+
+async def test_a_time_read_malformed_page_is_malformed_response() -> None:
+    r = Router()
+    r.add("GET", PATH, 200, [activity(1)])
+    r.add("GET", PATH, 200, {"a": 1})
+    with pytest.raises(MalformedResponse):
+        await read(r, filled_qty=Decimal(1))
+
+
+async def test_an_unsafe_order_id_stays_a_plain_broker_error() -> None:
+    with pytest.raises(BrokerError) as e:
+        await read(Router(), "../x")
+    assert type(e.value) is BrokerError
