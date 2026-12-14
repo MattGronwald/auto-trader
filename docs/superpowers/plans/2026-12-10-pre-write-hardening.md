@@ -485,7 +485,9 @@ section N). Decision record: `docs/decisions.md` D28.
 - [ ] **Step 3: Implement.** `_Read` gains `not_found: set[int]` (rows whose direct read raised
   `OrderNotFound` in this pass), and `_resolve` passes it to `_decide`. In `_decide`, before the
   ownership return: if `kind == "b"`, the client id is missing or not owned, the row is **not** in this
-  pass's `not_found`, and it is in `_status_unknown` or this pass's `malformed`, then skip the lookup. Before the
+  pass's `not_found`, and it is in `_status_unknown` or this pass's `unknown` / `malformed` (Codex r2
+  on PR #59: `_Read.unknown` keeps the pass's own unmapped-status read, which a concurrent clean
+  `check()` read may drop from `_status_unknown`), then skip the lookup. Before the
   bound return None; at the bound return `unknown_status` or `unreadable_order`. A row in `not_found`
   without a provable client id returns `no_ownership_proof` as today. The remembered evidence of owned
   rows is untouched.

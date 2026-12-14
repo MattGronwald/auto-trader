@@ -634,6 +634,65 @@ async def test_b_row_without_client_id_from_not_found_is_no_ownership_proof_at_o
     assert sim(r).lookups == []
 
 
+async def test_unmapped_status_of_the_pass_survives_a_concurrent_clean_read(
+    r: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex r2 on PR #59: a row without a client id meets an unmapped status at 0 s; the sync
+    pass pauses in `_resolve` (at `_journal_id`) while a `check()` reads the row cleanly, which
+    clears `_status_unknown`. The pass still waits (its own read is the evidence): only its
+    clock starts, no `no_ownership_proof`, and the row books on a later clean read."""
+    row, _ = await linked_without_client_id(r)
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    real = r.engine._journal_id
+    paused, go = asyncio.Event(), asyncio.Event()
+
+    async def journal_id() -> str | None:
+        if not paused.is_set():  # the sync pass's call, after its read
+            paused.set()
+            await go.wait()
+        return await real()
+
+    monkeypatch.setattr(r.engine, "_journal_id", journal_id)
+    r.clock.now, r.mono.t = NOW, 0
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(paused.wait(), 1.0)
+    await r.entry(ETH)  # reads the row cleanly: `_status_unknown` loses it
+    assert r.engine._status_unknown == set()
+    go.set()
+    decided = await asyncio.wait_for(sync, 1.0)
+    assert tr.actions(decided) == [(row, "start_clock", None)]
+    await r.ledger.apply_all(decided)
+    assert (await tr.order(r.sessions, row)).incident is None
+    r.sim.process_bar(tr.bar(31, BTC))
+    second = await at(r, 2)  # a clean read: books, clears the clock, settles
+    assert tr.actions(second) == [(row, "clear_clock", None)]
+    booked = await tr.order(r.sessions, row)
+    assert (booked.incident, booked.resolve_since) == (None, None)
+    assert booked.settled_at is not None
+    assert await tr.events(r.sessions, "OrderIncident") == []
+
+
+async def test_unmapped_status_at_the_bound_survives_a_read_during_the_lookup(r: Rig) -> None:
+    """Codex r2 on PR #59, at the bound: the pass's direct read meets an unmapped status and it
+    awaits the client-id lookup; a `check()` reads the row cleanly meanwhile. The pass decides
+    from its own read: `unknown_status`, never `lookup_inconsistent`."""
+    row, _ = await tr.acked_entry(r)
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-2")]
+    r.clock.now, r.mono.t = NOW + 80 * SEC, 80
+    lookup_started, lookup_go = asyncio.Event(), asyncio.Event()
+    sim(r).lookup_gate = (lookup_started, lookup_go)
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(lookup_started.wait(), 1.0)
+    sim(r).lookup_gate = None
+    await r.entry(ETH)  # reads the row cleanly: `_status_unknown` loses it
+    assert r.engine._status_unknown == set()
+    lookup_go.set()
+    decided = await asyncio.wait_for(sync, 1.0)
+    assert tr.actions(decided) == [(row, "incident", "unknown_status")]
+
+
 async def test_b_row_without_client_id_unknown_then_not_found_is_no_ownership_proof(
     r: Rig,
 ) -> None:

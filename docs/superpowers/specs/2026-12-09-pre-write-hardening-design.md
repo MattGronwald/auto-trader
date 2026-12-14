@@ -308,8 +308,11 @@ before the bound, so one unmapped-status read of a linked exit sent without a cl
 (`risk.journal_id_missing`) is a permanent incident.
 
 Change: a type (b) row (it has a broker order id) without a provable client id that is in
-`_status_unknown` or whose direct read this pass was malformed skips the lookup and waits for
-the bound, then returns `unknown_status` / `unreadable_order`. A later successful direct read clears it as for any row.
+`_status_unknown`, or whose direct read this pass met an unmapped status or was malformed (the
+pass's own `_Read.unknown` / `_Read.malformed`, so a concurrent clean `check()` read cannot
+undo it before `_decide`, Codex r2 on PR #59), skips the lookup and waits for the bound, then
+returns `unknown_status` / `unreadable_order`; at the bound the pass's own unmapped-status read
+also makes it `unknown_status`. A later successful direct read clears it as for any row.
 Type (a) rows and type (b) rows that came from `OrderNotFound` keep `no_ownership_proof` at once.
 Acceptance: a (b) row without a client id and an unmapped status waits to the bound, then
 `unknown_status`; the same with a malformed read ends `unreadable_order`.

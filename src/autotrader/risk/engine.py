@@ -78,11 +78,15 @@ it succeeds, a lookup links it (type (a)), or it leaves resolution (neither a ca
 failed read); while remembered, every inconclusive outcome at the bound (`lookup_failed`,
 `not_found`, `lookup_inconsistent`, not looked up) becomes the incident `unknown_status`, which
 `repair link` accepts only once the broker order is final. Only `no_ownership_proof` and
-`client_id_mismatch` (both returned before this check) still win. A type (b) row without a
-provable client id that is in `_status_unknown` or whose direct read this pass was malformed skips
-the lookup and waits for the bound (`unknown_status` / `unreadable_order`) unless that read was
-`OrderNotFound`, which is `no_ownership_proof` at once (WP 1.6d-1 spec 4.2); a type (a) row
-without one is `no_ownership_proof` at once. A restart inside the window forgets the evidence.
+`client_id_mismatch` (both returned before this check) still win. A sync pass whose own direct
+read met the unmapped status also keeps that fact per pass (`_Read.unknown`), so a concurrent
+`check()` that reads the row cleanly and drops it from `_status_unknown` before `_decide` runs
+cannot turn the pass's decision into `no_ownership_proof` or the lookup outcome (Codex r2 on PR
+#59). A type (b) row without a provable client id whose direct read this pass met an unmapped
+status or was malformed, or that is in `_status_unknown`, skips the lookup and waits for the
+bound (`unknown_status` / `unreadable_order`) unless this pass's read was `OrderNotFound`, which
+is `no_ownership_proof` at once (WP 1.6d-1 spec 4.2); a type (a) row without one is
+`no_ownership_proof` at once. A restart inside the window forgets the evidence.
 A type (a) row (no broker id, e.g. the submit ack carried the unmapped status) is remembered
 from its first lookup that meets the status, so a later failed lookup cannot downgrade it to
 `lookup_failed` (Fable review I1, 2026-11-23). `repair not-submitted` refuses an `unknown_status`
@@ -251,6 +255,10 @@ class _Read:
     # pass (spec 4.1): at the bound `unreadable_order`. Per pass, so a concurrent `check()` that
     # reads the row cleanly cannot change this pass's decision (Codex r1 on PR #59).
     malformed: set[int] = field(default_factory=set)
+    # Rows whose direct read raised `UnknownOrderStatus` in this pass (spec 3.4, 4.2): the
+    # pass's own evidence, also when a concurrent `check()` that reads the row cleanly drops it
+    # from the shared `_status_unknown` before `_decide` runs (Codex r2 on PR #59).
+    unknown: set[int] = field(default_factory=set)
     # Final rows whose fills read short of the status (spec 6.1); `_resolve` decides them.
     shortfalls: list[Order] = field(default_factory=list)
     # Open self-clearing incident rows (`SELF_CLEARING_INCIDENTS`) due for a re-read: only
@@ -749,6 +757,7 @@ class RiskEngine:
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
                 self._status_unknown.add(row.id)
+                read.unknown.add(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
                 read.candidates.append((row, "b"))
@@ -838,6 +847,7 @@ class RiskEngine:
                 resolutions,
                 read.not_found,
                 read.malformed,
+                read.unknown,
             )
             if reason is None:
                 continue
@@ -946,23 +956,27 @@ class RiskEngine:
         resolutions: list[OrderResolution],
         not_found: set[int],
         malformed: set[int],
+        unknown: set[int],
     ) -> IncidentReason | None:
         """One candidate: appends a link, or returns the incident reason (None = wait).
         A direct read or a lookup (either kind of row, type (a) included) that met an
         unmapped status is remembered in `_status_unknown`; read at the bound, after this
-        pass's lookup, it makes any inconclusive outcome `unknown_status`. Otherwise a row whose
+        pass's lookup, it makes any inconclusive outcome `unknown_status`, and so does this
+        pass's own direct read (`unknown`), whatever a concurrent read did to the shared set
+        meanwhile. Otherwise a row whose
         direct read this pass was malformed (`malformed`, this pass's own evidence, never
         re-read from shared state after the lookup's await) becomes `unreadable_order`; a
         malformed lookup is only `lookup_failed` (spec 4.1). A row without a provable client id is
-        `no_ownership_proof` at once, except a type (b) row in `_status_unknown` or `malformed`
-        whose direct read this pass was not `OrderNotFound` (`not_found`): it skips the lookup
-        and waits for the bound, then is `unknown_status` / `unreadable_order` (spec 4.2)."""
+        `no_ownership_proof` at once, except a type (b) row in `unknown`, `_status_unknown` or
+        `malformed` whose direct read this pass was not `OrderNotFound` (`not_found`): it skips
+        the lookup and waits for the bound, then is `unknown_status` / `unreadable_order`
+        (spec 4.2)."""
         cid = row.client_order_id
         provable = cid is not None and owns(cid, jid)
         if not provable and not (
             kind == "b"
             and row.id not in not_found
-            and (row.id in self._status_unknown or row.id in malformed)
+            and (row.id in unknown or row.id in self._status_unknown or row.id in malformed)
         ):
             return "no_ownership_proof"
         outcome: IncidentReason | None = None  # None: not looked up this pass
@@ -1013,7 +1027,8 @@ class RiskEngine:
         if now >= start + self._resolution_timeout:
             # only no_ownership_proof and client_id_mismatch (both returned before this check) win
             # (a row waiting without a client id is in one of the two sets, spec 4.2)
-            if row.id in self._status_unknown:  # read after this pass's lookup (Fable I1)
+            # this pass's direct read, or remembered (read after this pass's lookup, Fable I1)
+            if row.id in unknown or row.id in self._status_unknown:
                 return "unknown_status"
             if row.id in malformed:  # this pass's direct read was malformed (4.1)
                 return "unreadable_order"
