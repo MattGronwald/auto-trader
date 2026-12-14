@@ -25,7 +25,14 @@ section N). Decision record: `docs/decisions.md` D28.
 
 - No Alpaca write is enabled. `can_place_orders()` stays false for Alpaca in production (the enablement
   belongs to 1.6d-2). Tests use SimBroker and `httpx.MockTransport`; they never call Alpaca.
-- An exit never waits on an entry, a feed event or any read this WP adds (spec 2 anti-goals).
+- An exit never waits on an entry or on any read this WP adds, and nothing here lengthens what it
+  waits on in the journal (spec 2 anti-goals, as corrected in this PR). One wait exists today and stays
+  (owner decision on PR #58, option A): `EventBus` serialises every journal write under one lock
+  (`bus.py` `publish` and `_unit`), so an exit's latch (`publish_tx`) can wait for **one** event write
+  already in flight, a feed event's included. The bound is that one write. The journal is one SQLite
+  writer (`busy_timeout` 5 s), so a write that hangs would hang the latch's own write too; the lock adds
+  no failure of its own. The feed worker therefore holds the lock only inside a single `publish()`
+  call: its retry back-off sleeps outside it, and it never publishes in a loop while holding it.
 - No queue and no await may be added between the pre-submit re-check and the send (PLAN §4).
 - An unparseable response never proves anything: not "not found", not "flat", not "no order".
 - `risk/` keeps 100 % branch coverage. mypy is strict on `core/`, `risk/` and `broker/`. ruff stays clean.
@@ -75,8 +82,12 @@ section N). Decision record: `docs/decisions.md` D28.
    path pass `MalformedResponse`. With `MalformedResponse`, `_parsing` turns a plain `BrokerError` or an
    `_Answered` into `MalformedResponse` (the message is kept; a plain one gets the request id).
    `UnknownOrderStatus`, `OrderNotFound` and `MalformedResponse` pass through unchanged. A non-2xx answer
-   is always a plain `BrokerError`. The page cap and `_merge`'s "differs between reads" raise
-   `MalformedResponse`.
+   is a plain `BrokerError`, with one exception: `get_order` and `get_order_by_client_id` have an
+   explicit 404 branch **before** `_body`. A 404 whose body is a JSON object is "not found"
+   (`OrderNotFound` / `None`); any other 404 body (empty, HTML, a JSON list or string) raises
+   `MalformedResponse` there and never reaches `_body`. `cancel_order`'s 404 branch raises
+   `OrderNotFound` for a JSON object and a plain `BrokerError` otherwise. The page cap and `_merge`'s
+   "differs between reads" raise `MalformedResponse`.
 6. **The stage-specific evidence** goes through a keyword: `_read_order(..., track: bool = False)`. Only
    `_read` passes `True`. When it is set, a decoded `get_order` discards `_status_unknown` for the row
    before the executions read starts.
@@ -108,9 +119,11 @@ section N). Decision record: `docs/decisions.md` D28.
     `unmet` while admission is closed for one of them.
 12. **M5:** the runner's 20 s budget moves to `core/config.py` as `RUNNER_CLOSE_BUDGET_S = 20.0`.
     `core/cycle.py` keeps `CLOSE_BUDGET_S = RUNNER_CLOSE_BUDGET_S`.
-13. **Broker close bound:** `BROKER_CLOSE_S = 1.0` in `core/runtime.py`. It is the `broker` teardown floor
-    and the bound on `_check_broker`'s failure-path `aclose`; `_check_broker` takes `close_s: float =
-    BROKER_CLOSE_S` next to its `timeout_s`.
+13. **Broker close bound:** `BROKER_CLOSE_S = 1.0` and `close_quietly` live in `broker/base.py` (the
+    runtime imports them). The constant is the `broker` teardown floor and the bound on both
+    failure-path closes: `_check_broker`'s `broker.aclose` and `AlpacaBroker.connect`'s `http.aclose`
+    after a failed first `/account` read. Both take `close_s: float = BROKER_CLOSE_S`. A close that
+    hangs or raises never replaces the original error.
 14. **Cancelled `alpaca.http` line:** it is logged in `_AlpacaClient._send`, so both clients get it. A
     data GET cut by the source's own deadline therefore logs the `Cancelled` line and then the existing
     `DeadlineExceeded` line; a test pins both.
@@ -190,6 +203,15 @@ section N). Decision record: `docs/decisions.md` D28.
   - `test_stop_delivery_stops_at_the_first_failed_publish_and_drops_the_rest`: `events_dropped` with
     the count; it returns at once instead of retrying.
   - `test_delivered_waits_for_an_in_flight_publish`
+  - `test_publish_retry_backoff_does_not_hold_the_bus_lock`: the worker's publish fails; during its
+    back-off a `publish_tx` unit commits at once.
+  - In `tests/unit/core/test_position_manager.py`, with a real `EventBus`, a real `MarketFeed` and its
+    worker (Codex's reproduction on PR #58):
+    `test_latch_waits_only_for_the_feed_write_in_flight`. Pause `repo.append_event` for a
+    `SymbolFresh` inside `EventBus.publish`, then trigger a stop (bid 95). The latch has not committed
+    while the write is held. After the release, the latch commits **before** the next queued feed
+    event is persisted (the bus lock serves waiters in FIFO order, and the worker re-queues behind the
+    latch), and the step goes on to call `exit()`. This pins the bound: one write, never the queue.
 - [ ] **Step 3: Write the failing runtime tests** in `test_runtime.py`.
   - Extend `test_stop_lets_a_bar_in_flight_finish_its_journal_writes`: the in-flight bar's `BarClosed` is
     in the `events` table **and** delivered before `bus.close` completes.
@@ -199,11 +221,12 @@ section N). Decision record: `docs/decisions.md` D28.
   - `test_dead_delivery_worker_stops_the_core`: the worker task ends with an exception (patch
     `deliver`). The core shuts down with cause `delivery_death`, the exception is logged, and the exit is
     unclean.
-- [ ] **Step 4: Run them.** `uv run pytest tests/unit/core/test_feed.py tests/unit/core/test_runtime.py -k "queue or drain or held or reconnect or publish or in_flight or dropped or keeps_its_place or stalled or delivered or delivery" -v`.
+- [ ] **Step 4: Run them.** `uv run pytest tests/unit/core/test_feed.py tests/unit/core/test_runtime.py -k "queue or drain or held or reconnect or publish or in_flight or dropped or keeps_its_place or stalled or delivered or delivery or backoff" -v && uv run pytest tests/unit/core/test_position_manager.py -k "latch_waits_only" -v`.
   Expected: FAIL.
 - [ ] **Step 5: Implement.** `_outbox: deque[DomainEvent]` and `_outbox_ready: asyncio.Event`.
   `_enqueue` appends and sets the event. `deliver()` waits on the event and publishes the head; it pops
-  only after `publish()` returns, sleeps `PUBLISH_RETRY_S` on a failure, and logs
+  only after `publish()` returns, sleeps `PUBLISH_RETRY_S` on a failure (outside the bus lock: the
+  sleep follows the raising `publish()` call), and logs
   `feed.publish_failed` (warning: `event_type`, `symbol` or None, `queue_len`) at most every
   `PUBLISH_LOG_EVERY_S` while the queue is not empty, then `feed.publish_recovered` once it empties.
   Every `await self._bus.publish(...)` in the feed becomes `self._enqueue(...)`, including
@@ -235,6 +258,12 @@ section N). Decision record: `docs/decisions.md` D28.
   - `test_failed_write_mid_merge_announces_the_minutes_accepted_before_it`
   - `test_minute_still_unpersisted_at_close_is_logged_kept_and_announced_before_its_aggregates`
   - `test_unpersisted_minutes_are_retried_even_when_the_verify_fetch_fails`
+  - `test_failed_correction_write_is_logged_at_close_and_not_announced_twice`: a stream minute is
+    persisted and announced; REST corrects it in step 1 and that upsert fails, and the retry fails too.
+    At the close `feed.bar_unpersisted` is logged for it, it leaves `_unpersisted`, history holds the
+    correction, and exactly one `BarClosed` exists for that minute.
+  - `test_failed_correction_write_succeeds_on_retry_before_close`: the same with the step 0 retry
+    succeeding; the DB holds the correction and no second `BarClosed` is published.
   - `test_finalise_skips_a_minute_already_in_history_and_logs_it`: put a minute into both `_history`
     and `_pending` by hand. It is not appended twice, and the skip is logged at error level.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/core/test_feed.py -k "finalise or write or unpersisted" -v`.
@@ -246,8 +275,12 @@ section N). Decision record: `docs/decisions.md` D28.
     (the early `return` while retrying) does not also skip the write retry;
   - (1) merge REST as today, with no local `recovered` list;
   - (2) freshness;
-  - (3) enqueue every unannounced minute in minute order: persisted ones, plus any still unpersisted
-    below `due_end`, which first get `feed.bar_unpersisted` and leave `_unpersisted`;
+  - (3) every minute below `due_end` still in `_unpersisted`, announced or not (a failed REST
+    correction of an announced minute is the case that is not in `_unannounced`), gets
+    `feed.bar_unpersisted` and leaves `_unpersisted`. This runs before step 4 pops `_pending`, so no
+    failure is left without its bar. Then enqueue every minute in `_unannounced` in minute order and
+    clear it; announcement depends only on `_unannounced`, never on `_unpersisted`, so a corrected
+    minute is never announced twice;
   - (4) pop the closed minutes and append them, skipping (with the error log) any ts the 1m history
     already holds, then the resampler adds and `close_until`, enqueueing aggregates in today's order;
   - (5) `_finalized_until = due_end`.
@@ -340,8 +373,10 @@ section N). Decision record: `docs/decisions.md` D28.
     logged with the broker order id and request id, then re-raised.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/broker/test_alpaca.py tests/unit/broker/test_alpaca_fills.py -k "malformed or 404 or ack_invalid" -v`.
   Expected: FAIL.
-- [ ] **Step 3: Implement** per builder call 5. The 404 check is
-  `result.status == 404 and result.parsed and isinstance(result.body, dict)`.
+- [ ] **Step 3: Implement** per builder call 5. The 404 branch runs before `_body` in all three
+  methods; its "not found" test is `result.parsed and isinstance(result.body, dict)`, and the other
+  404 shapes raise `MalformedResponse` (the two reads) or `BrokerError` (`cancel_order`) inside that
+  branch.
 - [ ] **Step 4: Verify.** `uv run pytest -q && uv run mypy && uv run ruff check`. Expected: all green.
 - [ ] **Step 5: Commit** with `git commit -m "feat(broker): MalformedResponse for unusable order reads; 404 needs a JSON object"`.
 
@@ -423,10 +458,19 @@ section N). Decision record: `docs/decisions.md` D28.
   - `test_b_row_without_client_id_cleared_by_a_successful_read`
   - Unchanged and pinned: a type (a) row without a client id, and a (b) row from `OrderNotFound` without
     one, both give `no_ownership_proof` on the first pass.
+  - `test_b_row_without_client_id_unknown_then_not_found_is_no_ownership_proof`: pass 1 raises
+    `UnknownOrderStatus` (the row waits), pass 2 raises `OrderNotFound`. Pass 2 returns
+    `no_ownership_proof` at once, although `_status_unknown` still remembers pass 1.
+  - `test_owned_row_keeps_remembered_unknown_status_across_a_not_found_pass`: the same two passes for a
+    row with an owned client id end `unknown_status` at the bound, as today.
 - [ ] **Step 2: Run them.** `uv run pytest tests/unit/risk -k "without_client_id" -v`. Expected: FAIL.
-- [ ] **Step 3: Implement.** In `_decide`, before the ownership return: if `kind == "b"`, the client id
-  is missing or not owned, and the row is in `_status_unknown | _unreadable`, then skip the lookup.
-  Before the bound return None; at the bound return `unknown_status` or `unreadable_order`.
+- [ ] **Step 3: Implement.** `_Read` gains `not_found: set[int]` (rows whose direct read raised
+  `OrderNotFound` in this pass), and `_resolve` passes it to `_decide`. In `_decide`, before the
+  ownership return: if `kind == "b"`, the client id is missing or not owned, the row is **not** in this
+  pass's `not_found`, and it is in `_status_unknown | _unreadable`, then skip the lookup. Before the
+  bound return None; at the bound return `unknown_status` or `unreadable_order`. A row in `not_found`
+  without a provable client id returns `no_ownership_proof` as today. The remembered evidence of owned
+  rows is untouched.
 - [ ] **Step 4: Run the full suite with risk coverage.** `uv run pytest --cov -q && uv run coverage report --include='src/autotrader/risk/*' --fail-under=100 --show-missing && uv run mypy && uv run ruff check`.
   Expected: PASS.
 - [ ] **Step 5: Commit** with `git commit -m "fix(risk): a linked row without a client id waits for the bound"`.
@@ -480,7 +524,8 @@ section N). Decision record: `docs/decisions.md` D28.
 - Modify: `src/autotrader/broker/alpaca_http.py` (`AlpacaHttp.is_paper`, `_send` cancelled line,
   `_ClosingStream.start_tls`, `ClosingBackend` only if the M7 test sends; docstring ~35-39)
 - Modify: `src/autotrader/broker/alpaca.py` (`AlpacaBroker.__init__` drops `paper`; `connect`; `mode`)
-- Modify: `src/autotrader/core/runtime.py` (`BROKER_CLOSE_S`, the `broker` floor, `_check_broker`)
+- Modify: `src/autotrader/broker/base.py` (`BROKER_CLOSE_S`, `close_quietly`)
+- Modify: `src/autotrader/core/runtime.py` (the `broker` floor, `_check_broker`)
 - Test: `tests/unit/broker/test_alpaca.py` (the `broker()` helper and line ~359),
   `tests/unit/broker/test_alpaca_http.py`, `tests/unit/broker/test_alpaca_data.py`,
   `tests/unit/core/test_runtime.py`, plus every other constructor call: `rg -n "AlpacaBroker\(|paper=" src tests`
@@ -488,7 +533,11 @@ section N). Decision record: `docs/decisions.md` D28.
 
 **Interfaces:**
 - Produces: `AlpacaHttp.is_paper: bool` (True iff `base_url == PAPER_URL`);
-  `AlpacaBroker(http, *, fees, orders_enabled=False, monotonic=...)`; `BROKER_CLOSE_S = 1.0`;
+  `AlpacaBroker(http, *, fees, orders_enabled=False, monotonic=...)`; in `broker/base.py`
+  `BROKER_CLOSE_S = 1.0` and `async def close_quietly(close: Callable[[], Awaitable[None]], *,
+  timeout_s: float, event: str) -> None` (runs `close()` under `asyncio.wait_for(..., timeout_s)`,
+  logs any `Exception` incl. `TimeoutError` as `event` with the error type, never raises one);
+  `AlpacaBroker.connect(settings, *, transport=None, close_s=BROKER_CLOSE_S)`;
   `_check_broker(connect_broker, settings, timeout_s=BROKER_CHECK_S, close_s=BROKER_CLOSE_S)`.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -504,12 +553,19 @@ section N). Decision record: `docs/decisions.md` D28.
   - Runtime: `test_broker_close_gets_a_1_s_floor_after_the_deadline`;
     `test_check_broker_failure_closes_within_the_bound_and_keeps_the_original_error`. The `aclose` hangs;
     with `close_s=0.05`, `_check_broker` re-raises the account error and logs `core.broker_close_failed`.
-- [ ] **Step 2: Run them.** `uv run pytest tests/unit/broker tests/unit/core/test_runtime.py -k "live_url or mode_follows or cancelled or start_tls or connect_phase or close" -v`.
+  - Connect: `test_connect_failed_account_read_with_a_hanging_close_raises_the_original_error` and
+    `test_connect_failed_account_read_with_a_raising_close_raises_the_original_error`: the first
+    `/account` read fails (500, and separately a read timeout) and `http.aclose` hangs or raises.
+    With `close_s=0.05`, `connect` returns within the bound, re-raises the account error (not the close
+    error), and logs `alpaca.close_failed`. A cancelled `connect` still closes (bounded) and propagates
+    `CancelledError`.
+- [ ] **Step 2: Run them.** `uv run pytest tests/unit/broker tests/unit/core/test_runtime.py -k "live_url or mode_follows or cancelled or start_tls or connect_phase or close or connect_failed" -v`.
   Expected: FAIL.
 - [ ] **Step 3: Implement.** `_send` adds `except asyncio.CancelledError:` (log the line, re-raise).
   `start_tls`: wrap the inner `aclose` in `try/except Exception: pass`, then re-raise the original.
-  `_check_broker`: the failure path calls `_close_quietly(broker)`, which runs
-  `asyncio.wait_for(broker.aclose(), close_s)`, logs any `Exception` and swallows it. If the M7
+  `_check_broker`'s failure path and `AlpacaBroker.connect`'s `except BaseException` path both call
+  `close_quietly` (`broker.aclose` / `http.aclose`, `timeout_s=close_s`, events
+  `core.broker_close_failed` / `alpaca.close_failed`) before re-raising the original exception. If the M7
   test **sends**: `ClosingBackend` gets an `is_closed: Callable[[], bool]` from `AlpacaHttp`; a stream
   whose client closed during connect is closed and raises `httpcore.ConnectError`. If it does **not**
   send: keep the test as a pin; Task 12 records the finding in PLAN.
