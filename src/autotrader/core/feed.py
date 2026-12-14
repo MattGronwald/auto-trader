@@ -65,6 +65,21 @@ stream bar; with no stream bar its minute stays missing. Open/close outside [low
 is not checked (owner decision 2026-10-12): whether Alpaca's multi-venue crypto bars do
 that is unknown, and rejecting them could drop real minutes.
 
+**Future timestamps (spec 3.2).** From every source (stream, REST latest, REST verification,
+backfill) a quote with `ts > now + FEED_CLOCK_SKEW_S` (60 s) and a bar whose start is that far
+ahead are refused before they touch `_pending`, `_quotes`, `_observed` or the DB
+(`feed.future_ts_dropped`, error, at most once per symbol and source per 60 s). A bar is judged
+by its start, so a forming minute is never refused. The 60 s is deliberately much looser than
+the entry check's 2 s (`CLOCK_SKEW_TOLERANCE_S`): a host clock running behind makes real quotes
+look like future ones, and refusing them here would remove the Position Manager's trusted bid
+and with it the exits. Check the host clock (NTP) first when it logs. Price age is clamped to
+now (`_observe`), so a forming bar or a quote up to 60 s ahead reads no fresher than now.
+Each stored quote keeps its receipt time; `quote_effective_ts` = `min(quote.ts, received_at)`
+is what exit freshness ages, so a quote stamped ahead stops being a trusted bid
+`stale_alert_s` after receipt at the latest. A quote equal to the stored one (ts, bid, ask)
+is accepted but keeps the first receipt time (a replay is no new observation); an equal `ts`
+with a different book is a new observation. Entry validation keeps the raw `Quote.ts`.
+
 **Late bars.** A stream bar for a minute before the finalised window (`late_bars`,
 `feed.late_bar`) never reaches history or aggregates. A finalised minute wins, of any
 source or volume (REST's bar where REST answered): the late bar is ignored
@@ -108,6 +123,7 @@ BACKFILL_DEADLINE_S = 60.0  # the startup backfill
 # kept, so a handful is normal; the cap bounds memory if the stream misbehaves. Dropping
 # the oldest only loses a fallback that 60 newer late trades already outrank.
 LATE_MINUTES_CAP = 60
+FEED_CLOCK_SKEW_S = 60.0  # a quote or bar start further ahead of the clock is refused (spec 3.2)
 PUBLISH_RETRY_S = 1.0  # back-off after a failed event write (spec 3.1)
 PUBLISH_LOG_EVERY_S = 60.0  # `feed.publish_failed` and `feed.delivery_stalled` at most this often
 DELIVERY_STALL_S = 30.0  # queue head older than this: `feed.delivery_stalled` (as `feed.tick`)
@@ -249,6 +265,8 @@ class MarketFeed:
         self._known_from = self._finalized_until
         self._observed: dict[str, datetime] = {}  # latest bar end / quote time per symbol
         self._quotes: dict[str, Quote] = {}
+        self._quote_received: dict[str, datetime] = {}  # when the stored quote was first seen
+        self._future_logged: dict[tuple[str, str], datetime] = {}
         self._stale: set[str] = set()
         self._rest_checked: dict[str, datetime] = {}
         self._connected: bool | None = None
@@ -274,6 +292,15 @@ class MarketFeed:
 
     def quote(self, symbol: str) -> Quote | None:
         return self._quotes.get(symbol)
+
+    def quote_effective_ts(self, symbol: str) -> datetime | None:
+        """The stored quote's age reference for exits: `min(quote.ts, received_at)`. A host
+        clock running behind keeps a usable bid at once, and a quote stamped ahead expires
+        `stale_alert_s` after receipt at the latest. None if there is no quote."""
+        quote = self._quotes.get(symbol)
+        if quote is None:
+            return None
+        return min(quote.ts, self._quote_received.get(symbol, quote.ts))
 
     def late_minutes(self, symbol: str) -> int:
         """Late traded minutes held for `last_trade` (bounded, see `LATE_MINUTES_CAP`)."""
@@ -345,8 +372,14 @@ class MarketFeed:
         fetched = await self._source.history(
             self._symbols, start, end, deadline=BACKFILL_DEADLINE_S, backoff=False
         )
+        usable = [
+            b
+            for b in fetched
+            if _valid_bar(b, source="rest")
+            and not self._future(b.ts, now, b.symbol, "backfill", "bar")
+        ]
         async with self._sessions() as session:
-            await repo.upsert_bars(session, [b for b in fetched if _valid_bar(b, source="rest")])
+            await repo.upsert_bars(session, usable)
         for symbol in self._symbols:
             async with self._sessions() as session:
                 stored = await repo.get_bars(session, symbol, "1m", since=start, until=end)
@@ -373,6 +406,8 @@ class MarketFeed:
 
     async def on_bar(self, bar: Bar) -> None:
         if not _valid_bar(bar, source="stream"):
+            return
+        if self._future(bar.ts, self._clock(), bar.symbol, "stream", "bar"):
             return
         async with self._lock:
             self._observe(bar.symbol, bar.ts + ONE_MINUTE)
@@ -534,6 +569,8 @@ class MarketFeed:
             for b in verified:
                 if not _valid_bar(b, source="rest"):
                     continue
+                if self._future(b.ts, now, b.symbol, "rest_verify", "bar"):
+                    continue
                 old = self._pending[b.symbol].get(b.ts)
                 if old is not None and old != b:
                     log.info("feed.bar_corrected", symbol=b.symbol, ts=b.ts.isoformat())
@@ -673,6 +710,11 @@ class MarketFeed:
 
     def _accept_quote(self, quote: Quote, *, source: str) -> bool:
         """Store `quote` if it is a usable, newer top of book; the only way in."""
+        now = self._clock()
+        if self._future(
+            quote.ts, now, quote.symbol, "rest_latest" if source == "rest" else source, "quote"
+        ):
+            return False
         stored = self._quotes.get(quote.symbol)
         # First: NaN fails every comparison below and (inf, inf) looks like a locked book.
         if not (math.isfinite(quote.bid) and math.isfinite(quote.ask)):
@@ -684,7 +726,15 @@ class MarketFeed:
         elif stored is not None and quote.ts < stored.ts:
             reason = "out of order"
         else:
+            # A replay of the stored quote is no new observation: it keeps the first receipt.
+            replay = stored is not None and (stored.ts, stored.bid, stored.ask) == (
+                quote.ts,
+                quote.bid,
+                quote.ask,
+            )
             self._quotes[quote.symbol] = quote
+            if not replay:
+                self._quote_received[quote.symbol] = now
             self._observe(quote.symbol, quote.ts)
             return True
         log.info(
@@ -698,7 +748,29 @@ class MarketFeed:
         )
         return False
 
+    def _future(self, ts: datetime, now: datetime, symbol: str, source: str, kind: str) -> bool:
+        """Whether `ts` is more than `FEED_CLOCK_SKEW_S` ahead of `now`; logs it
+        (`feed.future_ts_dropped`, at most once per symbol and source per 60 s)."""
+        if ts <= now + timedelta(seconds=FEED_CLOCK_SKEW_S):
+            return False
+        key = (symbol, source)
+        last = self._future_logged.get(key)
+        if last is None or now - last >= timedelta(seconds=PUBLISH_LOG_EVERY_S):
+            self._future_logged[key] = now
+            log.error(
+                "feed.future_ts_dropped",
+                symbol=symbol,
+                source=source,
+                kind=kind,
+                ts=ts.isoformat(),
+                now=now.isoformat(),
+            )
+        return True
+
     def _observe(self, symbol: str, ts: datetime) -> None:
+        """Record a bar end or quote time, clamped to now: a forming bar's end and a quote
+        up to `FEED_CLOCK_SKEW_S` ahead must not read fresher than now."""
+        ts = min(ts, self._clock())
         if symbol not in self._observed or ts > self._observed[symbol]:
             self._observed[symbol] = ts
 
@@ -741,7 +813,11 @@ class MarketFeed:
         except Exception:
             log.exception("feed.rest_refresh_failed", symbol=symbol)
             return
-        if latest.bar is not None and _valid_bar(latest.bar, source="rest"):
+        if (
+            latest.bar is not None
+            and _valid_bar(latest.bar, source="rest")
+            and not self._future(latest.bar.ts, self._clock(), symbol, "rest_latest", "bar")
+        ):
             self._observe(symbol, latest.bar.ts + ONE_MINUTE)
         if latest.quote is not None:
             self._accept_quote(latest.quote, source="rest")

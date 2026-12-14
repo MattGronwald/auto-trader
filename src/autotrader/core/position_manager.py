@@ -140,6 +140,7 @@ class ExitEngine(Protocol):
 
 class ExitMarketView(Protocol):
     def quote(self, symbol: str) -> Quote | None: ...
+    def quote_effective_ts(self, symbol: str) -> datetime | None: ...
     def is_stale(self, symbol: str) -> bool: ...
     def price_age_s(self, symbol: str) -> float | None: ...
 
@@ -523,10 +524,12 @@ class PositionManager:
 
     def _trusted_bid(self, symbol: str, now: datetime) -> Decimal | None:
         quote = self._market.quote(symbol)
+        effective = self._market.quote_effective_ts(symbol)
         if (
             quote is None
+            or effective is None
             or self._market.is_stale(symbol)
-            or (now - quote.ts).total_seconds() > self._config.feed.stale_alert_s
+            or (now - effective).total_seconds() > self._config.feed.stale_alert_s
         ):
             return None
         return Decimal(str(quote.bid))

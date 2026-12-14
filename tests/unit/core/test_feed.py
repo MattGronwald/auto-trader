@@ -16,6 +16,7 @@ from autotrader.core.bus import DomainEvent, EventBus
 from autotrader.core.feed import (
     BACKFILL_DEADLINE_S,
     DELIVERY_STALL_S,
+    FEED_CLOCK_SKEW_S,
     HISTORY_DEADLINE_S,
     LATE_MINUTES_CAP,
     PUBLISH_LOG_EVERY_S,
@@ -387,6 +388,7 @@ async def test_live_bar_before_the_reconnect_tick_keeps_the_gap(
     clock.now = T0 + 3 * M
     await feed.tick()
     source.is_connected = True
+    clock.now = T0 + 5 * M
     await feed.on_bar(bar(5, 105))  # the stream is back before the next tick
     clock.now = T0 + 5 * M + GRACE
     await feed.tick()
@@ -1146,6 +1148,7 @@ async def test_price_age_is_seconds_since_the_newest_valid_quote_or_bar(
     await feed.on_quote(Quote(symbol=BTC, ts=T0 + M + 4 * S, bid=95.0, ask=94.0))  # crossed
     assert feed.price_age_s(BTC) == 5.0
 
+    clock.now = T0 + 3 * M + 5 * S
     await feed.on_bar(bar(2, 100))  # a newer bar end moves the observation forward
     assert feed.price_age_s(BTC) == (clock.now - (bar(2, 100).ts + M)).total_seconds()
 
@@ -1196,6 +1199,7 @@ async def test_last_trade_found_among_pending_bars(
     clock = Clock(T0 + 30 * M + GRACE)
     feed = make_feed(FakeSource([vbar(0, 100, 1)]), sessions, bus, clock)
     await feed.backfill()
+    clock.now = T0 + 33 * M
     await feed.on_bar(vbar(32, 102, 1))
     await feed.on_bar(vbar(33, 103, 0))
     assert feed.last_trade(BTC) == (102.0, T0 + 33 * M)
@@ -1392,6 +1396,7 @@ async def test_late_minutes_are_pruned_once_they_can_never_win(
     await feed.on_bar(vbar(2, 102, 0))  # an empty repeat leaves no trade to keep
     assert feed.late_minutes(BTC) == 2
     # A finalised traded 12:07 makes every late minute (all before it) unable to win.
+    clock.now = T0 + 7 * M
     await feed.on_bar(vbar(7, 107, 1))
     clock.now = T0 + 10 * M + GRACE
     await feed.tick()
@@ -2113,3 +2118,181 @@ async def test_finalise_skips_a_minute_already_in_history_and_logs_it(
     assert [b.ts for b in feed.history(ETH, "5m")] == [T0]
     assert logged(logs, "feed.finalise_duplicate_skipped") == [("error", BTC, T0.isoformat())]
     assert bars_of(received, BTC) == ["BarClosed BTC/USD 1m 0"]
+
+
+# --- future timestamps, price-age clamp, quote receipt time (spec 3.2) -------------------
+
+
+class FutureSource(FakeSource):
+    """REST that returns every bar it holds, whatever the requested window."""
+
+    async def history(
+        self,
+        symbols: Sequence[str],
+        start: datetime,
+        end: datetime,
+        *,
+        deadline: float = HISTORY_DEADLINE_S,
+        backoff: bool = True,
+    ) -> list[Bar]:
+        self.history_calls.append((tuple(symbols), start, end))
+        return [b for b in self.bars if b.symbol in symbols]
+
+
+def dropped(logs: list[MutableMapping[str, Any]]) -> list[MutableMapping[str, Any]]:
+    return [e for e in logs if e["event"] == "feed.future_ts_dropped"]
+
+
+async def touched(feed: MarketFeed, sessions: async_sessionmaker[AsyncSession]) -> bool:
+    """Whether anything a refused timestamp must not reach was reached."""
+    return bool(
+        await bar_count(sessions)
+        or feed._pending[BTC]
+        or feed._quotes
+        or feed._observed
+        or feed.quote(BTC) is not None
+    )
+
+
+@pytest.mark.parametrize("excess", [0.0, 0.001])
+@pytest.mark.parametrize(
+    ("source_name", "kind"),
+    [
+        ("stream", "bar"),
+        ("stream", "quote"),
+        ("rest_latest", "bar"),
+        ("rest_latest", "quote"),
+        ("rest_verify", "bar"),
+        ("backfill", "bar"),
+    ],
+)
+async def test_future_quote_and_bar_are_refused_per_source(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    source_name: str,
+    kind: str,
+    excess: float,
+) -> None:
+    source = FutureSource()
+    clock = Clock(T0 + 30 * M + GRACE if source_name == "backfill" else T0)
+    feed = make_feed(source, sessions, bus, clock)
+    if source_name == "rest_verify":
+        clock.now = T0 + 5 * M + GRACE
+    now = clock.now
+    ts = now + (FEED_CLOCK_SKEW_S + excess) * S
+    fut_bar = Bar(symbol=BTC, timeframe="1m", ts=ts, open=1, high=2, low=1, close=1, volume=1)
+    fut_quote = Quote(symbol=BTC, ts=ts, bid=1.0, ask=1.1)
+
+    with capture_logs() as logs:
+        if source_name == "stream":
+            await (feed.on_bar(fut_bar) if kind == "bar" else feed.on_quote(fut_quote))
+        elif source_name == "rest_latest":
+            if kind == "bar":
+                source.latest_bar[BTC] = fut_bar
+            else:
+                source.latest_quote[BTC] = fut_quote
+            await feed.tick()
+        elif source_name == "rest_verify":
+            source.bars = [fut_bar]
+            await feed.tick()
+        else:
+            source.bars = [fut_bar]
+            await feed.backfill()
+
+    assert await touched(feed, sessions) is (excess == 0.0)
+    if excess == 0.0:
+        assert dropped(logs) == []
+    else:
+        (entry,) = dropped(logs)
+        assert (entry["symbol"], entry["source"], entry["kind"]) == (BTC, source_name, kind)
+        assert entry["ts"] == ts.isoformat() and entry["now"] == now.isoformat()
+        assert entry["log_level"] == "error"
+
+
+async def test_far_future_quote_no_longer_freezes_later_quotes(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    feed = make_feed(FakeSource(), sessions, bus, Clock(T0))
+    await feed.on_quote(Quote(symbol=BTC, ts=T0 + 60 * M, bid=1.0, ask=1.1))
+    assert feed.quote(BTC) is None
+
+    real = Quote(symbol=BTC, ts=T0, bid=100.0, ask=100.1)
+    await feed.on_quote(real)
+
+    assert feed.quote(BTC) == real
+
+
+async def test_price_age_is_clamped_to_now(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0)
+    feed = make_feed(FakeSource(), sessions, bus, clock)
+
+    await feed.on_bar(bar(0))  # ts = now: its end is 60 s ahead
+    assert feed.price_age_s(BTC) == 0.0
+
+    clock.now = T0 + 5 * S
+    await feed.on_quote(Quote(symbol=BTC, ts=T0 + 50 * S, bid=1.0, ask=1.1))  # ahead, accepted
+    assert feed.price_age_s(BTC) == 0.0
+
+
+async def test_future_ts_log_is_throttled_per_symbol_and_source(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    eth = "ETH/USD"
+    clock = Clock(T0)
+    feed = make_feed(FakeSource(), sessions, bus, clock, symbols=(BTC, eth))
+    ahead = T0 + 10 * M
+
+    def quote(symbol: str) -> Quote:
+        return Quote(symbol=symbol, ts=ahead, bid=1.0, ask=1.1)
+
+    with capture_logs() as logs:
+        await feed.on_quote(quote(BTC))
+        await feed.on_quote(quote(BTC))  # same symbol and source: throttled
+        await feed.on_quote(quote(eth))  # other symbol
+        feed._accept_quote(quote(BTC), source="rest")  # same symbol, other source
+        clock.now += 59 * S
+        await feed.on_quote(quote(BTC))
+        clock.now += 1 * S
+        await feed.on_quote(quote(BTC))  # 60 s after the first
+
+    assert [(e["symbol"], e["now"]) for e in dropped(logs)] == [
+        (BTC, T0.isoformat()),
+        (eth, T0.isoformat()),
+        (BTC, T0.isoformat()),  # the rest source
+        (BTC, (T0 + 60 * S).isoformat()),
+    ]
+
+
+async def test_equal_ts_new_book_is_a_new_observation(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0)
+    feed = make_feed(FakeSource(), sessions, bus, clock)
+    ts = T0 + 30 * S
+    await feed.on_quote(Quote(symbol=BTC, ts=ts, bid=100.0, ask=100.1))
+    assert feed.quote_effective_ts(BTC) == T0
+
+    clock.now = T0 + 10 * S
+    second = Quote(symbol=BTC, ts=ts, bid=100.5, ask=100.6)
+    await feed.on_quote(second)
+
+    assert feed.quote(BTC) == second
+    assert feed.quote_effective_ts(BTC) == T0 + 10 * S
+
+
+async def test_identical_quote_replay_keeps_the_first_receipt(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    clock = Clock(T0)
+    feed = make_feed(FakeSource(), sessions, bus, clock)
+    assert feed.quote_effective_ts(BTC) is None
+    q = Quote(symbol=BTC, ts=T0 + 30 * S, bid=100.0, ask=100.1)
+    await feed.on_quote(q)
+
+    clock.now = T0 + 20 * S
+    await feed.on_quote(q)
+
+    assert feed.quote(BTC) == q
+    assert feed.quote_effective_ts(BTC) == T0  # min(ts, first receipt)

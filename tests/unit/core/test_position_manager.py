@@ -6,7 +6,7 @@ quote fees 25 bps."""
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, MutableMapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
 from typing import Any, cast
@@ -44,6 +44,7 @@ from tests.pm_harness import (
     T0,
     Clock,
     Harness,
+    View,
     app_config,
     event_payloads,
     make_sim,
@@ -921,3 +922,109 @@ async def test_latch_waits_for_at_most_one_feed_publish(
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+# --- exit-side quote age (spec 3.2): the real feed supplies the effective timestamp -------
+
+
+def _feed_on(h: Harness, sessions: async_sessionmaker[AsyncSession], bus: EventBus) -> MarketFeed:
+    """A real feed on the harness clock as the Position Manager's market."""
+    feed = MarketFeed(
+        FakeSource(),
+        sessions,
+        bus,
+        symbols=[BTC],
+        timeframes=["5m"],
+        stale_alert_s=60,
+        clock=h.clock,
+        publish_retry_s=0.01,
+    )
+    h.market = feed
+    h.pm = h.new_pm()
+    return feed
+
+
+async def _bar_now(feed: MarketFeed, h: Harness) -> None:
+    ts = h.clock.now.replace(second=0, microsecond=0)
+    await feed.on_bar(
+        Bar(symbol=BTC, timeframe="1m", ts=ts, open=95, high=95, low=95, close=95, volume=1)
+    )
+
+
+async def test_host_clock_30_s_behind_keeps_bids_and_stops_working(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    feed = _feed_on(h, sessions, bus)
+    pid = await h.open_position()
+    # The host clock is 30 s behind the exchange: every real quote looks 30 s ahead.
+    await feed.on_quote(
+        Quote(symbol=BTC, ts=h.clock.now + timedelta(seconds=30), bid=95.0, ask=95.01)
+    )
+    assert feed.quote(BTC) is not None  # kept, not refused as a future timestamp
+
+    await h.pm.step()
+
+    assert (await h.position(pid)).exit_trigger == "stop"
+
+
+async def test_quote_60_s_ahead_is_trusted_at_once_and_expires_60_s_after_receipt(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    feed = _feed_on(h, sessions, bus)
+    await _bar_now(feed, h)
+    await feed.on_quote(
+        Quote(symbol=BTC, ts=h.clock.now + timedelta(seconds=60), bid=95.0, ask=95.01)
+    )
+    assert h.pm._trusted_bid(BTC, h.clock.now) == D("95.0")
+
+    h.clock.advance(60)
+    await _bar_now(feed, h)  # bars keep the symbol fresh
+    assert h.pm._trusted_bid(BTC, h.clock.now) == D("95.0")
+    h.clock.advance(0.001)
+    assert h.pm._trusted_bid(BTC, h.clock.now) is None
+
+
+async def test_replayed_identical_quote_does_not_extend_trust(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    feed = _feed_on(h, sessions, bus)
+    await _bar_now(feed, h)
+    quote = Quote(symbol=BTC, ts=h.clock.now + timedelta(seconds=60), bid=95.0, ask=95.01)
+    await feed.on_quote(quote)
+
+    h.clock.advance(45)
+    await _bar_now(feed, h)
+    await feed.on_quote(quote)  # the same book again: no new observation
+    assert h.pm._trusted_bid(BTC, h.clock.now) == D("95.0")
+
+    h.clock.advance(15.001)  # receipt + 60.001 s
+    await _bar_now(feed, h)
+    assert h.pm._trusted_bid(BTC, h.clock.now) is None
+
+
+class _EffectiveView(View):
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(clock)
+        self.effective: dict[str, datetime] = {}
+
+    def quote_effective_ts(self, symbol: str) -> datetime | None:
+        return self.effective.get(symbol)
+
+
+async def test_trusted_bid_ages_the_effective_timestamp(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    view = _EffectiveView(h.clock)
+    h.view = view
+    h.pm = h.new_pm()
+    h.quote(BTC, 95.0)  # Quote.ts is now: fresh by the raw timestamp
+    view.effective[BTC] = h.clock.now - timedelta(seconds=60)
+    assert h.pm._trusted_bid(BTC, h.clock.now) == D("95.0")
+    view.effective[BTC] = h.clock.now - timedelta(seconds=60.001)
+    assert h.pm._trusted_bid(BTC, h.clock.now) is None
+    del view.effective[BTC]  # no effective timestamp: no bid
+    assert h.pm._trusted_bid(BTC, h.clock.now) is None
