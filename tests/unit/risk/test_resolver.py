@@ -494,6 +494,20 @@ async def test_rows_without_ownership_proof_are_incidents_without_lookup(
     assert [(await order(sessions, i)).incident for i in rows] == ["no_ownership_proof"] * 3
 
 
+async def test_b_row_from_not_found_without_client_id_is_no_ownership_proof_at_once(
+    sessions: async_sessionmaker[AsyncSession], gate: ControlGate
+) -> None:
+    """Pinned (spec 4.2): a type (b) row whose direct read raised `OrderNotFound` and that has
+    no client id gets no wait and no lookup (a type (a) row is pinned above)."""
+    r = spy_rig(sessions, gate)
+    row = await insert_row(sessions, cid=None, status="new", broker_order_id="sim-404")
+    assert actions(await r.sync_at(0)) == [
+        (row, "start_clock", None),
+        (row, "incident", "no_ownership_proof"),
+    ]
+    assert spy(r).lookups == []
+
+
 async def test_other_journals_order_is_never_linked(
     tmp_path: Path,
     sessions: async_sessionmaker[AsyncSession],

@@ -77,12 +77,16 @@ it succeeds, a lookup links it (type (a)), or it leaves resolution (neither a ca
 failed read); while remembered, every inconclusive outcome at the bound (`lookup_failed`,
 `not_found`, `lookup_inconsistent`, not looked up) becomes the incident `unknown_status`, which
 `repair link` accepts only once the broker order is final. Only `no_ownership_proof` and
-`client_id_mismatch` (both returned before this check) still win. A restart inside the window
-forgets the evidence. A type (a) row (no broker id, e.g. the submit ack carried the unmapped
-status) is remembered from its first lookup that meets the status, so a later failed lookup
-cannot downgrade it to `lookup_failed` (Fable review I1, 2026-11-23). `repair not-submitted`
-refuses an `unknown_status` row. A direct read whose status decodes clears the marker at once,
-even if its executions read then fails; a malformed status read does not (no status decoded).
+`client_id_mismatch` (both returned before this check) still win. A type (b) row without a
+provable client id that is in `_status_unknown` or `_unreadable` skips the lookup and waits for
+the bound (`unknown_status` / `unreadable_order`) unless this pass's direct read was
+`OrderNotFound`, which is `no_ownership_proof` at once (WP 1.6d-1 spec 4.2); a type (a) row
+without one is `no_ownership_proof` at once. A restart inside the window forgets the evidence.
+A type (a) row (no broker id, e.g. the submit ack carried the unmapped status) is remembered
+from its first lookup that meets the status, so a later failed lookup cannot downgrade it to
+`lookup_failed` (Fable review I1, 2026-11-23). `repair not-submitted` refuses an `unknown_status`
+row. A direct read whose status decodes clears the marker at once, even if its executions read
+then fails; a malformed status read does not (no status decoded).
 
 Unreadable order (WP 1.6d-1 spec 4.1): a `MalformedResponse` from a linked row's `get_order` or
 `order_fills` (the broker answered about this order and the answer cannot be used) makes it a
@@ -232,6 +236,9 @@ class _Read:
     resolutions: list[OrderResolution] = field(default_factory=list)
     candidates: list[tuple[Order, Literal["a", "b"]]] = field(default_factory=list)
     incidents: dict[int, str] = field(default_factory=dict)  # unsettled rows already marked
+    # Rows whose direct read raised `OrderNotFound` in this pass (spec 4.2): such a row without
+    # a provable client id is `no_ownership_proof` at once, whatever `_status_unknown` holds.
+    not_found: set[int] = field(default_factory=set)
     # Final rows whose fills read short of the status (spec 6.1); `_resolve` decides them.
     shortfalls: list[Order] = field(default_factory=list)
     # Open self-clearing incident rows (`SELF_CLEARING_INCIDENTS`) due for a re-read: only
@@ -730,6 +737,7 @@ class RiskEngine:
                 self._unreadable.discard(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
+                read.not_found.add(row.id)
                 read.candidates.append((row, "b"))
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
@@ -824,6 +832,7 @@ class RiskEngine:
                 deadline,
                 now,
                 resolutions,
+                read.not_found,
             )
             if reason is None:
                 continue
@@ -930,18 +939,27 @@ class RiskEngine:
         deadline: float,
         now: datetime,
         resolutions: list[OrderResolution],
+        not_found: set[int],
     ) -> IncidentReason | None:
         """One candidate: appends a link, or returns the incident reason (None = wait).
         A direct read or a lookup (either kind of row, type (a) included) that met an
         unmapped status is remembered in `_status_unknown`; read at the bound, after this
         pass's lookup, it makes any inconclusive outcome `unknown_status`. Otherwise a row in
         `_unreadable` (its latest direct read was malformed) becomes `unreadable_order`; a
-        malformed lookup is only `lookup_failed` (spec 4.1)."""
+        malformed lookup is only `lookup_failed` (spec 4.1). A row without a provable client id is
+        `no_ownership_proof` at once, except a type (b) row in `_status_unknown` or `_unreadable`
+        whose direct read this pass was not `OrderNotFound` (`not_found`): it skips the lookup
+        and waits for the bound, then is `unknown_status` / `unreadable_order` (spec 4.2)."""
         cid = row.client_order_id
-        if cid is None or not owns(cid, jid):
+        provable = cid is not None and owns(cid, jid)
+        if not provable and not (
+            kind == "b"
+            and row.id not in not_found
+            and (row.id in self._status_unknown or row.id in self._unreadable)
+        ):
             return "no_ownership_proof"
         outcome: IncidentReason | None = None  # None: not looked up this pass
-        if deadline - self._monotonic() > 0:
+        if cid is not None and provable and deadline - self._monotonic() > 0:
             try:
                 view = await self._within(
                     deadline, partial(self._broker.get_order_by_client_id, cid)
@@ -987,6 +1005,7 @@ class RiskEngine:
         start = row.submitted_at if kind == "a" else since
         if now >= start + self._resolution_timeout:
             # only no_ownership_proof and client_id_mismatch (both returned before this check) win
+            # (a row waiting without a client id is in one of the two sets, spec 4.2)
             if row.id in self._status_unknown:  # read after this pass's lookup (Fable I1)
                 return "unknown_status"
             if row.id in self._unreadable:  # the latest direct read was malformed (4.1)

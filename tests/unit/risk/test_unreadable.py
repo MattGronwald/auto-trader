@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -40,6 +41,7 @@ from autotrader.core.kill import ControlGate
 from autotrader.core.ledger import CashGuard, CashResult, Ledger
 from autotrader.core.repair import commit, prepare_fills_missing
 from autotrader.core.runtime import _snapshot_step
+from autotrader.journal import models as m
 from autotrader.risk.engine import read_order_status
 from autotrader.risk.resolve import SELF_CLEARING_INCIDENTS, entry_client_id
 from autotrader.risk.types import ExitRequest, SyncResult
@@ -523,3 +525,92 @@ async def test_repair_fills_missing_books_a_final_unreadable_order_sell(r: Rig) 
     assert fill.broker_fill_id == f"override:{oid}"
     (event,) = await tr.events(r.sessions, "OrderIncidentCleared")
     assert event.payload["reason"] == "unreadable_order"
+
+
+# --- a linked row without a client id (spec 4.2) ----------------------------------------
+
+
+async def linked_without_client_id(r: Rig) -> tuple[int, str]:
+    """A linked entry (it has a broker id) whose client id is gone (an exit sent without one,
+    `risk.journal_id_missing`)."""
+    row, oid = await tr.acked_entry(r)
+    async with r.sessions() as s, s.begin():
+        await s.execute(update(m.Order).where(m.Order.id == row).values(client_order_id=None))
+    return row, oid
+
+
+async def test_b_row_without_client_id_and_unmapped_status_waits_then_unknown_status(
+    r: Rig,
+) -> None:
+    row, _ = await linked_without_client_id(r)
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-2")]
+    assert tr.actions(await at(r, 40)) == []
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-3")]
+    assert tr.actions(await at(r, 79)) == []
+    assert (await tr.order(r.sessions, row)).incident is None
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-4")]
+    assert tr.actions(await at(r, 80)) == [(row, "incident", "unknown_status")]
+    assert sim(r).lookups == []  # no lookup call at any pass
+
+
+async def test_b_row_without_client_id_and_malformed_read_waits_then_unreadable_order(
+    r: Rig,
+) -> None:
+    row, oid = await linked_without_client_id(r)
+    sim(r).bad_reads.add(oid)
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    assert tr.actions(await at(r, 79)) == []
+    assert tr.actions(await at(r, 80)) == [(row, "incident", "unreadable_order")]
+    assert sim(r).lookups == []
+
+
+async def test_b_row_without_client_id_cleared_by_a_successful_read(r: Rig) -> None:
+    row, _ = await linked_without_client_id(r)
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    assert r.engine._status_unknown == {row}
+    second = await at(r, 80)  # the read succeeds: the evidence is gone, the clock is cleared
+    assert tr.actions(second) == [(row, "clear_clock", None)]
+    assert (r.engine._status_unknown, r.engine._unreadable) == (set(), set())
+    assert (await tr.order(r.sessions, row)).incident is None
+    assert tr.actions(await at(r, 120)) == []
+
+
+async def test_b_row_without_client_id_from_not_found_is_no_ownership_proof_at_once(
+    r: Rig,
+) -> None:
+    row, oid = await linked_without_client_id(r)
+    r.sim.forget(oid)  # OrderNotFound on the direct read
+    assert tr.actions(await at(r, 0)) == [
+        (row, "start_clock", None),
+        (row, "incident", "no_ownership_proof"),
+    ]
+    assert sim(r).lookups == []
+
+
+async def test_b_row_without_client_id_unknown_then_not_found_is_no_ownership_proof(
+    r: Rig,
+) -> None:
+    row, oid = await linked_without_client_id(r)
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    assert r.engine._status_unknown == {row}
+    r.sim.forget(oid)  # pass 2: OrderNotFound; `_status_unknown` still remembers pass 1
+    assert tr.actions(await at(r, 40)) == [(row, "incident", "no_ownership_proof")]
+    assert sim(r).lookups == []
+
+
+async def test_owned_row_keeps_remembered_unknown_status_across_a_not_found_pass(
+    r: Rig,
+) -> None:
+    row, oid = await tr.acked_entry(r)
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    cid = (await tr.order(r.sessions, row)).client_order_id
+    assert cid is not None
+    r.sim.forget(oid)  # pass 2: OrderNotFound; the lookup still finds the order
+    assert tr.actions(await at(r, 40)) == []
+    assert r.engine._status_unknown == {row}
+    assert tr.actions(await at(r, 80)) == [(row, "incident", "unknown_status")]
