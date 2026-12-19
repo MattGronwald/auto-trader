@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -39,7 +39,7 @@ from autotrader.broker.base import (
 from autotrader.broker.sim import FillPlan, SimBroker
 from autotrader.core.bus import EventBus
 from autotrader.core.kill import ControlGate
-from autotrader.core.ledger import CashGuard, CashResult, Ledger
+from autotrader.core.ledger import CashGuard, CashResult, Ledger, verify_unit
 from autotrader.core.repair import commit, prepare_fills_missing
 from autotrader.core.runtime import _snapshot_step
 from autotrader.journal import models as m
@@ -61,7 +61,8 @@ class Unreadable(SimBroker):
     calls of any id (an exception is raised, None reads for real). The asset rules raise
     `MalformedResponse` while `bad_rules` is set; the client-id lookup raises a 429
     (`lookup_fails`) or `MalformedResponse` (`lookup_malformed`), and with `lookup_gate`
-    (started, go) it sets `started` and waits for `go` first. Records every `get_order`
+    (started, go) it sets `started` and waits for `go` first; so does `get_order` with
+    `read_gate`. Records every `get_order`
     (`reads`), `order_fills` (`fill_reads`) and lookup (`lookups`)."""
 
     def __init__(self, **kw: Any) -> None:
@@ -74,12 +75,17 @@ class Unreadable(SimBroker):
         self.lookup_fails = False
         self.lookup_malformed = False
         self.lookup_gate: tuple[asyncio.Event, asyncio.Event] | None = None
+        self.read_gate: tuple[asyncio.Event, asyncio.Event] | None = None
         self.reads: list[str] = []
         self.fill_reads: list[str] = []
         self.lookups: list[str] = []
 
     async def get_order(self, order_id: str) -> OrderStatus:
         self.reads.append(order_id)
+        if self.read_gate is not None:
+            started, go = self.read_gate
+            started.set()
+            await go.wait()
         step = self.read_steps.pop(0) if self.read_steps else None
         if step is not None:
             raise step
@@ -173,6 +179,12 @@ def sync_failed(logs: list[MutableMapping[str, Any]]) -> list[MutableMapping[str
     return [e for e in logs if e["event"] == "risk.order_sync_failed"]
 
 
+def superseded(logs: list[MutableMapping[str, Any]]) -> list[tuple[int, str]]:
+    return [
+        (e["order_row"], e["decision"]) for e in logs if e["event"] == "risk.decision_superseded"
+    ]
+
+
 def test_self_clearing_incidents() -> None:
     assert frozenset({"fills_missing", "unreadable_order"}) == SELF_CLEARING_INCIDENTS
 
@@ -219,10 +231,11 @@ async def test_a_decision_with_an_outdated_clock_writes_no_unreadable_incident(r
 async def test_a_check_reading_the_row_during_the_lookup_leaves_the_pass_its_evidence(
     r: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Codex r1 on PR #59: at the bound the sync pass's direct read is malformed and it awaits
-    the client-id lookup; a concurrent `check()` reads the row cleanly and pauses before its
-    `ledger.apply_all`. The pass still decides from its own read (`unreadable_order`, never
-    `lookup_inconsistent`), and the row books and settles from the check's read."""
+    """Codex r1 on PR #59, WP 1.6d-2 spec 6.2: at the bound the sync pass's direct read is
+    malformed and it awaits the client-id lookup; a concurrent `check()` reads the row cleanly
+    (a full read) and pauses before its `ledger.apply_all`. The newer full read supersedes the
+    pass's decision: no incident (never `lookup_inconsistent` either), the row stays failed,
+    and it books and settles from the check's read."""
     row, oid = await unreadable_entry(r)
     r.clock.now, r.mono.t = NOW + 80 * SEC, 80
     lookup_started, lookup_go = asyncio.Event(), asyncio.Event()
@@ -244,19 +257,18 @@ async def test_a_check_reading_the_row_during_the_lookup_leaves_the_pass_its_evi
     check = asyncio.create_task(r.entry(ETH))
     await asyncio.wait_for(at_ledger.wait(), 1.0)  # the check read the row cleanly
     lookup_go.set()
-    decided = await asyncio.wait_for(sync, 1.0)
-    assert tr.actions(decided) == [(row, "incident", "unreadable_order")]
+    with capture_logs() as logs:
+        decided = await asyncio.wait_for(sync, 1.0)
+    assert tr.actions(decided) == [] and decided.failed == (row,)
+    assert superseded(logs) == [(row, "unreadable_order")]
     await real(decided)
     ledger_go.set()
     await asyncio.wait_for(check, 1.0)
-    assert [e.payload["reason"] for e in await tr.events(r.sessions, "OrderIncident")] == [
-        "unreadable_order"
-    ]
     booked = await tr.order(r.sessions, row)
     assert booked.settled_at is not None
     assert (booked.incident, booked.resolve_since) == (None, None)
-    (cleared,) = await tr.events(r.sessions, "OrderIncidentCleared")
-    assert cleared.payload["reason"] == "unreadable_order"
+    assert await tr.events(r.sessions, "OrderIncident") == []
+    assert await tr.events(r.sessions, "OrderIncidentCleared") == []
 
 
 async def test_decoded_status_then_malformed_fills_ends_unreadable_not_unknown_status(
@@ -334,7 +346,8 @@ class CashSpy(Ledger):
 
 async def test_after_restart_the_cash_fault_stays_and_admission_stays_closed(r: Rig) -> None:
     row, _ = await unreadable_incident(r)
-    ledger = CashSpy(EventBus(r.sessions), r.sessions, clock=r.clock)
+    bus = EventBus(r.sessions)
+    ledger = CashSpy(bus, r.sessions, clock=r.clock)
     engine = te.make_engine_(  # a new process: unhealthy until its first snapshot step
         r.sim,
         r.sessions,
@@ -346,7 +359,7 @@ async def test_after_restart_the_cash_fault_stays_and_admission_stays_closed(r: 
         healthy=False,
     )
     assert engine.cash_fault == "not yet reconciled"
-    again = Rig(r.sim, r.sessions, r.clock, r.mono, ledger, engine, r.gate)
+    again = Rig(r.sim, r.sessions, r.clock, r.mono, ledger, engine, r.gate, bus)
     await again.sync_at(82)
     assert (await tr.order(r.sessions, row)).settled_at is None
     await _snapshot_step(engine, ledger)
@@ -639,8 +652,10 @@ async def test_unmapped_status_of_the_pass_survives_a_concurrent_clean_read(
 ) -> None:
     """Codex r2 on PR #59: a row without a client id meets an unmapped status at 0 s; the sync
     pass pauses in `_resolve` (at `_journal_id`) while a `check()` reads the row cleanly, which
-    clears `_status_unknown`. The pass still waits (its own read is the evidence): only its
-    clock starts, no `no_ownership_proof`, and the row books on a later clean read."""
+    clears `_status_unknown`. The pass never turns that into `no_ownership_proof` (its own read
+    is the evidence), and the newer full read supersedes its clock start (WP 1.6d-2 spec 6.2):
+    nothing is decided, and the row books and settles on a later clean read with no clock to
+    clear."""
     row, _ = await linked_without_client_id(r)
     sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
     real = r.engine._journal_id
@@ -660,12 +675,13 @@ async def test_unmapped_status_of_the_pass_survives_a_concurrent_clean_read(
     assert r.engine._status_unknown == set()
     go.set()
     decided = await asyncio.wait_for(sync, 1.0)
-    assert tr.actions(decided) == [(row, "start_clock", None)]
+    assert tr.actions(decided) == []
     await r.ledger.apply_all(decided)
-    assert (await tr.order(r.sessions, row)).incident is None
+    unclocked = await tr.order(r.sessions, row)
+    assert (unclocked.incident, unclocked.resolve_since) == (None, None)
     r.sim.process_bar(tr.bar(31, BTC))
-    second = await at(r, 2)  # a clean read: books, clears the clock, settles
-    assert tr.actions(second) == [(row, "clear_clock", None)]
+    second = await at(r, 2)  # a clean read: books and settles, no clock to clear
+    assert tr.actions(second) == []
     booked = await tr.order(r.sessions, row)
     assert (booked.incident, booked.resolve_since) == (None, None)
     assert booked.settled_at is not None
@@ -674,8 +690,9 @@ async def test_unmapped_status_of_the_pass_survives_a_concurrent_clean_read(
 
 async def test_unmapped_status_at_the_bound_survives_a_read_during_the_lookup(r: Rig) -> None:
     """Codex r2 on PR #59, at the bound: the pass's direct read meets an unmapped status and it
-    awaits the client-id lookup; a `check()` reads the row cleanly meanwhile. The pass decides
-    from its own read: `unknown_status`, never `lookup_inconsistent`."""
+    awaits the client-id lookup; a `check()` reads the row cleanly meanwhile. That newer full
+    read supersedes the pass's decision (WP 1.6d-2 spec 6.2): no incident, neither
+    `unknown_status` nor `lookup_inconsistent`; the row stays failed."""
     row, _ = await tr.acked_entry(r)
     sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
     assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
@@ -690,7 +707,7 @@ async def test_unmapped_status_at_the_bound_survives_a_read_during_the_lookup(r:
     assert r.engine._status_unknown == set()
     lookup_go.set()
     decided = await asyncio.wait_for(sync, 1.0)
-    assert tr.actions(decided) == [(row, "incident", "unknown_status")]
+    assert tr.actions(decided) == [] and decided.failed == (row,)
 
 
 async def test_b_row_without_client_id_unknown_then_not_found_is_no_ownership_proof(
@@ -717,3 +734,301 @@ async def test_owned_row_keeps_remembered_unknown_status_across_a_not_found_pass
     assert tr.actions(await at(r, 40)) == []
     assert r.engine._status_unknown == {row}
     assert tr.actions(await at(r, 80)) == [(row, "incident", "unknown_status")]
+
+
+# --- a newer full read supersedes a type (b) decision (WP 1.6d-2 spec 6.2) ----------------
+
+EVIDENCE = ["not_found_unknown", "malformed_status", "malformed_fills"]
+REASON = {
+    "not_found_unknown": "unknown_status",
+    "malformed_status": "unreadable_order",
+    "malformed_fills": "unreadable_order",
+}
+
+
+def arm(r: Rig, evidence: str, oid: str) -> None:
+    """The next direct read of `oid` fails with `evidence`: `OrderNotFound` (one `get_order`),
+    a malformed `get_order`, or a decoded `get_order` and a malformed `order_fills`."""
+    if evidence == "not_found_unknown":
+        sim(r).read_steps = [OrderNotFound(f"{oid} (request rid-5)")]
+    elif evidence == "malformed_status":
+        sim(r).bad_reads.add(oid)
+    else:
+        sim(r).bad_fills.add(oid)
+
+
+def disarm(r: Rig, oid: str) -> None:
+    """Every later read of `oid` is full."""
+    sim(r).read_steps = []
+    sim(r).bad_reads.discard(oid)
+    sim(r).bad_fills.discard(oid)
+
+
+async def decision_ahead(r: Rig, evidence: str, unit: str) -> tuple[int, str, float]:
+    """A linked entry filled at the broker (so a full read books and settles it, and reads its
+    fills) and the time of the armed pass that decides `unit` from `evidence`: the clock start
+    at 0 s, or the incident at 80 s after a pass at 0 s started the clock. For
+    `not_found_unknown` an earlier pass the ledger never applied met an unmapped status, so the
+    row is in `_status_unknown` with no clock."""
+    row, oid = await tr.acked_entry(r)
+    r.sim.process_bar(tr.bar(31, BTC))
+    if evidence == "not_found_unknown":
+        sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+        r.clock.now, r.mono.t = NOW, 0
+        await r.engine.sync_orders()  # not applied: no clock
+        assert r.engine._status_unknown == {row}
+    if unit == "start_clock":
+        arm(r, evidence, oid)
+        return row, oid, 0
+    arm(r, evidence, oid)
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    arm(r, evidence, oid)
+    return row, oid, 80
+
+
+def decision(evidence: str, unit: str) -> str:
+    return "start_clock" if unit == "start_clock" else REASON[evidence]
+
+
+def check_paused_at_ledger(
+    r: Rig, monkeypatch: pytest.MonkeyPatch
+) -> tuple[asyncio.Event, asyncio.Event, Any]:
+    """The next `ledger.apply_all` (a `check()`'s, after its read) sets the first event and
+    waits for the second; returns them and the real `apply_all`."""
+    real = r.ledger.apply_all
+    at_ledger, go = asyncio.Event(), asyncio.Event()
+
+    async def paused(result: SyncResult) -> frozenset[str]:
+        at_ledger.set()
+        await go.wait()
+        return await real(result)
+
+    monkeypatch.setattr(r.ledger, "apply_all", paused)
+    return at_ledger, go, real
+
+
+@pytest.mark.parametrize("unit", ["incident", "start_clock"])
+@pytest.mark.parametrize("evidence", EVIDENCE)
+async def test_full_read_before_decide_drops_the_decision(
+    r: Rig, monkeypatch: pytest.MonkeyPatch, evidence: str, unit: str
+) -> None:
+    """Case (1): a `check()` reads the row in full between the pass's read and `_decide`."""
+    row, oid, t = await decision_ahead(r, evidence, unit)
+    real = r.engine._journal_id
+    paused, go = asyncio.Event(), asyncio.Event()
+
+    async def journal_id() -> str | None:
+        if not paused.is_set():  # the sync pass's call, after its read
+            paused.set()
+            await go.wait()
+        return await real()
+
+    monkeypatch.setattr(r.engine, "_journal_id", journal_id)
+    r.clock.now, r.mono.t = NOW + t * SEC, t
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(paused.wait(), 1.0)
+    disarm(r, oid)
+    await r.entry(ETH)  # a full read of the row: books and settles it
+    with capture_logs() as logs:
+        go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+    assert [a for a in tr.actions(decided) if a[0] == row] == []
+    assert row in decided.failed
+    # the check's read also dropped the row from `_status_unknown`: the dropped incident's
+    # reason is what the lookup then says
+    expected = decision(evidence, unit)
+    if (evidence, unit) == ("not_found_unknown", "incident"):
+        expected = "lookup_inconsistent"
+    assert superseded(logs) == [(row, expected)]
+    await r.ledger.apply_all(decided)
+    booked = await tr.order(r.sessions, row)
+    assert (booked.incident, booked.resolve_since) == (None, None)
+    assert booked.settled_at is not None
+    assert await tr.events(r.sessions, "OrderIncident") == []
+
+
+@pytest.mark.parametrize("unit", ["incident", "start_clock"])
+@pytest.mark.parametrize("evidence", EVIDENCE)
+async def test_full_read_between_decide_and_apply_drops_at_ledger(
+    r: Rig, monkeypatch: pytest.MonkeyPatch, evidence: str, unit: str
+) -> None:
+    """Case (2): the pass has decided; a `check()` reads the row in full and pauses before its
+    own ledger apply (so its `clear_clock` has not run); then the pass's decision is applied:
+    the ledger drops it."""
+    row, oid, t = await decision_ahead(r, evidence, unit)
+    before = (await tr.order(r.sessions, row)).resolve_since
+    r.clock.now, r.mono.t = NOW + t * SEC, t
+    decided = await r.engine.sync_orders()
+    assert [a for a in tr.actions(decided) if a[0] == row] == [
+        (row, unit, None if unit == "start_clock" else REASON[evidence])
+    ]
+    (made,) = (x for x in decided.resolutions if x.order_row_id == row)
+    assert made.read_seq is not None
+    disarm(r, oid)
+    at_ledger, ledger_go, real = check_paused_at_ledger(r, monkeypatch)
+    check = asyncio.create_task(r.entry(ETH))
+    await asyncio.wait_for(at_ledger.wait(), 1.0)  # the check read the row in full
+    with capture_logs() as logs:
+        await real(decided)
+    assert superseded(logs) == [(row, decision(evidence, unit))]
+    kept = await tr.order(r.sessions, row)
+    assert (kept.incident, kept.resolve_since, kept.settled_at) == (None, before, None)
+    assert await tr.events(r.sessions, "OrderIncident") == []
+    ledger_go.set()
+    await asyncio.wait_for(check, 1.0)
+    booked = await tr.order(r.sessions, row)
+    assert (booked.incident, booked.resolve_since) == (None, None)
+    assert booked.settled_at is not None
+
+
+@pytest.mark.parametrize("unit", ["incident", "start_clock"])
+@pytest.mark.parametrize("evidence", EVIDENCE)
+async def test_full_read_while_build_waits_for_bus_lock_drops(
+    r: Rig, monkeypatch: pytest.MonkeyPatch, evidence: str, unit: str
+) -> None:
+    """Case (3): the decision's unit waits for the bus lock (held by a gated unit) while a
+    `check()` reads the row in full; once the lock is free, the build drops the decision."""
+    row, oid, t = await decision_ahead(r, evidence, unit)
+    before = (await tr.order(r.sessions, row)).resolve_since
+    r.clock.now, r.mono.t = NOW + t * SEC, t
+    decided = await r.engine.sync_orders()
+    disarm(r, oid)
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(session: AsyncSession) -> None:
+        held.set()
+        await release.wait()
+
+    holder = asyncio.create_task(r.bus.publish_tx(hold, verify_unit))
+    await asyncio.wait_for(held.wait(), 1.0)
+    apply = asyncio.create_task(r.ledger.apply_resolutions(decided.resolutions))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not apply.done()  # waiting for the bus lock
+    at_ledger, ledger_go, _ = check_paused_at_ledger(r, monkeypatch)
+    check = asyncio.create_task(r.entry(ETH))
+    await asyncio.wait_for(at_ledger.wait(), 1.0)  # the check read the row in full
+    with capture_logs() as logs:
+        release.set()
+        assert await asyncio.wait_for(holder, 1.0) is None
+        await asyncio.wait_for(apply, 1.0)
+    assert superseded(logs) == [(row, decision(evidence, unit))]
+    kept = await tr.order(r.sessions, row)
+    assert (kept.incident, kept.resolve_since) == (None, before)
+    assert await tr.events(r.sessions, "OrderIncident") == []
+    ledger_go.set()
+    await asyncio.wait_for(check, 1.0)
+    assert (await tr.order(r.sessions, row)).settled_at is not None
+
+
+@pytest.mark.parametrize("evidence", EVIDENCE)
+async def test_full_read_after_build_started_does_not_drop(r: Rig, evidence: str) -> None:
+    """Case (4): a `check()` read that loaded the row before the incident committed and
+    completes after the build ran does not supersede it: the incident stands (fail closed),
+    and the check's `clear_clock` finds no clock to clear, as today."""
+    row, oid, t = await decision_ahead(r, evidence, "incident")
+    r.clock.now, r.mono.t = NOW + t * SEC, t
+    decided = await r.engine.sync_orders()
+    disarm(r, oid)
+    started, go = asyncio.Event(), asyncio.Event()
+    sim(r).read_gate = (started, go)
+    check = asyncio.create_task(r.entry(ETH))
+    await asyncio.wait_for(started.wait(), 1.0)  # the check's read of the row is in flight
+    sim(r).read_gate = None
+    with capture_logs() as logs:
+        await r.ledger.apply_all(decided)
+        go.set()
+        await asyncio.wait_for(check, 1.0)
+    assert superseded(logs) == []
+    (incident,) = await tr.events(r.sessions, "OrderIncident")
+    assert incident.payload["reason"] == REASON[evidence]
+    assert (await tr.order(r.sessions, row)).resolve_since is None
+
+
+async def test_own_decode_before_malformed_fills_never_supersedes_itself(r: Rig) -> None:
+    """The pass's own `get_order` decodes, its `order_fills` is malformed: a status without
+    fills is no full read, so the pass's decision stands, `unreadable_order` at the bound."""
+    row, _, t = await decision_ahead(r, "malformed_fills", "incident")
+    with capture_logs() as logs:
+        last = await at(r, t)
+    assert tr.actions(last) == [(row, "incident", "unreadable_order")]
+    assert superseded(logs) == []
+    assert (await tr.order(r.sessions, row)).incident == "unreadable_order"
+
+
+async def test_concurrent_check_with_failing_fills_does_not_supersede(
+    r: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `check()` that reads the row between the pass's read and `_decide` decodes its status
+    but its fills read is malformed too: no full read, the pass's incident commits."""
+    row, _, t = await decision_ahead(r, "malformed_fills", "incident")
+    real = r.engine._journal_id
+    paused, go = asyncio.Event(), asyncio.Event()
+
+    async def journal_id() -> str | None:
+        if not paused.is_set():
+            paused.set()
+            await go.wait()
+        return await real()
+
+    monkeypatch.setattr(r.engine, "_journal_id", journal_id)
+    r.clock.now, r.mono.t = NOW + t * SEC, t
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(paused.wait(), 1.0)
+    await r.entry(ETH)  # its read of the row fails on the fills
+    with capture_logs() as logs:
+        go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+        await r.ledger.apply_all(decided)
+    assert tr.actions(decided) == [(row, "incident", "unreadable_order")]
+    assert superseded(logs) == []
+    assert (await tr.order(r.sessions, row)).incident == "unreadable_order"
+
+
+async def test_superseded_clock_start_leaves_resolve_since_unset(r: Rig) -> None:
+    """A clock start decided from a malformed read, then a full read before the ledger
+    applies it: no clock; an unsuperseded one persists with no event."""
+    row, oid, _ = await decision_ahead(r, "malformed_status", "start_clock")
+    r.clock.now, r.mono.t = NOW, 0
+    decided = await r.engine.sync_orders()
+    assert tr.actions(decided) == [(row, "start_clock", None)]
+    disarm(r, oid)
+    r.engine.reads.full_read(row)  # a full read completed after the pass's read started
+    await r.ledger.apply_resolutions(decided.resolutions)
+    assert (await tr.order(r.sessions, row)).resolve_since is None
+    events = await event_count(r)
+    arm(r, "malformed_status", oid)
+    assert tr.actions(await at(r, 1)) == [(row, "start_clock", None)]
+    assert (await tr.order(r.sessions, row)).resolve_since == NOW + 1 * SEC
+    assert await event_count(r) == events
+
+
+async def event_count(r: Rig) -> int:
+    async with r.sessions() as s:
+        return len(list(await s.scalars(select(m.Event.id))))
+
+
+async def test_waiting_row_logs_no_superseded(r: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clocked row inside its window decides nothing: a concurrent full read drops nothing,
+    so nothing is logged."""
+    row, oid, _ = await decision_ahead(r, "malformed_status", "incident")
+    real = r.engine._journal_id
+    paused, go = asyncio.Event(), asyncio.Event()
+
+    async def journal_id() -> str | None:
+        if not paused.is_set():
+            paused.set()
+            await go.wait()
+        return await real()
+
+    monkeypatch.setattr(r.engine, "_journal_id", journal_id)
+    r.clock.now, r.mono.t = NOW + 40 * SEC, 40
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(paused.wait(), 1.0)
+    disarm(r, oid)
+    await r.entry(ETH)
+    with capture_logs() as logs:
+        go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+    assert [a for a in tr.actions(decided) if a[0] == row] == []
+    assert superseded(logs) == []

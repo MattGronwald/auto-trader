@@ -154,6 +154,10 @@ class OrderResolution(_Frozen):
     reason: IncidentReason | None = None  # incident only
     # clear_clock and type (b) incidents: the resolve_since the decision observed
     clock: AwareDatetime | None = None
+    # start_clock and type (b) incidents: the `ReadSequence` value at the start of the read
+    # the decision came from; the ledger drops the decision when a newer full read of the row
+    # superseded it (WP 1.6d-2 spec 6.2). None for every other resolution.
+    read_seq: int | None = None
 
 
 class SyncResult(_Frozen):

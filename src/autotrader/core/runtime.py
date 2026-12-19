@@ -96,6 +96,7 @@ from autotrader.core.supervise import Freshness, Loop, Supervisor
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker
 from autotrader.risk.engine import RiskEngine
+from autotrader.risk.reads import ReadSequence
 
 log = structlog.get_logger(__name__)
 
@@ -389,7 +390,10 @@ async def run_core(
                 timeframe=profile.timeframes.signal,
                 rules=[r.id for r in profile.signal_rules],
             )
-        ledger = Ledger(bus, sessions)  # shared by the engine and the sync loop
+        # one read order for both, so the ledger drops a type (b) decision a newer full read
+        # superseded (WP 1.6d-2 spec 6.2)
+        reads = ReadSequence()
+        ledger = Ledger(bus, sessions, reads=reads)  # shared by the engine and the sync loop
         risk = RiskEngine(
             broker,
             profile=profile,
@@ -401,6 +405,7 @@ async def run_core(
             ledger=ledger,
             trading_day_tz=cfg.trading_day_tz,
             snapshot_interval_s=snapshot_s,  # freshness bound and baseline window: 2x this
+            reads=reads,
         )
         log.info("risk.engine_ready", mode=cfg.mode)
         can_trade = risk.can_place_orders()

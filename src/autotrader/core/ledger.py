@@ -54,7 +54,17 @@ incident only once (`OrderIncident`), a type (a) incident only while the row is 
 still holds the clock its decision observed, and a `fills_missing` incident (WP 1.6b spec 6.1)
 only while the row still has the decision's broker id and a final status; a clock start never
 moves an existing clock, and a clear only erases the clock it observed. A write that matched
-no row writes nothing and publishes nothing.
+no row writes nothing and publishes nothing. A clock start commits under the bus lock through
+`EventBus.commit_tx` (no event); an incident through `publish_tx`.
+
+Superseded decisions (WP 1.6d-2 spec 6.2): a clock start or type (b) incident carries
+`read_seq`, the Risk Engine's `ReadSequence` value when the read it was decided from started.
+Under the bus lock, right before its `UPDATE` (in the clock start's write and the incident's
+build), the ledger asks the engine's shared `ReadSequence` whether a full read of the row
+completed since; if so it logs `risk.decision_superseded` (`order_row`, `decision`) and writes
+nothing. This is the one Python check before a resolver write, and it reads process memory, not
+the journal. A full read that completes after that point supersedes nothing: the write stands.
+Without a `ReadSequence` (`reads=None`) nothing is ever superseded.
 
 Booking never touches an incident row other than a self-clearing one
 (`SELF_CLEARING_INCIDENTS`: `fills_missing`, WP 1.6b spec 6.1, and `unreadable_order`, WP 1.6d-1
@@ -101,6 +111,7 @@ from autotrader.journal import repo
 from autotrader.journal.models import ControlState, Order, Position, RiskDecision, SymbolDust
 from autotrader.journal.models import Event as EventRow
 from autotrader.journal.models import Fill as FillRow
+from autotrader.risk.reads import ReadSequence
 from autotrader.risk.resolve import SELF_CLEARING_INCIDENTS
 from autotrader.risk.types import FINAL, OrderResolution, OrderUpdate, SyncResult
 
@@ -475,10 +486,13 @@ class Ledger:
         sessions: async_sessionmaker[AsyncSession],
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        reads: ReadSequence | None = None,
     ) -> None:
         self._bus = bus
         self._sessions = sessions
         self._clock = clock
+        # The Risk Engine's read order (WP 1.6d-2 spec 6.2); None: nothing is ever superseded.
+        self._reads = reads
 
     # --- orders ------------------------------------------------------------------------
 
@@ -556,8 +570,24 @@ class Ledger:
                 )
                 await session.commit()
 
-    @staticmethod
-    async def _start_clock(session: AsyncSession, r: OrderResolution) -> bool:
+    def _superseded(self, r: OrderResolution) -> bool:
+        """Whether a full read of the row completed after the read `r` was decided from
+        (WP 1.6d-2 spec 6.2); asked under the bus lock, right before the write. Logs
+        `risk.decision_superseded` when it did."""
+        if (
+            r.read_seq is None
+            or self._reads is None
+            or not self._reads.superseded(r.order_row_id, r.read_seq)
+        ):
+            return False
+        log.info(
+            "risk.decision_superseded", order_row=r.order_row_id, decision=r.reason or r.action
+        )
+        return True
+
+    async def _start_clock(self, session: AsyncSession, r: OrderResolution) -> bool:
+        if self._superseded(r):
+            return False
         result = cast(
             CursorResult[Any],
             await session.execute(
@@ -628,6 +658,8 @@ class Ledger:
             guard.append(Order.status.in_(_TYPE_A_STATUSES))
 
         async def build(session: AsyncSession) -> DomainEvent | None:
+            if self._superseded(r):
+                return None
             result = cast(
                 CursorResult[Any],
                 await session.execute(

@@ -52,6 +52,7 @@ from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
 from autotrader.risk.checks import check_entry
 from autotrader.risk.engine import Accounting, Gate, OrderResult, RiskEngine
+from autotrader.risk.reads import ReadSequence
 from autotrader.risk.types import (
     CancelResult,
     EntryIntent,
@@ -215,8 +216,10 @@ def make_engine_(
     healthy: bool = True,
     order_visibility_allowance_s: float = 60.0,
     order_resolution_timeout_s: float = 80.0,
+    reads: ReadSequence | None = None,
 ) -> RiskEngine:
     clock = clock or Clock(NOW)
+    reads = reads or ReadSequence()  # shared with the default ledger, as in `run core`
     view = view or FakeView()
     if view.clock is None:  # unpinned feed timestamps follow the engine clock (fresh)
         view.clock = clock
@@ -228,13 +231,14 @@ def make_engine_(
         gate=gate,
         market=view,
         sessions=sessions,
-        ledger=ledger or Ledger(EventBus(sessions), sessions, clock=clock),
+        ledger=ledger or Ledger(EventBus(sessions), sessions, clock=clock, reads=reads),
         trading_day_tz=tz,
         clock=clock,
         io_timeout_s=io_timeout_s,
         monotonic=time.monotonic if monotonic is None else monotonic,
         order_visibility_allowance_s=order_visibility_allowance_s,
         order_resolution_timeout_s=order_resolution_timeout_s,
+        reads=reads,
     )
     if healthy:  # a fresh loop snapshot and a reconciled cash step (spec 2026-11-09 4, 5.2)
         engine.last_snapshot_at = (time.monotonic if monotonic is None else monotonic)()

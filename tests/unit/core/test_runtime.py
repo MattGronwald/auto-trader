@@ -274,6 +274,39 @@ async def test_run_core_persists_bars_and_responds_to_kill_file(
     assert [p["timeframe"] for p in closed].count("1m") == 2
 
 
+async def test_ledger_and_engine_share_one_read_sequence(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP 1.6d-2 spec 6.2: the ledger asks the engine's read order under the bus lock."""
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    ledgers: list[Ledger] = []
+    engines: list[RiskEngine] = []
+
+    class RecordingLedger(Ledger):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            ledgers.append(self)
+
+    class RecordingEngine(RiskEngine):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            engines.append(self)
+
+    monkeypatch.setattr(runtime, "Ledger", RecordingLedger)
+    monkeypatch.setattr(runtime, "RiskEngine", RecordingEngine)
+    control, _ = make_control()
+    task = start_core(cfg, lock, control)
+    try:
+        await _wait_for(lambda: bool(_named(buf, "core.started")))
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=5) == EXIT_CLEAN
+    (ledger,) = ledgers
+    (risk,) = engines
+    assert ledger._reads is risk.reads
+
+
 async def test_dead_stream_stops_the_core_with_an_error(cfg: AppConfig, lock: JournalLock) -> None:
     buf = io.StringIO()
     configure_logging(stream=buf)

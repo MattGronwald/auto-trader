@@ -477,7 +477,10 @@ waits: the bound is 80 s from `submitted_at`
 for (a), or from the first `OrderNotFound` / `UnknownOrderStatus` / unusable read (persisted as `resolve_since`, restart-safe) for (b).
 Past it, or at once on a mismatch, the row becomes an incident: `risk.order_incident` (error),
 an `OrderIncident` event, and a reminder `risk.order_incident_open` every 60 s while it is
-unsettled. While a (b) row is within its bound, entries fail closed on all symbols; afterwards
+unsettled. A (b) clock start or incident is dropped, with `risk.decision_superseded` (info,
+`order_row`, `decision`), when a full read of the row (status and fills) completed after the
+read it was decided from started; the row stays in resolution and the next pass decides again.
+No action is needed. A read that completes after the write does not undo it. While a (b) row is within its bound, entries fail closed on all symbols; afterwards
 the incident itself blocks only its own symbol, like an (a) incident. That holds only while the
 core keeps running: after a restart (and every repair needs one, the core must be stopped) the
 cash check is `skipped` while any row is unsettled, so `cash reconciliation failed` rejects
