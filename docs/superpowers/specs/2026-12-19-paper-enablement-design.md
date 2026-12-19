@@ -211,7 +211,9 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
 - The core polls once per second (**builder call** where: a small runtime loop or the
   readiness loop). It reads `entry_requested` without the lock and takes the write lock only
   when a request is present, so an idle core opens no write transaction per second (SQLite
-  single writer). The poll holds no lock an exit uses and never blocks on the runner.
+  single writer). The poll holds no lock an exit uses. It runs in its own loop task and awaits the
+  operator admission inline (bounded by the gate's step timeout, expiry re-checked after it), so a
+  slow admission delays only the next poll, never an exit or another loop.
 
 ### 5.3 The operator cycle
 

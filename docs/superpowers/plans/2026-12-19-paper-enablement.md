@@ -279,7 +279,9 @@ async def test_start_clock_guard_unchanged(...):  # incident / settled / clock a
 - Modify: `src/autotrader/risk/types.py:145-157` (`OrderResolution`)
 - Modify: `src/autotrader/risk/engine.py` (`__init__`, `_read`, `_read_order`, `_resolve`; module docstring section on `_status_unknown`)
 - Modify: `src/autotrader/core/ledger.py` (`__init__`, `_incident` build, `start_clock` write)
-- Test: `tests/unit/risk/test_reads.py` (new), `tests/unit/risk/test_resolver.py`, `tests/unit/risk/test_unreadable.py`, `tests/unit/core/test_ledger.py`
+- Modify: `src/autotrader/core/runtime.py` (one shared `ReadSequence` for the ledger and the engine, so
+  the fix is live in `run core` from this commit on)
+- Test: `tests/unit/risk/test_reads.py` (new), `tests/unit/risk/test_resolver.py`, `tests/unit/risk/test_unreadable.py`, `tests/unit/core/test_ledger.py`, `tests/unit/core/test_runtime.py`
 
 **Interfaces:**
 - Produces (`risk/reads.py`):
@@ -327,6 +329,9 @@ async def test_own_decode_before_malformed_fills_never_supersedes_itself(): ...
 async def test_concurrent_check_with_failing_fills_does_not_supersede(): ...
 async def test_superseded_clock_start_leaves_resolve_since_unset(): ...
 async def test_type_a_rows_unaffected(): ...  # type (a) link/incident carry read_seq None
+async def test_waiting_row_logs_no_superseded(): ...  # a row inside its window with nothing decided: no log line
+# test_runtime.py
+async def test_ledger_and_engine_share_one_read_sequence(...):    # ledger._reads is risk.reads
 ```
 
 - [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/risk/test_reads.py tests/unit/risk/test_resolver.py tests/unit/risk/test_unreadable.py tests/unit/core/test_ledger.py -k "supersed or reads" -v`.
@@ -336,14 +341,17 @@ async def test_type_a_rows_unaffected(): ...  # type (a) link/incident carry rea
     `start = self._reads.start()` and keep it in a new `_Read.read_start: dict[int, int]`.
   - `_read_order` calls `self._reads.full_read(row.id)` just before it returns. It skips this when
     the fills read was skipped through the `fills_override` failure path: a status without fills
-    is not a full read. Because this sits inside `_read_order`, the reads from `check()`'s `_sync`,
+    is not a full read, although today that read still emits `clear_clock`. This is the
+    conservative reading of spec 6.2; say so in the engine docstring so the two definitions do
+    not drift apart. Because this sits inside `_read_order`, the reads from `check()`'s `_sync`,
     from the sync loop and from `_reread_incidents` all stamp.
   - `_resolve`, for a kind `b` candidate after `_decide`: if
     `self._reads.superseded(row.id, read.read_start[row.id])`, remove this row's `start_clock`
     appended in this pass, skip its incident, keep the row in `failed`, and log
     `risk.decision_superseded` (`order_row`, `decision` = the reason or `"start_clock"`).
     Otherwise attach `read_seq=read.read_start[row.id]` to its `start_clock` and incident
-    resolutions.
+    resolutions. Log only when something was dropped (a `start_clock` appended in this pass or a
+    non-None reason); a row that is merely waiting has no decision and gets no log line.
   - `_read` calls `self._reads.forget(unsettled)` next to its other per-row pruning, so stamps
     of rows that left the unsettled set are dropped.
   - Ledger `_incident` build and `start_clock` write: when `r.read_seq is not None` and
@@ -352,6 +360,8 @@ async def test_type_a_rows_unaffected(): ...  # type (a) link/incident carry rea
   - Rewrite the engine module docstring paragraph on `_status_unknown` evidence (lines ~76-91) and
     the PLAN §4 claim. A decision that a newer full read supersedes is now dropped, so the "still
     open" text is removed and replaced by the rule above.
+  - Runtime: `reads = ReadSequence()`, passed to `Ledger(..., reads=reads)` and
+    `RiskEngine(..., reads=reads)`.
 
 - [ ] **Step 4: Run the tests and see them pass**; full suite. Confirm `risk/` coverage is still 100 %
   with `uv run pytest --cov=autotrader.risk --cov-branch --cov-fail-under=100 tests/unit/risk`
@@ -390,7 +400,10 @@ async def test_scanner_intent_without_not_after_unchanged(...):
   `RiskDecision(reasons=("request stale",))` the same way the state-unavailable path does, and
   return it. In the `late` tuple, add `("request stale",)` when `not_after` is set and
   `self._clock() > intent.not_after`. This is a synchronous read, and no await is added before the
-  submit.
+  submit. `not_after` is compared against the wall clock (the request's `ts` is a wall-clock time
+  written by another process), unlike the neighbouring age re-check, which adds monotonic time.
+  A wall-clock step back between the take and the submit could stretch the 30 s by that step; this
+  is accepted and stated in one docstring sentence (the instance id covers restarts).
 
 - [ ] **Step 4: Run the tests and see them pass**; full suite + `risk/` coverage.
 
@@ -406,7 +419,7 @@ async def test_scanner_intent_without_not_after_unchanged(...):
 - Modify: `src/autotrader/journal/repo.py` (`strategy_trade_stats`, new `cycle_for_request`)
 - Modify: `src/autotrader/core/runtime.py` (pass `orders=cfg.broker.orders` to `CycleRunner`: the
   parameter is required, so this lands with it)
-- Test: `tests/unit/core/test_cycle.py`, `tests/unit/core/test_operator.py` (new), `tests/unit/journal/test_repo.py`, and the four `CycleRunner(` call sites (`tests/unit/core/test_cycle.py`, `tests/integration/test_cycle_runner.py`, `test_startup_admission.py`, `test_runner_ledger_race.py`)
+- Test: `tests/unit/core/test_cycle.py`, `tests/unit/core/test_operator.py` (new), `tests/unit/journal/test_repo.py`, the four `CycleRunner(` call sites (`tests/unit/core/test_cycle.py`, `tests/integration/test_cycle_runner.py`, `test_startup_admission.py`, `test_runner_ledger_race.py`), and `tests/unit/core/test_runtime.py`: its `cfg` fixture loads the repo's `config.yaml` (`orders: "off"` since Task 1), so the `run_core` tests that wait for `cycle.admitted` (around lines 2002, 2164, 2453, 2474) set `broker.orders` to `"on"` (fixture parameter or `model_copy`)
 
 **Interfaces:**
 - Produces (`core/operator.py`):
@@ -437,6 +450,11 @@ async def test_scanner_intent_without_not_after_unchanged(...):
   - `async def on_operator(self, request: EntryRequest) -> EntryAnswer` with
     `EntryAnswer = Admitted(cycle_id: int) | Dropped(reason: str)` (frozen dataclasses in
     `core/operator.py`). It raises on unexpected errors; the caller (Task 7) reconciles.
+    Its first line is a positive predicate: `if self._orders == "off": return Dropped("broker.orders is off")`
+    (the core checks again, whatever the CLI saw: spec 5.1, 5.3). It sets `_admitting_started`,
+    as `_admit` does (the `recover()` guard). If `_closing` turns true after the cycle row
+    committed, it logs `_not_started` and returns `Admitted(cycle_id)`: the row exists, and
+    reconciliation would say the same.
   - Operator cycle row: `rule_id=OPERATOR_RULE_ID`,
     `signal_features={"_source": "operator", "_request_id": id, "_request_ts": ts.isoformat(), "stop_pct": str, "tp_pct": str, "size_fraction": str, "reason": reason}`.
 - Produces (`journal/repo.py`): `async def cycle_for_request(session, request_id: str) -> int | None`.
@@ -449,14 +467,15 @@ async def test_scanner_intent_without_not_after_unchanged(...):
 # test_cycle.py
 @pytest.mark.parametrize("orders", ["off", "operator"])
 async def test_scanner_candidate_dropped_unless_orders_on(orders):
-    # open admission; candidate -> no cycle; cycle.dropped reason
-    # "scanner admission off (broker.orders: operator)" for operator; for off the runner is
-    # also disabled ("broker cannot place orders") and that blocked reason is logged first
+    # open admission, nothing disabled; candidate -> no cycle; cycle.dropped reason
+    # "scanner admission off (broker.orders: <orders>)"
 async def test_scanner_candidate_admitted_with_orders_on(): ...
 async def test_operator_entry_admitted_and_filled_through_check(...):
     # orders "operator", SimBroker; on_operator -> Admitted(id); join(); cycle FILLED;
     # cycle rule_id "operator", signal_features["_request_id"] == request.request_id;
     # the intent passed to check() has not_after == request.expires_at, stop/tp from percents
+async def test_operator_entry_dropped_under_orders_off(): ...    # SimBroker, open admission -> Dropped("broker.orders is off"), no cycle
+async def test_operator_admitted_when_closing_after_commit(): ... # close() races the commit -> Admitted(id), no task started
 async def test_operator_entry_blocked_by_closed_admission(): ...  # Dropped("startup reconciliation pending")
 async def test_operator_entry_blocked_by_gate(): ...              # Dropped("entries blocked: trading paused ...")
 async def test_operator_entry_caps_apply(): ...                   # open cycle on symbol -> Dropped("open cycle on symbol")
@@ -495,7 +514,7 @@ async def test_cycle_for_request_finds_only_operator_cycle_with_that_id(): ...
   - Update the module docstring: admission now applies to both sources, and the `orders` gate is
     described.
 
-- [ ] **Step 4: Run the tests and see them pass**; full suite (all four runner call sites now pass `orders="on"`).
+- [ ] **Step 4: Run the tests and see them pass**; full suite (all four runner call sites now pass `orders="on"`, and the runtime admission tests run with `orders: "on"`).
 
 - [ ] **Step 5: Commit** — `git commit -m "feat: runner admits operator entries; scanner admission only under broker.orders on (spec 4, 5.3)"`
 
@@ -512,9 +531,9 @@ async def test_cycle_for_request_finds_only_operator_cycle_with_that_id(): ...
 - Produces:
   ```python
   ENTRY_REQUESTED_KEY = "entry_requested"; ENTRY_RESULT_KEY = "entry_result"; CORE_INSTANCE_KEY = "core_instance"
-  ENTRY_REQUEST_MAX_AGE_S = 30.0; ENTRY_REQUEST_FUTURE_S = 2.0; ENTRY_POLL_S = 1.0
+  ENTRY_REQUEST_MAX_AGE_S = 30.0; ENTRY_REQUEST_FUTURE_S = 2.0; ENTRY_POLL_S = 1.0  # the loop interval (Task 9)
   class EntryRequestRefused(Exception)            # message is the CLI's text
-  def parse_entry_request(value: object) -> EntryRequest | None   # None also for JSON null
+  def parse_entry_request(value: object) -> EntryRequest | None   # caller tests the raw value for null first; None = malformed
   async def lock_entry_state(session) -> None     # UPDATE entry_requested SET key=key (as flatten)
   async def request_entry(sessions, *, symbol, stop_pct, tp_pct, size_fraction, reason, now) -> EntryRequest
       # raises EntryRequestRefused("no core has run against this journal") / ("an entry request is pending (ts …)")
@@ -554,23 +573,35 @@ async def test_result_write_is_compare_and_set(): ...              # result for 
 async def test_idle_poll_opens_no_write_transaction(): ...         # spy on lock_entry_state: not called when entry_requested is null
 async def test_malformed_request_is_taken_and_dropped(): ...       # dropped "malformed request"; next valid request runs
 async def test_clear_own_request_compare_and_clear(): ...          # other id -> False, value unchanged
+# a `taken` with nothing in memory is reconciled from the journal (each followed by a fresh request that runs):
+async def test_take_commit_raises_after_committing_is_reconciled(): ...  # cycle_for_request None -> dropped "admission failed: unknown"
+async def test_expired_answer_write_fails_once_then_written(): ...
+async def test_malformed_drop_write_fails_once_then_written(): ...
+async def test_malformed_request_logged_once_per_take(): ...
 ```
 
 - [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/core/test_operator.py -v`.
 
 - [ ] **Step 3: Implement**
-  - `step()`:
-    1. If a settled request still has no final answer in memory, retry the answer write (a known
-       `Admitted` / `Dropped`), or reconcile it (raised admission: `cycle_for_request` →
-       `admitted` + id, else `dropped: admission failed: <type>`). Then return; the next request
-       waits.
-    2. Read `entry_requested` without the lock. If it is null, return.
-    3. Under `lock_entry_state`: re-read it. If `entry_result.outcome == "taken"`, roll back and
-       return. Otherwise set `entry_requested` to null and write `taken`, then commit.
+  - `step()` is awaited inline by its own supervised loop task, so no admission is in flight when a
+    step starts: any `taken` seen at the start of a step is settled. Reconciliation therefore reads
+    the journal, not only memory:
+    1. Read `entry_result` without the lock. If its outcome is `taken`, reconcile it under the lock
+       (CAS on `request_id` and `taken`): the answer remembered in memory for that `request_id`
+       if there is one (an `Admitted` / `Dropped` / `expired` / malformed `dropped` whose write
+       failed, or the type of a raised admission); else `cycle_for_request` → `admitted` + id;
+       else `dropped` with `admission failed: <type>` when the type is remembered, `admission
+       failed: unknown` when nothing is (e.g. the take's commit raised but committed). Then
+       return; the next request waits. A failed reconciliation write is retried next step.
+    2. Read `entry_requested` without the lock. If the raw value is null, return.
+    3. Under `lock_entry_state`: re-read it (and `entry_result`; if it reads `taken`, roll back and
+       return: step 1 handles it next time). Set `entry_requested` to null and write `taken`, then
+       commit. Parse the value once, here (a malformed value is logged once).
     4. Classify the request as expired when `now > expires_at`, when `ts > now + 2 s`, or when
        `core_instance != self.instance`. An expired request gets the `expired` answer by CAS.
     5. Otherwise call `runner.on_operator(request)` inside `try/except Exception`, keep the answer
-       in memory, and CAS-write it.
+       (or the exception type) in memory keyed by `request_id`, and CAS-write it. The memory entry
+       is dropped once a final answer is written.
   - Every answer write is a CAS under the lock on `entry_result.request_id == id and outcome == "taken"`.
   - `start()` writes `core_instance = uuid4().hex` under the lock. It then reconciles a stranded
     `taken`: `cycle_for_request` gives `admitted`, otherwise `dropped: core restarted`. A failed
@@ -590,10 +621,13 @@ async def test_clear_own_request_compare_and_clear(): ...          # other id ->
 
 **Files:**
 - Modify: `src/autotrader/cli.py` (new `accept_app` Typer group, command `entry`)
-- Test: `tests/unit/test_cli.py`
+- Modify: `src/autotrader/journal/repo.py` (new `entry_order_for_cycle`)
+- Test: `tests/unit/test_cli.py`, `tests/unit/journal/test_repo.py`
 
 **Interfaces:**
 - Consumes: `request_entry`, `clear_own_request`, `read_entry_result`, `repo.cycle_for_request`, `IO_TIMEOUT_S`, `ENTRY_REQUEST_MAX_AGE_S`.
+- Produces: `repo.entry_order_for_cycle(session, cycle_id: int) -> Order | None` (the cycle's
+  `side == "buy"` row; there is at most one).
 - Produces: `autotrader accept entry SYMBOL --stop-pct P --tp-pct Q [--size-fraction F] [--reason TEXT] [-c CONFIG] [--wait-s S (hidden, default 60)]`.
 
 - [ ] **Step 1: Write the failing tests** (use `runner.invoke`; a fake core is a background thread or task that answers `entry_result`, as the flatten tests use the held journal lock)
@@ -613,6 +647,9 @@ def test_admitted_without_order_row_exits_1(tmp_path): ...           # cycle REJ
 def test_timeout_before_take_clears_own_request(tmp_path): ...       # prints "cleared"; entry_requested null
 def test_timeout_after_take_reports_taken(tmp_path): ...             # prints "taken, no result"; exits 1
 def test_result_for_other_request_falls_back_to_cycle_lookup(tmp_path): ...
+def test_timeout_after_admitted_prints_cycle_and_order_row(tmp_path): ...  # cycle still RISK_CHECK, row pending -> "cycle <id>: RISK_CHECK" + row id/status, exit 1
+# test_repo.py
+async def test_entry_order_for_cycle_returns_the_buy_row(): ...
 ```
 
 - [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/test_cli.py -k accept -v`.
@@ -626,11 +663,12 @@ def test_result_for_other_request_falls_back_to_cycle_lookup(tmp_path): ...
     1. Wait for `entry_result.request_id == own`.
     2. On `admitted`, wait until the cycle has left `NEW`…`RISK_CHECK`.
     3. If no answer arrives, or the answer names another id, look up `cycle_for_request`.
-  - Judge the outcome from the order row. Add `repo.entry_order_for_cycle(session, cycle_id) -> Order | None`
-    (the cycle's `side == "buy"` row; there is at most one) with a test in `tests/unit/journal/test_repo.py`. Exit 0 only when the row status is not in {`rejected`,
+  - Judge the outcome from the order row (`repo.entry_order_for_cycle`). Exit 0 only when the row status is not in {`rejected`,
     `not_submitted`} **and** the cycle is `SUBMITTED` or `FILLED`. Everything else exits 1.
-  - On timeout, call `clear_own_request` and print `request cleared` or `request taken, no
-    result`, then exit 1.
+  - On timeout with a known cycle (an `admitted` answer, or one found by `cycle_for_request`),
+    print `cycle <id>: <state>` plus the order row id and status when one exists, and exit 1: an
+    order may be live. Otherwise call `clear_own_request` and print `request cleared` or `request
+    taken, no result`, then exit 1.
 
 - [ ] **Step 4: Run the tests and see them pass**; full suite.
 
@@ -645,13 +683,12 @@ def test_result_for_other_request_falls_back_to_cycle_lookup(tmp_path): ...
 - Test: `tests/unit/core/test_runtime.py`
 
 **Interfaces:**
-- Consumes: `ReadSequence`, `Ledger(reads=)`, `RiskEngine(reads=)`, `CycleRunner(orders=)`, `OperatorEntries`.
+- Consumes: `CycleRunner(orders=)`, `OperatorEntries`. (The shared `ReadSequence` landed in Task 4.)
 
 - [ ] **Step 1: Write the failing tests**
 
 ```python
 async def test_core_logs_orders_value(...):                       # core.orders orders="operator"
-async def test_ledger_and_engine_share_one_read_sequence(...):    # ledger._reads is risk.reads
 async def test_operator_entries_loop_runs_and_admits(...):        # SimBroker, orders "operator", request written -> cycle FILLED
 async def test_core_instance_written_before_first_poll(...):
 async def test_operator_start_failure_disables_operator_entries_only(...):
@@ -659,17 +696,15 @@ async def test_operator_start_failure_disables_operator_entries_only(...):
 async def test_operator_poll_never_blocks_exits(...):             # a hung admitter: positions.manage keeps stepping
 ```
 
-- [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/core/test_runtime.py -k "orders or operator or read_sequence" -v`.
+- [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/core/test_runtime.py -k "orders or operator" -v`.
 
 - [ ] **Step 3: Implement**
-  - Create `reads = ReadSequence()` and pass it to `Ledger(..., reads=reads)` and
-    `RiskEngine(..., reads=reads)`.
   - (`CycleRunner(..., orders=cfg.broker.orders)` landed in Task 6.) Log
     `core.orders orders=<value>` right after `core.broker_connected`.
   - `operator = OperatorEntries(sessions, runner)`, and `await operator.start()` after
-    `runner.recover()`. If it fails, log `operator.disabled` (with exc_info) and do not add the
+    `runner.recover()` and before the `if control.requested:` line ("no await from here on"). If it fails, log `operator.disabled` (with exc_info) and do not add the
     loop.
-  - Add `Loop("operator.entries", operator.step, tick_s, SYNC_STALL_S)`.
+  - Add `Loop("operator.entries", operator.step, ENTRY_POLL_S, SYNC_STALL_S)`.
   - The runner's `admission disabled: broker cannot place orders` stays and covers `off`.
   - Rewrite the module docstring's "With `AlpacaBroker`, order writes are off…" claims.
 
@@ -692,7 +727,13 @@ async def test_operator_poll_never_blocks_exits(...):             # a hung admit
   `record` in a later minute it logs `alpaca.request_rate` for the previous minute (`api`,
   `minute`, `requests`, `by_template`, `limit`, `remaining`, `reset`). `flush()` (called from
   `aclose`) logs the open minute. A minute without requests is never logged.
-- `_AlpacaClient.__init__(..., clock: Callable[[], datetime] = lambda: datetime.now(UTC))`.
+- `_AlpacaClient.__init__(..., clock: Callable[[], datetime] = lambda: datetime.now(UTC))`, passed
+  through by `AlpacaHttp.__init__` and `AlpacaDataHttp.__init__` (so tests can inject it).
+- `record` logs a finished minute **before** it folds in the new response's headers, so the line
+  carries the last headers seen in that minute (the spec 7.2 comparison needs this). Requests that
+  end in `CancelledError` are counted and also reported as `cancelled` in the line: a cancel
+  during connect sent nothing, so the total is conservative for the 160/min check and `cancelled`
+  tells how far it may exceed what Alpaca counted.
 
 - [ ] **Step 1: Look up the header names.** Read Alpaca's current trading-API and market-data
   rate-limit docs and record the exact header names. Do not write them from memory. Put them in a
@@ -709,6 +750,8 @@ async def test_non_2xx_counted_with_headers(...):           # 429 with headers -
 async def test_no_log_for_minute_without_requests(...):
 async def test_flush_on_aclose_logs_open_minute(...):
 async def test_data_client_logs_api_data(...):              # api="data"
+async def test_boundary_line_carries_previous_minutes_headers(...):
+async def test_cancelled_counted_and_reported(...):          # cancelled == 1 in the line
 ```
 
 - [ ] **Step 3: Run them and watch them fail** — `uv run pytest tests/unit/broker/test_alpaca_http.py tests/unit/broker/test_alpaca_data.py -k request_rate -v`.
@@ -732,9 +775,9 @@ async def test_data_client_logs_api_data(...):              # api="data"
 
 **Interfaces:**
 - Produces:
-  - `Loop.interval_s: float | Callable[[], float]`. The supervisor reads it after each step;
-    a callable that raises falls back to the last good value, logged once
-    `<name>.interval_failed`.
+  - `Loop.interval_s: float | Callable[[], float]`. The supervisor reads it after each step. The
+    callable must not raise (the runtime's reads a bool); a raising one is a bug, handled like a
+    raising step: logged `<name>.step_failed` and the loop continues with no pause.
   - `PositionManager.reads_holdings_every_step: bool`, a property backed by a flag that each step
     sets in `_control_phase`. It is True iff a flatten request is pending, or a kill is active with
     `config.kill_flatten`. It starts False, and a step whose control read raised leaves the value
@@ -746,7 +789,7 @@ async def test_data_client_logs_api_data(...):              # api="data"
 ```python
 # test_supervise.py
 async def test_callable_interval_read_after_each_step(...):   # fake clock; starts at 0, 2, 5, 8 when callable switches 2->3
-async def test_callable_interval_raising_keeps_last_value(...):
+async def test_callable_interval_raising_logged_and_loop_continues(...):
 # test_position_manager_control.py
 async def test_flag_set_while_flatten_pending_and_cleared_after(...):
 async def test_flag_set_under_kill_with_kill_flatten(...):
@@ -793,7 +836,10 @@ async def test_sync_step_back_to_2s_once_cleared(...):
   for the acceptance observations (filled in by Task 13).
 - [ ] **Step 5: PLAN, CLAUDE.md, decisions.** Delete the closed §4 "1.6d-2 before writes" items
   (late-bar, unknown-status evidence; the request-rate, shared-budget and 401/429 items close in
-  Task 13 with their outcomes). Update CLAUDE.md's `run core` line and add the `accept entry`
+  Task 13 with their outcomes). The "No submit queued after the pre-submit re-check" item closes
+  too: no task adds a queue or an await there (Tasks 5 and 10 checked); record that in SPEC's
+  broker section. Add the entry-request keys (`entry_requested`, `entry_result`) to the pre-live
+  "`SELECT ... FOR UPDATE` flatten guards" follow-up. Update CLAUDE.md's `run core` line and add the `accept entry`
   command line. Set D29's status to `accepted`.
 - [ ] **Step 6: Commit** — `git commit -m "docs: 1.6d-2 enablement in SPEC, runbook, PLAN, CLAUDE.md; D29 accepted"`
 
@@ -813,8 +859,10 @@ each command and reads the logs, but places no order on its own initiative.
   stops the WP and goes back to the owner.
 - [ ] **Step 3:** Record best-effort items if they occur. Move the ones not observed into PLAN
   follow-ups with their gate.
-- [ ] **Step 4:** Set the PLAN 1.6d-2 row to `done, PR #N`. Close the request-rate, shared-budget
-  and 401/429 follow-ups, with their outcomes in alpaca-notes or SPEC.
+- [ ] **Step 4:** Set the PLAN 1.6d-2 row to `done, PR #N`. Close the request-rate and shared-budget
+  follow-ups, with their outcomes in alpaca-notes or SPEC. The 401/429 item closes only if one
+  occurred and the owner decided on it (D29 (5)); otherwise it moves to the follow-ups with its
+  gate, like the other best-effort items.
 - [ ] **Step 5:** `orders: "on"` only after the owner says so (stage 3); it is a config edit, not
   part of the PR.
 - [ ] **Step 6: Commit** — `git commit -m "docs: 1.6d-2 paper acceptance observations"`
