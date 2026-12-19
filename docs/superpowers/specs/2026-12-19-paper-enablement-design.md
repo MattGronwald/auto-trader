@@ -9,7 +9,9 @@ review of PR #60 (owner go): pre-start requests expire, stranded `taken` answers
 the send guarantee is "no submission starts after expiry", the CLI judges by the order row, the
 superseded-decision filter runs under the bus lock, separate measurement windows, a dynamic
 sync interval; after the Codex re-review: requests bound to a core instance id, the running
-core reconciles a settled admission's answer, an eventless bus commit for the clock start. Choices D29 does not fix are
+core reconciles a settled admission's answer, an eventless bus commit for the clock start; in the
+implementation plan (owner, Codex note on PR #60), requests are correlated by a `request_id`, `ts`
+only bounds their age. Choices D29 does not fix are
 marked **(builder call)** or **(my call)**: the second kind was made while writing this spec and
 is open to the owner's review.
 
@@ -126,16 +128,17 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   Bad input exits 2 before anything is written.
 - Refused (exit 2) when the config read by the CLI has `broker.orders: off` or `mode` other than
   `paper`. The core checks again (§5.3): the CLI's view of the config is advisory.
-- Writes `entry_requested = {symbol, stop_pct, tp_pct, size_fraction, reason, source: "cli",
-  ts, core_instance}` (the id read from `control_state.core_instance`, §5.2; none written yet
+- Writes `entry_requested = {request_id, symbol, stop_pct, tp_pct, size_fraction, reason, source:
+  "cli", ts, core_instance}` (`request_id` a fresh uuid4 hex, the request's identity; `ts` serves
+  only its expiry) (the id read from `control_state.core_instance`, §5.2; none written yet
   exits 1 with "no core has run against this journal") into `control_state` under the same state lock as flatten (`lock_flatten_state` or a
   shared helper, **builder call**). A pending request is never replaced: a second CLI call while
   one is pending exits 1 with "an entry request is pending (ts …)".
 - Waits up to 60 s in total (hidden `--wait-s`, as `flatten`; must exceed
   `ENTRY_REQUEST_MAX_AGE_S` + the engine I/O budget, 30 + 10 s, and the CLI refuses a smaller
-  value) for `entry_result` with the same `request_ts`, then, if admitted, for the cycle to leave
+  value) for `entry_result` with the same `request_id`, then, if admitted, for the cycle to leave
   `NEW`…`RISK_CHECK`. If `entry_result` names another request or no `admitted` answer arrives,
-  it also looks for a cycle whose `signal_features._request_ts` is its `ts`. Prints the result:
+  it also looks for a cycle whose `signal_features._request_id` is its `request_id`. Prints the result:
   `dropped: <reason>`, or `cycle <id>: <state> (<reason>)` plus the order row id and status when
   one exists. The outcome is judged from the persisted order row as well as the cycle state:
   the runner commits `SUBMITTED` before `REJECTED` even for a `rejected` / `not_submitted`
@@ -143,17 +146,17 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   order row, exits 1 whatever the cycle state reads. Exit 0 only when an order row exists with
   any other status and the cycle is `SUBMITTED` or `FILLED`. Test: the second transition held
   while the CLI polls.
-- On timeout it clears its own request if it is still pending (compare-and-clear on `ts`) and
+- On timeout it clears its own request if it is still pending (compare-and-clear on `request_id`) and
   prints whether it cleared it or the core had already taken it. No submission starts after
   the request's expiry (§5.2), and a started submission is bounded by the engine I/O budget
   (10 s), so nothing reaches Alpaca after the CLI gave up.
 
 ### 5.2 Request protocol
 
-- Keys: `entry_requested` (the pending request or JSON null) and `entry_result` (`{request_ts,
-  outcome, cycle_id?, reason?}`, outcome `taken` | `admitted` | `dropped` | `expired`).
+- Keys: `entry_requested` (the pending request or JSON null) and `entry_result` (`{request_id,
+  request_ts, outcome, cycle_id?, reason?}`, outcome `taken` | `admitted` | `dropped` | `expired`).
 - **At most once.** The core takes a request in one transaction under the state lock: read it,
-  set `entry_requested` to null, write `entry_result = {request_ts, outcome: "taken"}`. Only then
+  set `entry_requested` to null, write `entry_result = {request_id, request_ts, outcome: "taken"}`. Only then
   does it try admission. A crash after the take loses the request (the CLI reports "taken, no
   result"); it never runs twice.
 - **Expiry.** A request expires at `expires_at = ts + ENTRY_REQUEST_MAX_AGE_S` (30 s, by the
@@ -183,8 +186,8 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   window. The transport is not changed (owner, review of PR #60).
 - **One request at a time.** The core takes the next request only after the previous one has
   its final answer (`admitted`, `dropped` or `expired`). Every result write is a
-  compare-and-set under the state lock: it writes only if `entry_result.request_ts` is its own
-  request's `ts` (or, for the take, after the previous answer is final). A CLI call made while a
+  compare-and-set under the state lock: it writes only if `entry_result.request_id` is its own
+  request's `request_id` (or, for the take, after the previous answer is final). A CLI call made while a
   taken request awaits its answer is accepted and waits its turn.
 - **No stranded `taken`.** One reconciliation rule finalises a `taken` answer whose final
   write did not happen, in two places:
@@ -193,9 +196,9 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
     `entry_result` still reads `taken` for a settled request;
   - at startup, before the first poll.
 
-  The rule: `admitted` + `cycle_id` if a cycle carries that `signal_features._request_ts`,
+  The rule: `admitted` + `cycle_id` if a cycle carries that `signal_features._request_id`,
   else `dropped` (`admission failed: <type>` or `core restarted`). The write is a
-  compare-and-set under the state lock on both the request's `ts` and the outcome still being
+  compare-and-set under the state lock on both the request's `request_id` and the outcome still being
   `taken`. Admission is never replayed. A write that fails is retried at the next poll; until
   it succeeds the next request waits (fail closed, no entry). Tests: a failed `admitted` write
   after the cycle was created (reconciled to `admitted`, and the cycle's order goes out once);
@@ -220,7 +223,7 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   `broker.orders: off` the core answers `dropped: broker.orders is off` (the runner's
   `broker cannot place orders` disable reason covers it too).
 - **Cycle row:** `rule_id = "operator"`; `signal_features = {"_source": "operator",
-  "_request_ts": ts, "stop_pct", "tp_pct", "size_fraction", "reason"}`. `cycle.admitted` logs
+  "_request_id": request_id, "_request_ts": ts, "stop_pct", "tp_pct", "size_fraction", "reason"}`. `cycle.admitted` logs
   `source="operator"`. `"operator"` is reserved: the profile loader refuses a signal rule with
   that id (**my call**).
 - **States:** `NEW → ENRICHING` (the unchanged `_enrich`: stale symbol, missing ask or ATR
