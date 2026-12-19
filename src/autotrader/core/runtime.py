@@ -27,7 +27,8 @@ backfill does not stop the core: it logs `feed.backfill_failed`, leaves the scan
 and disables admission until a restart. `start()` builds the Cycle Runner with admission closed
 and runs `recover()` before the stream starts; a failing `recover()` disables admission and a
 drop-only handler logs every candidate in place of the runner. A broker that cannot place orders
-also disables admission. The supervised `admission.ready` loop opens admission once
+also disables admission. The runner gets `broker.orders` (spec 2026-12-19 4): it admits scanner
+candidates only under `on`. The supervised `admission.ready` loop opens admission once
 `AdmissionReadiness` (`core/admission.py`) sees a completed cash check, a later Position Manager
 step that evaluated every held position and a passed holdings check. The exits never depend on
 admission, the backfill or `recover()`. Teardown closes the runner first (`runner.close`); a
@@ -419,6 +420,7 @@ async def run_core(
             bus=bus,
             sessions=sessions,
             trading_day_tz=cfg.trading_day_tz,
+            orders=cfg.broker.orders,
         )
         disabled: list[str] = []
         if not can_trade:

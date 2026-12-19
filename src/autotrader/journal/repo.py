@@ -22,7 +22,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from autotrader.core.config import StrategyProfile
+from autotrader.core.config import OPERATOR_RULE_ID, StrategyProfile
 from autotrader.core.types import Bar
 from autotrader.journal.models import (
     BarRow,
@@ -664,14 +664,31 @@ async def day_start_equity(session: AsyncSession, day_start: datetime) -> Decima
 
 
 async def strategy_trade_stats(session: AsyncSession, strategy_id: int) -> tuple[int, int]:
-    """(closed trades, wins) of a strategy; a win is realized P&L > 0 after fees."""
+    """(closed trades, wins) of a strategy; a win is realized P&L > 0 after fees.
+
+    Operator cycles are not strategy evidence (spec 2026-12-19 5.3): their outcomes never
+    become p for scanner cycles."""
     closed = (
         select(Position.realized_pnl)
         .join(Cycle, Position.cycle_id == Cycle.id)
-        .where(Cycle.strategy_id == strategy_id, Position.closed_at.is_not(None))
+        .where(
+            Cycle.strategy_id == strategy_id,
+            Cycle.rule_id != OPERATOR_RULE_ID,
+            Position.closed_at.is_not(None),
+        )
     )
     pnls = list(await session.scalars(closed))
     return len(pnls), sum(1 for p in pnls if p is not None and p > 0)
+
+
+async def cycle_for_request(session: AsyncSession, request_id: str) -> int | None:
+    """The operator cycle admitted for an entry request (spec 2026-12-19 5.2), if any."""
+    return await session.scalar(
+        select(Cycle.id).where(
+            Cycle.rule_id == OPERATOR_RULE_ID,
+            Cycle.signal_features["_request_id"].as_string() == request_id,
+        )
+    )
 
 
 async def trusted_day_start_equity(

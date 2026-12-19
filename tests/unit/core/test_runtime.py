@@ -163,6 +163,11 @@ def cfg(tmp_path: Path) -> AppConfig:
     return config
 
 
+def _orders_on(cfg: AppConfig) -> AppConfig:
+    """The repo's config.yaml keeps `broker.orders: "off"`; scanner admission needs `on`."""
+    return cfg.model_copy(update={"broker": cfg.broker.model_copy(update={"orders": "on"})})
+
+
 @pytest.fixture
 def lock(cfg: AppConfig) -> Iterator[JournalLock]:
     held = acquire(cfg.database.url, wait_s=0)
@@ -2160,6 +2165,7 @@ async def test_candidate_before_readiness_is_dropped_and_after_is_admitted(
     """Spec test 12 through the scanner: BarClosed -> scanner -> CandidateSignal -> runner.
     The 5m BarClosed is published on the core's bus (the feed announces a 5m bar only when
     a wall-clock window closes), for a breakout bar the backfill put in the feed's history."""
+    cfg = _orders_on(cfg)
     buf = io.StringIO()
     configure_logging(stream=buf)
     buses = _record_bus(monkeypatch)
@@ -2419,6 +2425,7 @@ async def _hang_a_check_and_stop(
 ) -> int:
     """Admission opens for real, one candidate is admitted and hangs in `check()`'s submit,
     then the stop is requested with a 3 s shutdown budget. Returns the exit code."""
+    cfg = _orders_on(cfg)
     engine = make_engine(cfg.database.url)
     try:  # a trusted day-start baseline, so check() approves the entry
         await seed_baseline(make_sessionmaker(engine), datetime.now(UTC))

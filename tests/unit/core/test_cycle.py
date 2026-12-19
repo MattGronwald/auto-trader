@@ -18,9 +18,16 @@ from structlog.testing import capture_logs
 from autotrader.agents.stub import StubBuy, StubSkip
 from autotrader.core import cycle as cycle_module
 from autotrader.core.bus import CommitUncertain, EventBus
-from autotrader.core.config import RUNNER_CLOSE_BUDGET_S, StrategyProfile, parse_profile
+from autotrader.core.config import (
+    OPERATOR_RULE_ID,
+    RUNNER_CLOSE_BUDGET_S,
+    OrdersMode,
+    StrategyProfile,
+    parse_profile,
+)
 from autotrader.core.cycle import CycleRunner, CycleSnapshot, CycleState, Decision, _Cursor
 from autotrader.core.kill import ControlGate, ControlStatus, write_kill_file
+from autotrader.core.operator import Admitted, Dropped, EntryRequest
 from autotrader.core.scanner import CandidateSignal
 from autotrader.core.types import Bar, Quote
 from autotrader.journal import models as m
@@ -91,6 +98,16 @@ class Clock:
         self.now = now
 
     def __call__(self) -> datetime:
+        return self.now
+
+
+class Mono:
+    """The runner's monotonic clock, independent of the wall `Clock`."""
+
+    def __init__(self, now: float = 5000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
         return self.now
 
 
@@ -206,6 +223,8 @@ async def make_runner(
     decide: Callable[[CandidateSignal, CycleSnapshot], Awaitable[Decision]] | None = None,
     step_timeout_s: float = 30.0,
     admit: bool = True,
+    orders: OrdersMode = "on",
+    monotonic: Callable[[], float] | None = None,
 ) -> CycleRunner:
     runner = CycleRunner(
         profile=profile(max_cycles),
@@ -218,6 +237,8 @@ async def make_runner(
         decide=decide,
         clock=clock or Clock(),
         step_timeout_s=step_timeout_s,
+        orders=orders,
+        monotonic=monotonic or Mono(),
     )
     if admit:
         await runner.recover()
@@ -289,7 +310,7 @@ async def test_approved_entry_ends_submitted_with_a_full_audit_trail(
     runner = await make_runner(sessions, bus, gate, risk, strategy_id)
     cid = await new_cycle(sessions, strategy_id)
 
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
 
     assert (await cycle_row(sessions, cid)).state == "SUBMITTED"
     trail = await transitions(sessions, cid)
@@ -325,7 +346,7 @@ async def test_order_status_mapping(
 ) -> None:
     runner = await make_runner(sessions, bus, gate, FakeRisk(approved(status)), strategy_id)
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == (final, reason)
 
@@ -339,7 +360,7 @@ async def test_risk_rejection_ends_rejected_with_the_first_reason(
     rejected = OrderResult(RiskDecision(approved=False, reasons=("expectancy -1 <= 0", "x")))
     runner = await make_runner(sessions, bus, gate, FakeRisk(rejected), strategy_id)
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == ("REJECTED", "expectancy -1 <= 0")
 
@@ -353,7 +374,7 @@ async def test_check_exception_is_error_and_never_retried(
     risk = FakeRisk(RuntimeError("boom"))
     runner = await make_runner(sessions, bus, gate, risk, strategy_id)
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == ("ERROR", "RISK_CHECK: RuntimeError")
     assert len(risk.calls) == 1
@@ -368,7 +389,7 @@ async def test_stub_skip_is_rejected(
     risk = FakeRisk()
     runner = await make_runner(sessions, bus, gate, risk, strategy_id)
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate(score=0.3))
+    await runner._run(cid, runner._scanner_entry(candidate(score=0.3)))
     row = await cycle_row(sessions, cid)
     assert row.state == "REJECTED"
     assert row.reject_reason is not None and row.reject_reason.startswith("decision: skip (")
@@ -410,7 +431,7 @@ async def test_enrichment_failures_expire(
     risk = FakeRisk()
     runner = await make_runner(sessions, bus, gate, risk, strategy_id, market=market)
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == ("EXPIRED", reason)
     assert risk.calls == []
@@ -435,7 +456,7 @@ async def test_signal_gone_stale_while_deciding_expires_without_check(
         sessions, bus, gate, risk, strategy_id, clock=clock, decide=slow_decide
     )
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == ("EXPIRED", "signal stale")
     assert edges(await transitions(sessions, cid))[-1] == ("RISK_CHECK", "EXPIRED")
@@ -461,7 +482,7 @@ async def test_step_timeout_is_error_and_not_retried(
         sessions, bus, gate, FakeRisk(), strategy_id, decide=hang, step_timeout_s=1.0
     )
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == ("ERROR", "DECIDING: timeout")
     assert calls == 1
@@ -493,7 +514,7 @@ async def test_write_failure_before_check_falls_back_to_error(
     risk = FakeRisk()
     runner = await make_runner(sessions, bus, gate, risk, strategy_id)
     cid = await new_cycle(sessions, strategy_id)
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     row = await cycle_row(sessions, cid)
     assert (row.state, row.reject_reason) == ("ERROR", "transition write failed")
     assert risk.calls == []
@@ -517,7 +538,7 @@ async def test_write_failure_after_check_keeps_the_last_committed_state(
     runner = await make_runner(sessions, bus, gate, FakeRisk(approved(status)), strategy_id)
     cid = await new_cycle(sessions, strategy_id)
     with capture_logs() as logs:
-        await runner._run(cid, candidate())
+        await runner._run(cid, runner._scanner_entry(candidate()))
     assert (await cycle_row(sessions, cid)).state == stays
     assert all(p["to_state"] != "ERROR" for p in await transitions(sessions, cid))
     assert any(e["event"] == "cycle.stuck" for e in logs)
@@ -533,7 +554,7 @@ async def test_uncertain_commit_on_a_transition_suspends_admission_without_fallb
     runner = await make_runner(sessions, hbus, gate, FakeRisk(), strategy_id)
     cid = await new_cycle(sessions, strategy_id)
     hook.fail_before = 1  # NEW -> ENRICHING does not commit; read-back sees NEW
-    await runner._run(cid, candidate())
+    await runner._run(cid, runner._scanner_entry(candidate()))
     assert runner.admission_suspended
     assert (await cycle_row(sessions, cid)).state == "NEW"
     assert await transitions(sessions, cid) == []  # no fallback ERROR write
@@ -816,7 +837,7 @@ async def test_suspension_by_a_surviving_unit_stops_an_admission_queued_on_the_b
     release = asyncio.Event()
     hook.block_before = release  # SOL's NEW -> ENRICHING unit parks holding the bus lock
     hook.fail_before = 1  # ... and then does not commit; the read-back sees NEW
-    running = asyncio.create_task(runner._run(sol, candidate(SOL)))
+    running = asyncio.create_task(runner._run(sol, runner._scanner_entry(candidate(SOL))))
     await hook.reached.wait()
     running.cancel()  # the publishing caller goes away; the bus-owned unit survives
     with pytest.raises(asyncio.CancelledError):
@@ -1104,7 +1125,7 @@ async def test_a_cycle_the_ledger_completed_first_is_not_stuck(
     runner = await make_runner(sessions, bus, gate, LedgerFirstRisk(sessions), strategy_id)
     cid = await new_cycle(sessions, strategy_id)
     with capture_logs() as logs:
-        await runner._run(cid, candidate())
+        await runner._run(cid, runner._scanner_entry(candidate()))
     assert (await cycle_row(sessions, cid)).state == "FILLED"
     names = [e["event"] for e in logs]
     assert "cycle.completed_elsewhere" in names
@@ -1218,3 +1239,276 @@ async def test_recover_after_a_closed_runner_dropped_a_candidate_raises(
 
 def test_runner_uses_the_config_close_budget() -> None:
     assert cycle_module.CLOSE_BUDGET_S == RUNNER_CLOSE_BUDGET_S
+
+
+# --- broker.orders and operator entries (WP 1.6d-2, spec 2026-12-19 4, 5.3) ---------
+
+
+def entry_request(symbol: str = BTC, ts: datetime = NOW, mono: float = 5000.0) -> EntryRequest:
+    return EntryRequest(
+        request_id="f" * 32,
+        symbol=symbol,
+        stop_pct=D("2"),
+        tp_pct=D("4"),
+        size_fraction=D("0.5"),
+        reason="manual test",
+        source="cli",
+        ts=ts,
+        mono=mono,
+        core_instance="core-1",
+    )
+
+
+class SteppingGate:
+    """Open gate that runs `step` while admission awaits it (time passes in the gate)."""
+
+    def __init__(self, step: Callable[[], None]) -> None:
+        self.step = step
+
+    async def status(self, now: datetime | None = None) -> ControlStatus:
+        self.step()
+        return ControlStatus(killed=False, reasons=())
+
+
+@pytest.mark.parametrize("orders", ["off", "operator"])
+async def test_scanner_candidate_dropped_unless_orders_on(
+    orders: OrdersMode,
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    risk = FakeRisk()
+    runner = await make_runner(sessions, bus, gate, risk, strategy_id, orders=orders)
+    with capture_logs() as logs:
+        await runner.on_candidate(candidate())
+    assert dropped(logs) == [f"scanner admission off (broker.orders: {orders})"]
+    (drop,) = [e for e in logs if e["event"] == "cycle.dropped"]
+    assert drop["source"] == "scanner"
+    assert await all_cycles(sessions) == []
+    assert risk.calls == []
+
+
+async def test_scanner_candidate_admitted_with_orders_on(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    runner = await make_runner(sessions, bus, gate, FakeRisk(), strategy_id, orders="on")
+    with capture_logs() as logs:
+        await runner.on_candidate(candidate())
+        await runner.join()
+    assert dropped(logs) == []
+    (row,) = await all_cycles(sessions)
+    assert (row.rule_id, row.state) == ("r1", "SUBMITTED")
+
+
+async def test_operator_entry_admitted_with_its_request_on_the_row(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    risk = FakeRisk(approved("new"))
+    runner = await make_runner(sessions, bus, gate, risk, strategy_id, orders="operator")
+    request = entry_request()
+    answer = await runner.on_operator(request)
+    await runner.join()
+    (row,) = await all_cycles(sessions)
+    assert answer == Admitted(row.id)
+    assert (row.symbol, row.rule_id, row.state) == (BTC, OPERATOR_RULE_ID, "SUBMITTED")
+    assert row.signal_features == {
+        "_source": "operator",
+        "_request_id": request.request_id,
+        "_request_ts": NOW.isoformat(),
+        "stop_pct": "2",
+        "tp_pct": "4",
+        "size_fraction": "0.5",
+        "reason": "manual test",
+    }
+    (intent,) = risk.calls
+    assert (intent.not_after, intent.not_after_mono) == (request.expires_at, 5030.0)
+    est_entry = D("100") * (1 + D("10") / D(10_000))  # profile entry_slippage_bps 10
+    assert intent.stop == est_entry * D("0.98")
+    assert intent.take_profit == est_entry * D("1.04")
+    assert intent.size_fraction == D("0.5")
+
+
+async def test_operator_admitted_when_closing_after_commit(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = hold_admission(monkeypatch)
+    risk = FakeRisk()
+    runner = await make_runner(sessions, bus, gate, risk, strategy_id, orders="operator")
+    admitting = asyncio.create_task(runner.on_operator(entry_request()))
+    await entered.wait()
+    report = await asyncio.wait_for(runner.close(budget_s=5), timeout=5)  # safety net only
+    assert report.abandoned == ()
+    with capture_logs() as logs:
+        release.set()
+        answer = await admitting
+    (row,) = await all_cycles(sessions)
+    assert answer == Admitted(row.id)
+    assert any(e["event"] == "cycle.not_started" for e in logs)
+    assert not any(e["event"] == "cycle.admitted" for e in logs)
+    assert runner._tasks == {}
+    assert row.state == "NEW" and risk.calls == []
+
+
+async def test_operator_entry_blocked_by_closed_admission(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    runner = await make_runner(
+        sessions, bus, gate, FakeRisk(), strategy_id, orders="operator", admit=False
+    )
+    request = entry_request()
+    with capture_logs() as logs:
+        answer = await runner.on_operator(request)
+    assert answer == Dropped("startup reconciliation pending")
+    (drop,) = [e for e in logs if e["event"] == "cycle.dropped"]
+    assert (drop["source"], drop["request_id"]) == ("operator", request.request_id)
+    assert await all_cycles(sessions) == []
+    with pytest.raises(RuntimeError, match="before admission"):  # the recover() guard
+        await runner.recover()
+
+
+async def test_operator_entry_blocked_by_gate(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    async with sessions() as s:
+        await repo.set_control(s, "paused", True)
+        await s.commit()
+    runner = await make_runner(sessions, bus, gate, FakeRisk(), strategy_id, orders="operator")
+    answer = await runner.on_operator(entry_request())
+    assert answer == Dropped("entries blocked: trading paused (manual resume required)")
+    assert await all_cycles(sessions) == []
+
+
+async def test_operator_entry_caps_apply(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    risk = FakeRisk()
+    runner = await make_runner(sessions, bus, gate, risk, strategy_id, orders="operator")
+    await new_cycle(sessions, strategy_id, symbol=BTC)  # after recover(), which would end it
+    assert await runner.on_operator(entry_request(BTC)) == Dropped("open cycle on symbol")
+    assert len(await all_cycles(sessions)) == 1
+    assert risk.calls == []
+
+
+async def test_operator_request_expired_after_gate_await(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    strategy_id: int,
+) -> None:
+    clock = Clock()
+    request = entry_request()
+
+    def step() -> None:
+        clock.now = request.expires_at + timedelta(microseconds=1)
+
+    runner = await make_runner(
+        sessions, bus, SteppingGate(step), FakeRisk(), strategy_id, clock=clock, orders="operator"
+    )
+    assert await runner.on_operator(request) == Dropped("request stale")
+    assert await all_cycles(sessions) == []
+
+
+async def test_operator_request_expired_inside_build(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    strategy_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock()
+    request = entry_request()
+    runner = await make_runner(
+        sessions, bus, OpenGate(), FakeRisk(), strategy_id, clock=clock, orders="operator"
+    )
+    real_publish = runner._bus.publish_tx
+
+    async def slow_bus(*a: Any, **kw: Any) -> Any:
+        clock.now = request.expires_at + timedelta(microseconds=1)  # waited on the bus lock
+        return await real_publish(*a, **kw)
+
+    monkeypatch.setattr(runner._bus, "publish_tx", slow_bus)
+    assert await runner.on_operator(request) == Dropped("request stale")
+    assert await all_cycles(sessions) == []
+
+
+async def test_operator_monotonic_deadline_survives_wall_step_back(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    strategy_id: int,
+) -> None:
+    clock, mono = Clock(), Mono()
+    request = entry_request()
+
+    def step() -> None:
+        clock.now = NOW - timedelta(hours=1)  # the wall clock is stepped back...
+        mono.now = request.expires_mono + 0.001  # ...but 30 s really passed
+
+    runner = await make_runner(
+        sessions,
+        bus,
+        SteppingGate(step),
+        FakeRisk(),
+        strategy_id,
+        clock=clock,
+        monotonic=mono,
+        orders="operator",
+    )
+    assert await runner.on_operator(request) == Dropped("request stale")
+    assert await all_cycles(sessions) == []
+
+
+async def test_operator_cycle_expires_after_risk_check_advance(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    clock = Clock()
+    request = entry_request()
+    risk = FakeRisk()
+    runner = await make_runner(
+        sessions, bus, gate, risk, strategy_id, clock=clock, orders="operator"
+    )
+    cid = await new_cycle(sessions, strategy_id)
+    clock.now = request.expires_at + timedelta(microseconds=1)  # expired after admission
+    await runner._run(cid, runner._operator_entry(request))
+    row = await cycle_row(sessions, cid)
+    assert (row.state, row.reject_reason) == ("EXPIRED", "request stale")
+    assert edges(await transitions(sessions, cid))[-1] == ("RISK_CHECK", "EXPIRED")
+    assert risk.calls == []
+
+
+async def test_cycle_admitted_log_carries_source(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    gate: ControlGate,
+    strategy_id: int,
+) -> None:
+    runner = await make_runner(sessions, bus, gate, FakeRisk(), strategy_id, orders="on")
+    request = entry_request(ETH)
+    with capture_logs() as logs:
+        await runner.on_candidate(candidate(BTC))
+        await runner.on_operator(request)
+        await runner.join()
+    admitted = [e for e in logs if e["event"] == "cycle.admitted"]
+    assert [(e["symbol"], e["source"]) for e in admitted] == [(BTC, "scanner"), (ETH, "operator")]
+    assert admitted[1]["rule_id"] == OPERATOR_RULE_ID
+    assert admitted[1]["request_id"] == request.request_id

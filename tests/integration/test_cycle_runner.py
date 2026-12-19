@@ -7,7 +7,7 @@ from the entry order's outcome when `check()` syncs orders.
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
@@ -23,17 +23,19 @@ from structlog.testing import capture_logs
 from autotrader.broker.base import AssetRules, BrokerOrder, FeeSchedule, OrderAck
 from autotrader.broker.sim import SimBroker
 from autotrader.core.bus import EventBus
-from autotrader.core.config import StrategyProfile, parse_profile
-from autotrader.core.cycle import CycleRunner
+from autotrader.core.config import OPERATOR_RULE_ID, OrdersMode, StrategyProfile, parse_profile
+from autotrader.core.cycle import CycleRunner, EntryChecker
 from autotrader.core.kill import ControlGate
 from autotrader.core.ledger import Ledger
+from autotrader.core.operator import Admitted, Dropped, EntryRequest
 from autotrader.core.scanner import CandidateSignal
 from autotrader.core.types import Bar, Quote
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
-from autotrader.risk.engine import RiskEngine
+from autotrader.risk.engine import OrderResult, RiskEngine
 from autotrader.risk.resolve import entry_client_id
+from autotrader.risk.types import EntryIntent
 from tests.health import seed_baseline
 
 PROFILE_PATH = Path(__file__).resolve().parents[2] / "strategies" / "fast_momentum_v1.yaml"
@@ -144,8 +146,13 @@ async def sessions(db_url: str) -> AsyncIterator[async_sessionmaker[AsyncSession
 
 
 async def wire(
-    tmp_path: Path, sessions: async_sessionmaker[AsyncSession], broker: SimBroker
-) -> tuple[CycleRunner, EventBus]:
+    tmp_path: Path,
+    sessions: async_sessionmaker[AsyncSession],
+    broker: SimBroker,
+    *,
+    orders: OrdersMode = "on",
+    risk: Callable[[RiskEngine], EntryChecker] | None = None,
+) -> tuple[CycleRunner, EventBus, RiskEngine, Ledger]:
     prof = profile()
     async with sessions() as s:
         strategy_id = (await repo.register_strategy(s, prof, "yaml")).id
@@ -153,6 +160,7 @@ async def wire(
     gate = ControlGate(tmp_path / "KILL", sessions)
     view = View()
     bus = EventBus(sessions)
+    ledger = Ledger(bus, sessions, clock=lambda: NOW)
     engine = RiskEngine(
         broker,
         profile=prof,
@@ -161,7 +169,7 @@ async def wire(
         gate=gate,
         market=view,
         sessions=sessions,
-        ledger=Ledger(bus, sessions, clock=lambda: NOW),
+        ledger=ledger,
         clock=lambda: NOW,
     )
     engine.last_snapshot_at = time.monotonic()
@@ -171,14 +179,15 @@ async def wire(
         strategy_id=strategy_id,
         market=view,
         gate=gate,
-        risk=engine,
+        risk=engine if risk is None else risk(engine),
         bus=bus,
         sessions=sessions,
         clock=lambda: NOW,
+        orders=orders,
     )
     await runner.recover()
     runner.open_admission()
-    return runner, bus
+    return runner, bus, engine, ledger
 
 
 @pytest.fixture
@@ -186,7 +195,7 @@ async def wired(
     tmp_path: Path, sessions: async_sessionmaker[AsyncSession]
 ) -> AsyncIterator[tuple[CycleRunner, SimBroker]]:
     sim = sim_broker()
-    runner, bus = await wire(tmp_path, sessions, sim)
+    runner, bus, _, _ = await wire(tmp_path, sessions, sim)
     yield runner, sim
     await runner.close(budget_s=5)
     await bus.close()
@@ -257,7 +266,7 @@ async def test_forced_shutdown_after_broker_acceptance_keeps_the_order_recoverab
 ) -> None:
     """Spec §8: forcing check() is safe because the order row is durable before submit."""
     broker = AcceptThenHang()
-    runner, bus = await wire(tmp_path, sessions, broker)  # engine io budget: 10 s default
+    runner, bus, _, _ = await wire(tmp_path, sessions, broker)  # engine io budget: 10 s default
     await runner.on_candidate(candidate())
     await broker.accepted.wait()  # at the broker; the ack write has not happened
 
@@ -281,7 +290,7 @@ async def test_forced_shutdown_after_broker_acceptance_keeps_the_order_recoverab
     assert (await broker.get_order("sim-1")).status == "new"  # really at the broker
 
     # Next start: recovery must not end it, and the symbol stays reserved.
-    runner2, bus2 = await wire(tmp_path, sessions, broker)
+    runner2, bus2, _, _ = await wire(tmp_path, sessions, broker)
     async with sessions() as s:
         assert await repo.cycle_state(s, cycle.id) == "RISK_CHECK"
     with capture_logs() as logs:
@@ -290,3 +299,89 @@ async def test_forced_shutdown_after_broker_acceptance_keeps_the_order_recoverab
     assert broker.submits == 1  # no second submission
     await runner2.close(budget_s=5)
     await bus2.close()
+
+
+# --- operator entries (WP 1.6d-2, spec 2026-12-19 5.3) -------------------------------
+
+
+def entry_request() -> EntryRequest:
+    return EntryRequest(
+        request_id="e" * 32,
+        symbol=BTC,
+        stop_pct=D("3"),
+        tp_pct=D("9"),
+        size_fraction=D("1"),
+        reason="acceptance",
+        source="cli",
+        ts=NOW,
+        mono=time.monotonic(),
+        core_instance="core-1",
+    )
+
+
+class Recording:
+    """The real engine's check(), recording the intents it was given."""
+
+    def __init__(self, engine: RiskEngine) -> None:
+        self.engine = engine
+        self.intents: list[EntryIntent] = []
+
+    async def check(self, intent: EntryIntent) -> OrderResult:
+        self.intents.append(intent)
+        return await self.engine.check(intent)
+
+
+async def test_operator_entry_admitted_and_filled_through_check(
+    tmp_path: Path, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    sim = sim_broker()
+    recorded: list[Recording] = []
+
+    def recording(engine: RiskEngine) -> EntryChecker:
+        recorded.append(Recording(engine))
+        return recorded[-1]
+
+    runner, bus, engine, ledger = await wire(
+        tmp_path, sessions, sim, orders="operator", risk=recording
+    )
+    try:
+        request = entry_request()
+        answer = await runner.on_operator(request)
+        await runner.join()
+        assert isinstance(answer, Admitted)
+        async with sessions() as s:
+            cycle = await s.get(m.Cycle, answer.cycle_id)
+            (order,) = list(await s.scalars(select(m.Order)))
+        assert cycle is not None and cycle.state == "SUBMITTED"
+        assert (order.cycle_id, order.status) == (cycle.id, "new")
+        assert cycle.rule_id == OPERATOR_RULE_ID
+        assert cycle.signal_features["_request_id"] == request.request_id
+
+        (intent,) = recorded[0].intents
+        est_entry = D("100") * (1 + D("10") / D(10_000))  # ask 100, entry_slippage_bps 10
+        assert intent.not_after == request.expires_at
+        assert intent.not_after_mono == request.expires_mono
+        assert (intent.stop, intent.take_profit) == (est_entry * D("0.97"), est_entry * D("1.09"))
+
+        sim.process_bar(five(30))  # the next 5m bar trades through the limit
+        assert await ledger.apply_all(await engine.sync_orders()) == frozenset()
+        async with sessions() as s:
+            assert await repo.cycle_state(s, cycle.id) == "FILLED"
+    finally:
+        await runner.close(budget_s=5)
+        await bus.close()
+
+
+async def test_operator_entry_dropped_under_orders_off(
+    tmp_path: Path, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    sim = sim_broker()
+    runner, bus, _, _ = await wire(tmp_path, sessions, sim, orders="off")
+    try:
+        assert sim.can_place_orders() and runner.admission_open  # only the switch says no
+        assert await runner.on_operator(entry_request()) == Dropped("broker.orders is off")
+        async with sessions() as s:
+            assert list(await s.scalars(select(m.Cycle))) == []
+    finally:
+        await runner.close(budget_s=5)
+        await bus.close()

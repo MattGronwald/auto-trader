@@ -446,6 +446,62 @@ async def test_strategy_trade_stats_counts_closed_trades_of_that_strategy(
     assert await repo.strategy_trade_stats(session, cycle.strategy_id + 1) == (0, 0)
 
 
+async def _closed_trade(
+    session: AsyncSession, sid: int, *, rule_id: str, pnl: str, features: dict[str, Any]
+) -> int:
+    row = await repo.insert_cycle(
+        session,
+        strategy_id=sid,
+        symbol="BTC/USD",
+        rule_id=rule_id,
+        signal_features=features,
+        state="FILLED",
+        now=T0,
+    )
+    session.add(
+        m.Position(
+            cycle_id=row.id,
+            symbol="BTC/USD",
+            side="long",
+            qty=Decimal(1),
+            entry_price=Decimal(1),
+            opened_at=T0,
+            closed_at=T0,
+            realized_pnl=Decimal(pnl),
+        )
+    )
+    await session.commit()
+    return row.id
+
+
+async def test_strategy_trade_stats_excludes_operator_cycles(session: AsyncSession) -> None:
+    sid = await _strategy_id(session)
+    await _closed_trade(session, sid, rule_id="r1", pnl="5", features={})
+    await _closed_trade(session, sid, rule_id="r1", pnl="-2", features={})
+    for pnl in ("7", "8", "9"):  # operator wins would lift the scanner's win rate
+        await _closed_trade(
+            session, sid, rule_id="operator", pnl=pnl, features={"_source": "operator"}
+        )
+    assert await repo.strategy_trade_stats(session, sid) == (2, 1)
+
+
+async def test_cycle_for_request_finds_only_operator_cycle_with_that_id(
+    session: AsyncSession,
+) -> None:
+    sid = await _strategy_id(session)
+    wanted = await _closed_trade(
+        session, sid, rule_id="operator", pnl="1", features={"_request_id": "req-a"}
+    )
+    await _closed_trade(
+        session, sid, rule_id="operator", pnl="1", features={"_request_id": "req-b"}
+    )
+    # A scanner cycle whose features happen to carry the same key is not an operator cycle.
+    await _closed_trade(session, sid, rule_id="r1", pnl="1", features={"_request_id": "req-c"})
+    assert await repo.cycle_for_request(session, "req-a") == wanted
+    assert await repo.cycle_for_request(session, "req-c") is None
+    assert await repo.cycle_for_request(session, "missing") is None
+
+
 # --- cycles (WP 1.4) -----------------------------------------------------------------
 
 
