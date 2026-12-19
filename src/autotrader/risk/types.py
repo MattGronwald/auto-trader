@@ -22,6 +22,11 @@ class EntryIntent(_Frozen):
     take_profit: Dec = Field(gt=0)
     confidence: Dec = Field(ge=0, le=1)
     size_fraction: Dec = Field(gt=0, le=1)
+    # Operator requests only (WP 1.6d-2 spec 5.2): `check()` refuses the entry once either
+    # deadline has passed, at entry and again just before the send. `not_after` is on the
+    # engine's wall clock, `not_after_mono` on its monotonic clock. A scanner intent has neither.
+    not_after: AwareDatetime | None = None
+    not_after_mono: float | None = None
 
 
 ExitReason = Literal["stop", "take_profit", "time", "trailing", "kill", "flatten", "stale"]

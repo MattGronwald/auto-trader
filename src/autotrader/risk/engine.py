@@ -179,7 +179,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
-from typing import Literal, Protocol, TypeVar
+from typing import Final, Literal, Protocol, TypeVar
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -254,6 +254,8 @@ FILLS_MISSING_REREAD_S = 30.0
 # How often `risk.order_sync_failed` repeats per row for an exception type it already logged
 # (WP 1.6d-1 spec 4.1); a new type is logged at once, with its traceback.
 _SYNC_FAILED_LOG_S = 60.0
+
+IO_TIMEOUT_S: Final = 10.0  # the budget of one locked section (the `io_timeout_s` default)
 
 
 @dataclass
@@ -371,7 +373,7 @@ class RiskEngine:
         ledger: Accounting,
         trading_day_tz: str = "UTC",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-        io_timeout_s: float = 10.0,
+        io_timeout_s: float = IO_TIMEOUT_S,
         monotonic: Callable[[], float] = time.monotonic,
         snapshot_interval_s: float = 60.0,
         order_visibility_allowance_s: float = 60.0,
@@ -482,8 +484,21 @@ class RiskEngine:
     def can_place_orders(self) -> bool:
         return self._broker.can_place_orders()
 
+    def _request_stale(self, intent: EntryIntent) -> bool:
+        """An operator request's deadline has passed on either clock (spec 5.2 item 3).
+        The monotonic deadline is what makes a wall-clock step back harmless: stepping the
+        wall clock back cannot extend a request. Synchronous reads only."""
+        return (intent.not_after is not None and self._clock() > intent.not_after) or (
+            intent.not_after_mono is not None and self._monotonic() > intent.not_after_mono
+        )
+
     async def check(self, intent: EntryIntent) -> OrderResult:
         async with self._entry_lock:
+            if self._request_stale(intent):
+                decision = RiskDecision(approved=False, reasons=("request stale",))
+                await self._persist(intent.cycle_id, "entry", decision, self._clock())
+                log.info("risk.entry_rejected", symbol=intent.symbol, reason="request stale")
+                return OrderResult(decision)
             deadline = self._monotonic() + self._io_timeout
             now = self._clock()
             try:
@@ -547,6 +562,7 @@ class RiskEngine:
                 # synchronous state and clock reads only, so no await separates this from
                 # the submit.
                 late = (
+                    *(("request stale",) if self._request_stale(intent) else ()),
                     *self.health_faults(),
                     *(
                         ("trading day changed",)
