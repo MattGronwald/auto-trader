@@ -673,9 +673,11 @@ async def test_unmapped_status_of_the_pass_survives_a_concurrent_clean_read(
     await asyncio.wait_for(paused.wait(), 1.0)
     await r.entry(ETH)  # reads the row cleanly: `_status_unknown` loses it
     assert r.engine._status_unknown == set()
-    go.set()
-    decided = await asyncio.wait_for(sync, 1.0)
+    with capture_logs() as logs:
+        go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
     assert tr.actions(decided) == []
+    assert superseded(logs) == [(row, "start_clock")]  # never `no_ownership_proof`
     await r.ledger.apply_all(decided)
     unclocked = await tr.order(r.sessions, row)
     assert (unclocked.incident, unclocked.resolve_since) == (None, None)
@@ -705,9 +707,76 @@ async def test_unmapped_status_at_the_bound_survives_a_read_during_the_lookup(r:
     sim(r).lookup_gate = None
     await r.entry(ETH)  # reads the row cleanly: `_status_unknown` loses it
     assert r.engine._status_unknown == set()
-    lookup_go.set()
-    decided = await asyncio.wait_for(sync, 1.0)
+    with capture_logs() as logs:
+        lookup_go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
     assert tr.actions(decided) == [] and decided.failed == (row,)
+    assert superseded(logs) == [(row, "unknown_status")]  # never `lookup_inconsistent`
+
+
+async def test_unmapped_status_of_the_pass_survives_a_check_whose_fills_read_fails(
+    r: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex r2 on PR #59 with no full read: as above, but the `check()` decodes the status
+    (clearing `_status_unknown`) and its fills read is malformed, so it stamps nothing. The
+    pass's decision stands on its own evidence (`_Read.unknown`): its clock starts, never
+    `no_ownership_proof`."""
+    row, oid = await linked_without_client_id(r)
+    r.sim.process_bar(tr.bar(31, BTC))  # filled: a read wants its executions
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    real = r.engine._journal_id
+    paused, go = asyncio.Event(), asyncio.Event()
+
+    async def journal_id() -> str | None:
+        if not paused.is_set():  # the sync pass's call, after its read
+            paused.set()
+            await go.wait()
+        return await real()
+
+    monkeypatch.setattr(r.engine, "_journal_id", journal_id)
+    r.clock.now, r.mono.t = NOW, 0
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(paused.wait(), 1.0)
+    sim(r).bad_fills.add(oid)
+    await r.entry(ETH)  # the status decodes, the fills read is malformed
+    assert r.engine._status_unknown == set()
+    with capture_logs() as logs:
+        go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+        await r.ledger.apply_all(decided)
+    assert tr.actions(decided) == [(row, "start_clock", None)]
+    assert superseded(logs) == []
+    clocked = await tr.order(r.sessions, row)
+    assert (clocked.incident, clocked.resolve_since) == (None, NOW)
+
+
+async def test_unmapped_status_at_the_bound_survives_a_check_whose_fills_read_fails(
+    r: Rig,
+) -> None:
+    """Codex r2 on PR #59 at the bound with no full read: the `check()` during the lookup
+    decodes the status and fails on its fills, so nothing supersedes the pass. Its incident
+    commits with its own evidence: `unknown_status`, never `lookup_inconsistent`."""
+    row, oid = await tr.acked_entry(r)
+    r.sim.process_bar(tr.bar(31, BTC))  # filled: a read wants its executions
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    assert tr.actions(await at(r, 0)) == [(row, "start_clock", None)]
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-2")]
+    r.clock.now, r.mono.t = NOW + 80 * SEC, 80
+    lookup_started, lookup_go = asyncio.Event(), asyncio.Event()
+    sim(r).lookup_gate = (lookup_started, lookup_go)
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(lookup_started.wait(), 1.0)
+    sim(r).lookup_gate = None
+    sim(r).bad_fills.add(oid)
+    await r.entry(ETH)  # the status decodes, the fills read is malformed
+    assert r.engine._status_unknown == set()
+    with capture_logs() as logs:
+        lookup_go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+        await r.ledger.apply_all(decided)
+    assert tr.actions(decided) == [(row, "incident", "unknown_status")]
+    assert superseded(logs) == []
+    assert (await tr.order(r.sessions, row)).incident == "unknown_status"
 
 
 async def test_b_row_without_client_id_unknown_then_not_found_is_no_ownership_proof(
