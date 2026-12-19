@@ -628,26 +628,46 @@ class MarketFeed:
         - Older than that window: unclassifiable. The DB row is filled only if missing,
           never overwritten; `last_trade` ignores it (it could only win with no traded
           bar for the whole window, about a day, far past any age bound).
+
+        A failed DB write is logged and dropped, never raised: a traded version is then
+        not held for `last_trade`, an empty one still removes its minute's trade. The next
+        REST refresh or restart backfill fills the minute.
         """
         history = self._history.get((bar.symbol, "1m"), deque())
         known_from = self._known_from
         if history.maxlen is not None and len(history) == history.maxlen:
             known_from = max(known_from, history[0].ts)  # older minutes were evicted
         if bar.ts < known_from:
-            async with self._sessions() as session:
-                await repo.upsert_bars(session, [bar], overwrite=False)
+            await self._write_late(bar, overwrite=False)
             return
         if self._finalised(bar.symbol, bar.ts):
             log.info("feed.late_bar_ignored", symbol=bar.symbol, ts=bar.ts.isoformat())
             return
-        async with self._sessions() as session:
-            await repo.upsert_bars(session, [bar])
+        written = await self._write_late(bar, overwrite=True)
         late = self._late.setdefault(bar.symbol, {})
         if bar.volume > 0:
-            late[bar.ts] = bar
+            if written:
+                late[bar.ts] = bar
         else:
             late.pop(bar.ts, None)
         self._prune_late(bar.symbol)
+
+    async def _write_late(self, bar: Bar, *, overwrite: bool) -> bool:
+        """Write a late bar; on failure log a warning and drop it (no retry). Returns
+        whether the write succeeded."""
+        try:
+            async with self._sessions() as session:
+                await repo.upsert_bars(session, [bar], overwrite=overwrite)
+        except Exception as e:
+            log.warning(
+                "feed.bar_write_failed",
+                symbol=bar.symbol,
+                ts=bar.ts.isoformat(),
+                late=True,
+                error=repr(e),
+            )
+            return False
+        return True
 
     def _prune_late(self, symbol: str) -> None:
         """Drop late minutes that can never win `last_trade` again (at or before the

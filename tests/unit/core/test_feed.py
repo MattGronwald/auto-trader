@@ -1344,6 +1344,61 @@ async def test_a_late_bar_older_than_memory_only_fills_a_missing_db_row(
     assert feed.late_minutes(BTC) == 0
 
 
+async def test_late_bar_older_than_window_write_failure_is_logged_not_raised(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    feed = await late_feed(sessions, bus, [])
+    old = vbar(-31 * 60, 80, 1)
+    writes = Writes(monkeypatch, lambda b: b.ts == old.ts)
+    with capture_logs() as logs:
+        await feed.on_bar(old)  # must not raise
+    assert writes.failed == [old]
+    (entry,) = [e for e in logs if e["event"] == "feed.bar_write_failed"]
+    assert entry["late"] is True
+    assert (entry["symbol"], entry["ts"]) == (BTC, old.ts.isoformat())
+    assert "alpaca_stream.bar_handler_failed" not in [e["event"] for e in logs]
+    assert feed.late_minutes(BTC) == 0
+
+
+async def test_late_traded_missing_minute_not_added_to_late_on_write_failure(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    feed = await late_feed(sessions, bus, [vbar(1, 100, 1)])
+    await feed.on_bar(vbar(3, 103, 1))  # write ok: a late traded minute
+    assert feed.late_minutes(BTC) == 1
+    assert feed.last_trade(BTC) == (103.0, T0 + 4 * M)
+
+    writes = Writes(monkeypatch, lambda b: b.ts == T0 + 4 * M)
+    with capture_logs() as logs:
+        await feed.on_bar(vbar(4, 104, 1))  # write fails
+
+    assert len(writes.failed) == 1
+    assert [e["late"] for e in logs if e["event"] == "feed.bar_write_failed"] == [True]
+    assert feed.late_minutes(BTC) == 1
+    assert feed.last_trade(BTC) == (103.0, T0 + 4 * M)
+
+
+async def test_late_empty_missing_minute_still_removes_trade_on_write_failure(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    feed = await late_feed(sessions, bus, [vbar(1, 100, 1)])
+    await feed.on_bar(vbar(4, 104, 1))  # write ok
+    assert feed.last_trade(BTC) == (104.0, T0 + 5 * M)
+
+    writes = Writes(monkeypatch, lambda b: b.volume == 0)
+    await feed.on_bar(vbar(4, 104, 0))  # empty version, write fails
+
+    assert len(writes.failed) == 1
+    assert feed.late_minutes(BTC) == 0
+    assert feed.last_trade(BTC) == (100.0, T0 + 2 * M)
+
+
 async def test_a_failed_startup_history_request_keeps_finalised_rows_protected(
     sessions: async_sessionmaker[AsyncSession], bus: EventBus
 ) -> None:
