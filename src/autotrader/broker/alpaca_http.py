@@ -43,6 +43,10 @@ keep-alive), so a silently dropped pooled connection can never swallow a write.
   `info` for a 2xx, `warning` otherwise. A call cancelled in flight (`CancelledError`, e.g.
   the engine's `wait_for`, a data call's deadline or a shutdown) logs `error="Cancelled"`
   (warning, elapsed ms, request id None) and the cancellation propagates.
+- One `alpaca.request_rate` line per UTC minute with at least one attempt (`RequestRate`, spec
+  2026-12-19 7.1): attempts counted in the minute they started, per path template, with the
+  minute's last seen rate-limit headers. A plain in-process tally: no lock, no I/O but the log
+  line, never raises.
 - Response-derived text is filtered before it reaches a log field or an exception message:
   Alpaca's `message` through `sanitize`, every other value through `_AlpacaClient.diag` (shown
   only if it fully matches the pattern for its kind, then the keys redacted). The request id
@@ -58,10 +62,11 @@ import time
 import typing
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import httpcore
 import httpx
@@ -87,6 +92,16 @@ FIELD_RE = re.compile(r"[A-Za-z0-9/._:-]{1,64}")  # ack fields: ids, symbols, si
 
 REDACTED = "[redacted]"
 MESSAGE_CAP = 200
+
+# Alpaca's rate-limit response headers (limit per minute, remaining, UNIX epoch of the reset).
+# Verified 2026-12-19 against Alpaca's official docs: the market-data OpenAPI reference
+# (https://docs.alpaca.markets/us/reference/stockbars, components.headers ratelimit_limit /
+# ratelimit_remaining / ratelimit_reset, "Request limit per minute") and the Broker API page
+# https://docs.alpaca.markets/us/docs/broker-api-rate-limits ("returned on every response").
+# The trading reference pages do not document headers; the trading API sent the same names
+# in our probe (docs/alpaca-notes.md). One set of names serves both clients.
+RATE_LIMIT_HEADERS: Final = ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
+_RATE_VALUE_RE = re.compile(r"[0-9]{1,20}")
 
 log = structlog.get_logger(__name__)
 
@@ -307,14 +322,119 @@ def _no_cookies() -> CookieJar:
     return CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
 
+Outcome = Literal["response", "failed", "cancelled", "not_sent"]
+
+
+@dataclass
+class _Minute:
+    attempts: int = 0
+    outstanding: int = 0
+    not_sent: int = 0
+    cancelled: int = 0
+    by_template: dict[str, int] = field(default_factory=dict)
+    headers: tuple[str | None, str | None, str | None] = (None, None, None)
+
+
+class RequestRate:
+    """Per-UTC-minute request tally for one client (spec 2026-12-19 7.1).
+
+    `begin` runs before any I/O and books the attempt into its start minute; `end` books the
+    outcome into that same minute. A minute is logged once it is past and none of its attempts
+    is outstanding; `flush` logs the rest. Plain dict, no lock, no await: both methods are
+    synchronous and never raise (a failing log line is swallowed)."""
+
+    def __init__(self, api: str) -> None:
+        self._api = api
+        self._minutes: dict[int, _Minute] = {}
+
+    def begin(self, template: str, now: datetime) -> int:
+        minute = int(now.timestamp() // 60)
+        entry = self._minutes.setdefault(minute, _Minute())
+        entry.attempts += 1
+        entry.outstanding += 1
+        entry.by_template[template] = entry.by_template.get(template, 0) + 1
+        self._log_due(minute)
+        return minute
+
+    def end(
+        self,
+        minute: int,
+        template: str,
+        outcome: Outcome,
+        headers: httpx.Headers | None,
+        now: datetime,
+    ) -> None:
+        entry = self._minutes.get(minute)
+        if entry is not None:
+            entry.outstanding -= 1
+            if outcome == "not_sent":
+                entry.not_sent += 1
+                left = entry.by_template.get(template, 0) - 1
+                if left > 0:
+                    entry.by_template[template] = left
+                else:
+                    entry.by_template.pop(template, None)
+            elif outcome == "cancelled":
+                entry.cancelled += 1
+            elif outcome == "response" and headers is not None:
+                entry.headers = self._rate_headers(headers)
+        self._log_due(int(now.timestamp() // 60))
+
+    def flush(self) -> None:
+        for minute in sorted(self._minutes):
+            self._log(minute)
+
+    @staticmethod
+    def _rate_headers(headers: httpx.Headers) -> tuple[str | None, str | None, str | None]:
+        found: list[str | None] = []
+        for name in RATE_LIMIT_HEADERS:
+            value = headers.get(name)
+            found.append(value if value is not None and _RATE_VALUE_RE.fullmatch(value) else None)
+        return (found[0], found[1], found[2])
+
+    def _log_due(self, current: int) -> None:
+        for minute in sorted(self._minutes):
+            if minute < current and self._minutes[minute].outstanding <= 0:
+                self._log(minute)
+
+    def _log(self, minute: int) -> None:
+        entry = self._minutes.pop(minute, None)
+        if entry is None:
+            return
+        limit, remaining, reset = entry.headers
+        with contextlib.suppress(Exception):  # counting must never break a request
+            log.info(
+                "alpaca.request_rate",
+                api=self._api,
+                minute=datetime.fromtimestamp(minute * 60, UTC).isoformat(),
+                requests=entry.attempts - entry.not_sent,
+                by_template=entry.by_template,
+                cancelled=entry.cancelled,
+                not_sent=entry.not_sent,
+                outstanding=max(entry.outstanding, 0),
+                limit=limit,
+                remaining=remaining,
+                reset=reset,
+            )
+
+
 class _AlpacaClient:
     """Send, log and sanitize path shared by the trading and the market-data client."""
 
     _secrets: tuple[str, str]
     _api: Literal["trading", "data"]
 
-    def __init__(self, *, api: Literal["trading", "data"], key_id: str, secret_key: str) -> None:
+    def __init__(
+        self,
+        *,
+        api: Literal["trading", "data"],
+        key_id: str,
+        secret_key: str,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
         self._api = api
+        self._clock = clock
+        self._rate = RequestRate(api)
         self._secrets = (key_id, secret_key)
         self._closing = False  # set when `aclose` begins; read by the transports' backends
         self._headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
@@ -372,7 +492,9 @@ class _AlpacaClient:
         fields: dict[str, Any] = {"api": self._api, "method": method, "path": template}
         if order_id is not None:
             fields["order_id"] = order_id
+        minute = self._rate.begin(template, self._clock())  # before any I/O
         if client.is_closed:  # before any I/O: a late caller after teardown sends nothing
+            self._rate.end(minute, template, "not_sent", None, self._clock())
             log.warning(
                 "alpaca.http", **fields, error="ClientClosed", elapsed_ms=0, request_id=None
             )
@@ -381,22 +503,26 @@ class _AlpacaClient:
         try:
             response = await client.request(method, path, params=params, json=json)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+            self._rate.end(minute, template, "not_sent", None, self._clock())
             cause = type(e).__name__
             log.warning(
                 "alpaca.http", **fields, error=cause, elapsed_ms=_ms(start), request_id=None
             )
             raise RequestNotSent(f"alpaca {method} {template} not sent: {cause}") from None
         except asyncio.CancelledError:  # logged, then propagated (spec 2026-12-09 5.4)
+            self._rate.end(minute, template, "cancelled", None, self._clock())
             log.warning(
                 "alpaca.http", **fields, error="Cancelled", elapsed_ms=_ms(start), request_id=None
             )
             raise
         except Exception as e:
+            self._rate.end(minute, template, "failed", None, self._clock())
             cause = type(e).__name__
             log.warning(
                 "alpaca.http", **fields, error=cause, elapsed_ms=_ms(start), request_id=None
             )
             raise BrokerError(f"alpaca {method} {template} failed: {cause}") from None
+        self._rate.end(minute, template, "response", response.headers, self._clock())
         result = self._result(response)
         fields.update(status=result.status, elapsed_ms=_ms(start), request_id=result.request_id)
         if 200 <= result.status < 300:
@@ -445,8 +571,9 @@ class AlpacaHttp(_AlpacaClient):
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: httpx.Timeout = TIMEOUT,
         getaddrinfo: GetAddrInfo | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        super().__init__(api="trading", key_id=key_id, secret_key=secret_key)
+        super().__init__(api="trading", key_id=key_id, secret_key=secret_key, clock=clock)
         self._paper = base_url == PAPER_URL
         self._resolvers: list[ThreadResolver] = []
 
@@ -491,6 +618,7 @@ class AlpacaHttp(_AlpacaClient):
             finally:
                 await self._write.aclose()
         finally:
+            self._rate.flush()
             for resolver in self._resolvers:
                 resolver.close()
 
@@ -520,8 +648,9 @@ class AlpacaDataHttp(_AlpacaClient):
         base_url: str = DATA_URL,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: httpx.Timeout = TIMEOUT,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        super().__init__(api="data", key_id=key_id, secret_key=secret_key)
+        super().__init__(api="data", key_id=key_id, secret_key=secret_key, clock=clock)
         self._http = self._client(base_url, DATA_LIMITS, transport, timeout, None)
 
     async def get(
@@ -531,7 +660,10 @@ class AlpacaDataHttp(_AlpacaClient):
 
     async def aclose(self) -> None:
         self._closing = True
-        await self._http.aclose()
+        try:
+            await self._http.aclose()
+        finally:
+            self._rate.flush()
 
     @property
     def closed(self) -> bool:

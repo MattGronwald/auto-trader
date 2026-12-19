@@ -15,6 +15,7 @@ import time
 import typing
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from autotrader.broker.alpaca_http import (
     DATA_URL,
     MESSAGE_CAP,
     PAPER_URL,
+    RATE_LIMIT_HEADERS,
     REQUEST_ID_RE,
     STATUS_RE,
     TIMEOUT,
@@ -984,3 +986,232 @@ async def test_a_closed_data_client_is_request_not_sent() -> None:
     with pytest.raises(RequestNotSent, match="client closed"):
         await h.get("/bars", "/bars")
     assert seen == []
+
+
+# --- request-rate counters (spec 2026-12-19 7.1) ---------------------------------------------
+
+T0 = datetime(2026, 12, 19, 12, 0, 5, tzinfo=UTC)
+RATE_HEADERS = {
+    "X-RateLimit-Limit": "200",
+    "X-RateLimit-Remaining": "197",
+    "X-RateLimit-Reset": "99",
+}
+
+
+class Clock:
+    def __init__(self, now: datetime = T0) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def at(self, seconds: float) -> None:
+        self.now = T0 + timedelta(seconds=seconds)
+
+
+def rate_lines(logs: list[Any]) -> list[Any]:
+    return [x for x in logs if x["event"] == "alpaca.request_rate"]
+
+
+def test_the_rate_limit_header_names_are_the_documented_ones() -> None:
+    assert RATE_LIMIT_HEADERS == ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
+
+
+async def test_counts_per_minute_and_template_logged_at_boundary() -> None:
+    clock = Clock()
+    h = http(lambda r: httpx.Response(200, json={}, headers=RATE_HEADERS), clock=clock)
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        await h.get("/account", "/account")
+        await h.get("/orders", "/orders")
+        assert rate_lines(logs) == []
+        clock.at(60)
+        await h.get("/account", "/account")
+    (line,) = rate_lines(logs)
+    assert line["api"] == "trading" and line["minute"] == "2026-12-19T12:00:00+00:00"
+    assert line["requests"] == 3 and line["by_template"] == {"/account": 2, "/orders": 1}
+    assert line["cancelled"] == 0 and line["not_sent"] == 0 and line["outstanding"] == 0
+    assert (line["limit"], line["remaining"], line["reset"]) == ("200", "197", "99")
+    await h.aclose()
+
+
+async def test_request_not_sent_is_not_counted() -> None:
+    def refuse(r: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("boom")
+
+    h = http(refuse, clock=Clock())
+    with capture_logs() as logs:
+        with pytest.raises(RequestNotSent):
+            await h.get("/account", "/account")
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert line["requests"] == 0 and line["not_sent"] == 1 and line["by_template"] == {}
+    assert line["limit"] is None
+
+
+async def test_failed_after_send_is_counted() -> None:
+    def fail(r: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    h = http(fail, clock=Clock())
+    with capture_logs() as logs:
+        with pytest.raises(BrokerError):
+            await h.get("/account", "/account")
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert (
+        line["requests"] == 1 and line["not_sent"] == 0 and line["by_template"] == {"/account": 1}
+    )
+
+
+async def test_non_2xx_counted_with_headers() -> None:
+    h = http(
+        lambda r: httpx.Response(429, json={"message": "slow down"}, headers=RATE_HEADERS),
+        clock=Clock(),
+    )
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert line["requests"] == 1
+    assert (line["limit"], line["remaining"], line["reset"]) == ("200", "197", "99")
+
+
+async def test_a_non_numeric_header_value_is_withheld() -> None:
+    h = http(
+        lambda r: httpx.Response(200, json={}, headers={"X-RateLimit-Remaining": "KEYID <x>"}),
+        clock=Clock(),
+    )
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert line["remaining"] is None
+
+
+async def test_no_log_for_minute_without_requests() -> None:
+    h = http(lambda r: httpx.Response(200, json={}), clock=Clock())
+    with capture_logs() as logs:
+        await h.aclose()
+    assert rate_lines(logs) == []
+
+
+async def test_flush_on_aclose_logs_open_minute() -> None:
+    h = http(lambda r: httpx.Response(200, json={}), clock=Clock())
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        assert rate_lines(logs) == []
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert line["requests"] == 1 and line["outstanding"] == 0
+
+
+async def test_boundary_line_carries_previous_minutes_headers() -> None:
+    clock = Clock()
+    seen = iter(["190", "7"])
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={}, headers={"X-RateLimit-Remaining": next(seen)})
+
+    h = http(handler, clock=clock)
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        clock.at(60)
+        await h.get("/account", "/account")
+        (first,) = rate_lines(logs)
+        assert first["remaining"] == "190"
+        await h.aclose()
+    assert [x["remaining"] for x in rate_lines(logs)] == ["190", "7"]
+
+
+async def test_cancelled_counted_and_reported() -> None:
+    started = asyncio.Event()
+
+    async def hang(r: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(60)
+        return httpx.Response(200)
+
+    h = http(hang, clock=Clock())
+    with capture_logs() as logs:
+        task = asyncio.create_task(h.get("/account", "/account"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert line["requests"] == 1 and line["cancelled"] == 1
+
+
+async def test_attempt_counted_in_its_start_minute() -> None:
+    clock = Clock(datetime(2026, 12, 19, 12, 0, 59, tzinfo=UTC))
+
+    def slow(r: httpx.Request) -> httpx.Response:
+        clock.now = datetime(2026, 12, 19, 12, 1, 4, tzinfo=UTC)
+        raise httpx.ReadTimeout("slow")
+
+    h = http(slow, clock=clock)
+    with capture_logs() as logs, pytest.raises(BrokerError):
+        await h.get("/account", "/account")
+    (line,) = rate_lines(logs)  # logged by the end, since 12:00 is past by then
+    assert line["minute"] == "2026-12-19T12:00:00+00:00" and line["requests"] == 1
+    await h.aclose()
+
+
+async def test_out_of_order_completion_across_boundary() -> None:
+    clock = Clock()
+    release_a = asyncio.Event()
+    a_in = asyncio.Event()
+
+    async def handler(r: httpx.Request) -> httpx.Response:
+        if r.url.path.endswith("/a"):
+            a_in.set()
+            await release_a.wait()
+        return httpx.Response(200, json={}, headers=RATE_HEADERS)
+
+    h = http(handler, clock=clock)
+    with capture_logs() as logs:
+        task_a = asyncio.create_task(h.get("/a", "/a"))
+        await a_in.wait()
+        clock.at(61)
+        await h.get("/b", "/b")
+        assert rate_lines(logs) == []  # minute m still has A outstanding
+        release_a.set()
+        await task_a
+        (line,) = rate_lines(logs)
+        assert line["minute"] == "2026-12-19T12:00:00+00:00" and line["by_template"] == {"/a": 1}
+        await h.aclose()
+    assert [x["by_template"] for x in rate_lines(logs)] == [{"/a": 1}, {"/b": 1}]
+
+
+async def test_flush_reports_outstanding() -> None:
+    started = asyncio.Event()
+
+    async def hang(r: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(60)
+        return httpx.Response(200)
+
+    h = http(hang, clock=Clock())
+    task = asyncio.create_task(h.get("/account", "/account"))
+    await started.wait()
+    with capture_logs() as logs:
+        h._rate.flush()  # private access in tests only
+    (line,) = rate_lines(logs)
+    assert line["outstanding"] == 1 and line["requests"] == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await h.aclose()
+
+
+async def test_a_failing_log_never_breaks_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*a: Any, **k: Any) -> None:
+        raise RuntimeError("log down")
+
+    h = http(lambda r: httpx.Response(200, json={}), clock=Clock())
+    await h.get("/account", "/account")
+    monkeypatch.setattr("autotrader.broker.alpaca_http.log.info", boom)
+    h._rate.flush()  # must not raise
+    await h.aclose()
