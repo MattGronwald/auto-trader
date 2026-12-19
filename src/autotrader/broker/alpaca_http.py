@@ -378,7 +378,9 @@ class RequestRate:
             elif outcome == "cancelled":
                 entry.cancelled += 1
             elif outcome == "response" and headers is not None:
-                entry.headers = self._rate_headers(headers)
+                found = self._rate_headers(headers)
+                if any(value is not None for value in found):  # a proxy 502 keeps the last
+                    entry.headers = found
         self._log_due(int(now.timestamp() // 60))
 
     def flush(self) -> None:

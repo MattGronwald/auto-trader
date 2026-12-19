@@ -1124,6 +1124,18 @@ async def test_boundary_line_carries_previous_minutes_headers() -> None:
     assert [x["remaining"] for x in rate_lines(logs)] == ["190", "7"]
 
 
+async def test_a_response_without_rate_headers_keeps_the_minutes_values() -> None:
+    replies = iter([httpx.Response(200, json={}, headers=RATE_HEADERS), httpx.Response(502)])
+    h = http(lambda r: next(replies), clock=Clock())
+    with capture_logs() as logs:
+        await h.get("/account", "/account")
+        await h.get("/account", "/account")  # a proxy 502: no rate-limit header
+        await h.aclose()
+    (line,) = rate_lines(logs)
+    assert line["requests"] == 2
+    assert (line["limit"], line["remaining"], line["reset"]) == ("200", "197", "99")
+
+
 async def test_cancelled_counted_and_reported() -> None:
     started = asyncio.Event()
 
