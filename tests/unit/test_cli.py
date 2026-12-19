@@ -3,14 +3,20 @@ import io
 import json
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Coroutine
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 import structlog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
+import autotrader.cli as cli_module
 from autotrader.cli import _run_core_process, app
 from autotrader.core import flatten as flatten_ops
 from autotrader.core import lock as journal_lock
@@ -18,6 +24,7 @@ from autotrader.core.config import Settings, load_config, load_profile
 from autotrader.core.logging import configure_logging
 from autotrader.core.shutdown import ShutdownControl, Watchdog
 from autotrader.journal import db, repo
+from autotrader.journal.models import ControlState, Strategy
 
 runner = CliRunner()
 REPO = Path(__file__).resolve().parents[2]
@@ -690,3 +697,360 @@ def test_flatten_cancelled_while_waiting_exits_1(
     assert result.exit_code == 1
     assert "flatten cancelled" in result.output
     assert "still pending" not in result.output
+
+
+# --- accept entry (spec 2026-12-19 5.1) ------------------------------------------------
+
+ENTRY = ["accept", "entry", "BTC/USD", "--stop-pct", "2", "--tp-pct", "4"]
+
+
+def _entry_config(tmp_path: Path, *, orders: str = "operator", instance: bool = True) -> Path:
+    """A migrated journal with a registered strategy and (by default) a core instance id."""
+    config = _tmp_config(tmp_path)
+    config.write_text(config.read_text().replace('orders: "off"', f'orders: "{orders}"'))
+    assert runner.invoke(app, ["db", "upgrade", "-c", str(config)]).exit_code == 0
+    cfg = load_config(config, Settings(_env_file=None))
+    profile = load_profile(cfg.strategy)
+
+    async def seed() -> None:
+        engine = db.make_engine(cfg.database.url)
+        try:
+            async with db.make_sessionmaker(engine)() as session:
+                await repo.register_strategy(session, profile, "y")
+                if instance:
+                    await repo.set_control(session, "core_instance", "core-1")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(seed())
+    return config
+
+
+def _entry_state(config: Path) -> tuple[Any, Any]:
+    cfg = load_config(config, Settings(_env_file=None))
+
+    async def read() -> tuple[Any, Any]:
+        engine = db.make_engine(cfg.database.url)
+        try:
+            async with db.make_sessionmaker(engine)() as session:
+                return (
+                    await repo.get_control(session, "entry_requested"),
+                    await repo.get_control(session, "entry_result"),
+                )
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(read())
+
+
+Act = Callable[["FakeEntryCore", AsyncSession, str], Coroutine[Any, Any, None]]
+
+
+class FakeEntryCore:
+    """Stands in for `run core`: takes the CLI's request from a background thread (set it to
+    null, write `taken`), then runs `act` with the request id, as `OperatorEntries` would."""
+
+    def __init__(self, config: Path, act: Act) -> None:
+        self.url = load_config(config, Settings(_env_file=None)).database.url
+        self.act = act
+        self.release = threading.Event()  # an act holding a transition waits for it
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(target=self._main, daemon=True)
+
+    def __enter__(self) -> "FakeEntryCore":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release.set()
+        self.thread.join(timeout=10)
+        if self.error is not None:
+            raise self.error
+
+    def _main(self) -> None:
+        try:
+            asyncio.run(self._run())
+        except BaseException as e:
+            self.error = e
+
+    async def _run(self) -> None:
+        engine = db.make_engine(self.url)
+        sessions = db.make_sessionmaker(engine)
+        try:
+            for _ in range(500):
+                async with sessions() as session:
+                    request = await repo.get_control(session, "entry_requested")
+                    if request is not None:
+                        taken = {"request_id": request["request_id"], "outcome": "taken"}
+                        await session.merge(ControlState(key="entry_requested", value=None))
+                        await session.merge(ControlState(key="entry_result", value=taken))
+                        await session.commit()
+                        await self.act(self, session, request["request_id"])
+                        return
+                await asyncio.sleep(0.02)
+            raise TimeoutError("no entry request")
+        finally:
+            await engine.dispose()
+
+    async def wait_release(self) -> None:
+        await asyncio.to_thread(self.release.wait, 10)
+
+
+async def _answer(session: AsyncSession, request_id: str, outcome: str, **extra: Any) -> None:
+    value = {"request_id": request_id, "outcome": outcome, **extra}
+    await repo.set_control(session, "entry_result", value)
+
+
+async def _operator_cycle(
+    session: AsyncSession, request_id: str, state: str, *, order: str | None, reason: str = ""
+) -> int:
+    strategy_id = await session.scalar(select(Strategy.id))
+    assert strategy_id is not None
+    row = await repo.insert_cycle(
+        session,
+        strategy_id=strategy_id,
+        symbol="BTC/USD",
+        rule_id="operator",
+        signal_features={"_request_id": request_id},
+        state=state,
+        now=datetime.now(UTC),
+    )
+    row.reject_reason = reason or None
+    await session.commit()
+    if order is not None:
+        await repo.insert_order(
+            session,
+            cycle_id=row.id,
+            client_order_id=None,
+            symbol="BTC/USD",
+            mode="paper",
+            type_="limit",
+            side="buy",
+            qty=Decimal("0.001"),
+            limit_price=Decimal(100),
+            stop_price=Decimal(98),
+            tp_price=Decimal(104),
+            status=order,
+            now=datetime.now(UTC),
+        )
+    return row.id
+
+
+def _fast_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli_module, "ENTRY_MIN_WAIT_S", 0.0)
+    monkeypatch.setattr(cli_module, "ENTRY_WAIT_POLL_S", 0.05)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["DOGE/USD", "--stop-pct", "2", "--tp-pct", "4"],
+        ["BTC/USD", "--stop-pct", "0", "--tp-pct", "4"],
+        ["BTC/USD", "--stop-pct", "100", "--tp-pct", "4"],
+        ["BTC/USD", "--stop-pct", "abc", "--tp-pct", "4"],
+        ["BTC/USD", "--stop-pct", "2", "--tp-pct", "0"],
+        ["BTC/USD", "--stop-pct", "2", "--tp-pct", "NaN"],
+        ["BTC/USD", "--stop-pct", "2", "--tp-pct", "4", "--size-fraction", "1.5"],
+        ["BTC/USD", "--stop-pct", "2", "--tp-pct", "4", "--size-fraction", "0"],
+    ],
+)
+def test_accept_bad_input_exits_2_and_writes_nothing(tmp_path: Path, args: list[str]) -> None:
+    config = _entry_config(tmp_path)
+
+    result = runner.invoke(app, ["accept", "entry", *args, "-c", str(config)])
+
+    assert result.exit_code == 2, result.output
+    assert _entry_state(config) == (None, None)
+
+
+def test_accept_refused_with_orders_off_exits_2(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path, orders="off")
+
+    result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 2
+    assert "broker.orders is off" in result.output
+    assert _entry_state(config) == (None, None)
+
+
+def test_accept_wait_below_minimum_refused_exits_2(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path)
+
+    result = runner.invoke(app, [*ENTRY, "-c", str(config), "--wait-s", "39"])
+
+    assert result.exit_code == 2
+    assert "40 s" in result.output
+    assert _entry_state(config) == (None, None)
+
+
+def test_accept_no_core_instance_exits_1(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path, instance=False)
+
+    result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 1
+    assert "no core has run against this journal" in result.output
+    assert _entry_state(config) == (None, None)
+
+
+def test_accept_pending_request_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _entry_config(tmp_path)
+    _fast_wait(monkeypatch)
+    first = runner.invoke(app, [*ENTRY, "-c", str(config), "--wait-s", "0"])
+    pending, _ = _entry_state(config)
+    assert first.exit_code == 1 and pending is None  # timed out, cleared its own request
+
+    async def stay_pending(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        return None
+
+    cfg = load_config(config, Settings(_env_file=None))
+
+    async def put() -> None:
+        engine = db.make_engine(cfg.database.url)
+        try:
+            async with db.make_sessionmaker(engine)() as session:
+                await repo.set_control(
+                    session, "entry_requested", {"request_id": "x", "ts": "2026-12-19T10:00:00"}
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(put())
+    result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 1
+    assert "an entry request is pending (ts 2026-12-19T10:00:00)" in result.output
+    assert _entry_state(config)[0] == {"request_id": "x", "ts": "2026-12-19T10:00:00"}
+
+
+def test_accept_dropped_answer_prints_reason_exits_1(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path)
+
+    async def drop(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        await _answer(session, request_id, "dropped", reason="gate: paused")
+
+    with FakeEntryCore(config, drop):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 1
+    assert "dropped: gate: paused" in result.output
+
+
+def test_accept_admitted_filled_with_order_row_exits_0(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path)
+    seen: dict[str, int] = {}
+
+    async def fill(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        seen["cycle"] = await _operator_cycle(session, request_id, "FILLED", order="filled")
+        await _answer(session, request_id, "admitted", cycle_id=seen["cycle"])
+
+    with FakeEntryCore(config, fill):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 0, result.output
+    assert f"cycle {seen['cycle']}: FILLED" in result.output
+    assert "order row 1: filled" in result.output
+
+
+def test_accept_submitted_cycle_with_not_submitted_row_exits_1(tmp_path: Path) -> None:
+    """The runner commits SUBMITTED before REJECTED: the CLI sees SUBMITTED while the core
+    holds the second transition, and judges from the order row."""
+    config = _entry_config(tmp_path)
+
+    async def not_submitted(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        cycle_id = await _operator_cycle(session, request_id, "SUBMITTED", order="not_submitted")
+        await _answer(session, request_id, "admitted", cycle_id=cycle_id)
+        await core.wait_release()
+        await repo.transition_cycle(
+            session, cycle_id, from_state="SUBMITTED", to_state="REJECTED", now=datetime.now(UTC)
+        )
+        await session.commit()
+
+    with FakeEntryCore(config, not_submitted):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 1, result.output
+    assert "SUBMITTED" in result.output
+    assert "order row 1: not_submitted" in result.output
+
+
+def test_accept_admitted_without_order_row_exits_1(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path)
+
+    async def reject(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        cycle_id = await _operator_cycle(
+            session, request_id, "REJECTED", order=None, reason="spread too wide"
+        )
+        await _answer(session, request_id, "admitted", cycle_id=cycle_id)
+
+    with FakeEntryCore(config, reject):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 1
+    assert "REJECTED (spread too wide)" in result.output
+    assert "no order row" in result.output
+
+
+def test_accept_timeout_before_take_clears_own_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _entry_config(tmp_path)
+    _fast_wait(monkeypatch)
+
+    result = runner.invoke(app, [*ENTRY, "-c", str(config), "--wait-s", "0.2"])
+
+    assert result.exit_code == 1
+    assert "request cleared" in result.output
+    assert _entry_state(config) == (None, None)
+
+
+def test_accept_timeout_after_take_reports_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _entry_config(tmp_path)
+    _fast_wait(monkeypatch)
+
+    async def silent(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        return None
+
+    with FakeEntryCore(config, silent):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config), "--wait-s", "0.5"])
+
+    assert result.exit_code == 1
+    assert "request taken, no result" in result.output
+
+
+def test_accept_result_for_other_request_falls_back_to_cycle_lookup(tmp_path: Path) -> None:
+    config = _entry_config(tmp_path)
+    seen: dict[str, int] = {}
+
+    async def other(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        seen["cycle"] = await _operator_cycle(session, request_id, "FILLED", order="filled")
+        await _answer(session, "someone-else", "dropped", reason="not ours")
+
+    with FakeEntryCore(config, other):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 0, result.output
+    assert f"cycle {seen['cycle']}: FILLED" in result.output
+    assert "not ours" not in result.output
+
+
+def test_accept_timeout_after_admitted_prints_cycle_and_order_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _entry_config(tmp_path)
+    _fast_wait(monkeypatch)
+    seen: dict[str, int] = {}
+
+    async def in_check(core: FakeEntryCore, session: AsyncSession, request_id: str) -> None:
+        seen["cycle"] = await _operator_cycle(session, request_id, "RISK_CHECK", order="pending")
+        await _answer(session, request_id, "admitted", cycle_id=seen["cycle"])
+
+    with FakeEntryCore(config, in_check):
+        result = runner.invoke(app, [*ENTRY, "-c", str(config), "--wait-s", "0.5"])
+
+    assert result.exit_code == 1
+    assert f"cycle {seen['cycle']}: RISK_CHECK" in result.output
+    assert "order row 1: pending" in result.output
+    assert "cleared" not in result.output and "taken" not in result.output

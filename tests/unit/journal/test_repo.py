@@ -854,3 +854,43 @@ async def test_journal_id_reads_the_control_row(session: AsyncSession) -> None:
     await session.execute(delete(m.ControlState).where(m.ControlState.key == "journal_id"))
     await session.commit()
     assert await repo.journal_id(session) is None
+
+
+async def test_entry_order_for_cycle_returns_the_buy_row(session: AsyncSession) -> None:
+    sid = await _strategy_id(session)
+    cycle = await repo.insert_cycle(
+        session,
+        strategy_id=sid,
+        symbol="BTC/USD",
+        rule_id="operator",
+        signal_features={"_request_id": "req-a"},
+        state="SUBMITTED",
+        now=T0,
+    )
+    other = await repo.insert_cycle(
+        session,
+        strategy_id=sid,
+        symbol="BTC/USD",
+        rule_id="r1",
+        signal_features={},
+        state="NEW",
+        now=T0,
+    )
+    await session.commit()
+    assert await repo.entry_order_for_cycle(session, cycle.id) is None
+    kw: dict[str, Any] = {
+        "client_order_id": None,
+        "symbol": "BTC/USD",
+        "mode": "paper",
+        "type_": "limit",
+        "qty": Decimal(1),
+        "limit_price": Decimal(1),
+        "stop_price": None,
+        "tp_price": None,
+        "now": T0,
+    }
+    buy = await repo.insert_order(session, cycle_id=cycle.id, side="buy", status="pending", **kw)
+    await repo.insert_order(session, cycle_id=cycle.id, side="sell", status="pending", **kw)
+    await repo.insert_order(session, cycle_id=other.id, side="buy", status="pending", **kw)
+    found = await repo.entry_order_for_cycle(session, cycle.id)
+    assert found is not None and found.id == buy.id and found.side == "buy"

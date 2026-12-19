@@ -6,20 +6,25 @@ never mistakes an unimplemented command for a successful one.
 
 import asyncio
 import json
+import time
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
 import structlog
 import typer
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from autotrader.broker.alpaca import AlpacaBroker
 from autotrader.broker.alpaca_data import AlpacaBarSource
 from autotrader.cli_repair import repair_app
 from autotrader.core import flatten as flatten_ops
 from autotrader.core import lock as journal_lock
+from autotrader.core import operator as operator_ops
 from autotrader.core import runtime as core_runtime
 from autotrader.core import shutdown
 from autotrader.core.bus import EventBus
@@ -31,6 +36,7 @@ from autotrader.core.config import (
     load_config,
     load_profile,
 )
+from autotrader.core.cycle import BEFORE_CHECK, CycleState
 from autotrader.core.kill import ClearResult, clear_kill, record_kill, write_kill_file
 from autotrader.core.logging import configure_logging
 from autotrader.core.shutdown import (
@@ -42,7 +48,9 @@ from autotrader.core.shutdown import (
     install_signal_handlers,
     make_signal_handler,
 )
-from autotrader.journal import db
+from autotrader.journal import db, repo
+from autotrader.journal.models import Cycle
+from autotrader.risk.engine import IO_TIMEOUT_S
 
 log = structlog.get_logger(__name__)
 
@@ -52,6 +60,8 @@ app.add_typer(run_app, name="run")
 db_app = typer.Typer(help="Database migrations.", no_args_is_help=True)
 app.add_typer(db_app, name="db")
 app.add_typer(repair_app, name="repair")
+accept_app = typer.Typer(help="Operator requests to the running core.", no_args_is_help=True)
+app.add_typer(accept_app, name="accept")
 
 ConfigOption = Annotated[Path, typer.Option("--config", "-c", help="Path to config.yaml.")]
 
@@ -229,6 +239,181 @@ def flatten_command(
         raise typer.Exit(code=1)
     remaining = json.dumps(result.get("remaining")) if result is not None else "no result yet"
     typer.echo(f"still pending after {wait_s:g} s: {remaining}")
+    raise typer.Exit(code=1)
+
+
+# `accept entry` (spec 2026-12-19 5.1). The wait must outlast the request's expiry plus the
+# engine I/O budget, so nothing reaches Alpaca after the CLI gave up.
+ENTRY_MIN_WAIT_S = operator_ops.ENTRY_REQUEST_MAX_AGE_S + IO_TIMEOUT_S
+ENTRY_WAIT_POLL_S = 0.5
+_ENTRY_PENDING_STATES = BEFORE_CHECK | {CycleState.RISK_CHECK}
+_ENTRY_LIVE_STATES = {CycleState.SUBMITTED, CycleState.FILLED}
+_ENTRY_FAILED_ORDERS = {"rejected", "not_submitted"}
+
+
+def _refuse(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code=2)
+
+
+def _entry_number(name: str, text: str) -> Decimal:
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        _refuse(f"{name}: not a number: {text!r}")
+    if not value.is_finite():
+        _refuse(f"{name}: not a finite number: {text!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class _EntryOutcome:
+    answer: dict[str, Any] | None  # the own final `dropped` / `expired` answer
+    cycle_id: int | None
+    cycle_state: str | None
+    cycle_reason: str | None
+    order_id: int | None
+    order_status: str | None
+    settled: bool  # the answer is final, or the cycle has left NEW...RISK_CHECK
+
+
+async def _wait_for_entry(
+    sessions: async_sessionmaker[AsyncSession], request_id: str, *, wait_s: float
+) -> _EntryOutcome:
+    """Poll for the request's answer, then for its cycle to leave NEW...RISK_CHECK, under one
+    deadline. Without an own `admitted` answer, the cycle is looked up by request id."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_s
+    cycle_id: int | None = None
+    while True:
+        async with sessions() as session:
+            result = await operator_ops.read_entry_result(session)
+            own = result if result is not None and result.get("request_id") == request_id else None
+            outcome = own.get("outcome") if own is not None else None
+            if outcome in ("dropped", "expired"):
+                return _EntryOutcome(own, None, None, None, None, None, settled=True)
+            if cycle_id is None:
+                answered = own.get("cycle_id") if own is not None else None
+                if outcome == "admitted" and isinstance(answered, int):
+                    cycle_id = answered
+                else:
+                    cycle_id = await repo.cycle_for_request(session, request_id)
+            cycle = await session.get(Cycle, cycle_id) if cycle_id is not None else None
+            if cycle is not None:
+                order = await repo.entry_order_for_cycle(session, cycle.id)
+                settled = cycle.state not in _ENTRY_PENDING_STATES
+                if settled or deadline - loop.time() <= 0:
+                    return _EntryOutcome(
+                        None,
+                        cycle.id,
+                        cycle.state,
+                        cycle.reject_reason,
+                        order.id if order is not None else None,
+                        order.status if order is not None else None,
+                        settled=settled,
+                    )
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return _EntryOutcome(None, None, None, None, None, None, settled=False)
+        await asyncio.sleep(min(ENTRY_WAIT_POLL_S, remaining))
+
+
+@accept_app.command("entry")
+def accept_entry(
+    symbol: Annotated[str, typer.Argument(help="A symbol of the profile's universe.")],
+    stop_pct: Annotated[
+        str, typer.Option("--stop-pct", help="Stop distance below the entry, 0 < P < 100.")
+    ],
+    tp_pct: Annotated[str, typer.Option("--tp-pct", help="Target above the entry, Q > 0.")],
+    size_fraction: Annotated[
+        str, typer.Option("--size-fraction", help="Fraction of the risk size, 0 < F <= 1.")
+    ] = "1",
+    reason: Annotated[str | None, typer.Option(help="Recorded with the request.")] = None,
+    config: ConfigOption = Path("config.yaml"),
+    wait_s: Annotated[float, typer.Option(hidden=True)] = 60.0,
+) -> None:
+    """Ask the running core for one entry (paper only; broker.orders operator or on)."""
+    cfg = _load_config(config)
+    try:
+        profile = load_profile(cfg.strategy)
+    except ConfigError as e:
+        typer.echo(f"invalid config: {e}", err=True)
+        raise typer.Exit(code=1) from None
+    if cfg.mode != "paper":
+        _refuse(f"refused: mode is {cfg.mode}; operator entries are paper only")
+    if cfg.broker.orders == "off":
+        _refuse("refused: broker.orders is off")
+    if symbol not in profile.universe:
+        _refuse(f"{symbol} is not in the profile's universe ({', '.join(profile.universe)})")
+    stop = _entry_number("--stop-pct", stop_pct)
+    tp = _entry_number("--tp-pct", tp_pct)
+    fraction = _entry_number("--size-fraction", size_fraction)
+    if not 0 < stop < 100:
+        _refuse(f"--stop-pct must be > 0 and < 100, got {stop}")
+    if not tp > 0:
+        _refuse(f"--tp-pct must be > 0, got {tp}")
+    if not 0 < fraction <= 1:
+        _refuse(f"--size-fraction must be > 0 and <= 1, got {fraction}")
+    if wait_s < ENTRY_MIN_WAIT_S:
+        _refuse(f"--wait-s must be at least {ENTRY_MIN_WAIT_S:g} s, got {wait_s:g}")
+    url = cfg.database.url
+
+    async def run() -> tuple[_EntryOutcome, bool | None]:
+        engine = db.make_engine(url)
+        sessions = db.make_sessionmaker(engine)
+        try:
+            now, mono = datetime.now(UTC), time.monotonic()
+            request = await operator_ops.request_entry(
+                sessions,
+                symbol=symbol,
+                stop_pct=stop,
+                tp_pct=tp,
+                size_fraction=fraction,
+                reason=reason,
+                now=now,
+                mono=mono,
+            )
+            outcome = await _wait_for_entry(sessions, request.request_id, wait_s=wait_s)
+            cleared = None
+            if outcome.answer is None and outcome.cycle_id is None:
+                cleared = await operator_ops.clear_own_request(sessions, request.request_id)
+            return outcome, cleared
+        finally:
+            await engine.dispose()
+
+    try:
+        outcome, cleared = asyncio.run(run())
+    except operator_ops.EntryRequestRefused as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    except Exception as e:
+        typer.echo(f"accept entry failed ({type(e).__name__}: {e})", err=True)
+        raise typer.Exit(code=1) from None
+
+    if outcome.answer is not None:
+        typer.echo(f"{outcome.answer.get('outcome')}: {outcome.answer.get('reason')}")
+        raise typer.Exit(code=1)
+    if outcome.cycle_id is None:
+        if cleared:
+            typer.echo(f"no answer after {wait_s:g} s: request cleared")
+        else:
+            typer.echo(f"no answer after {wait_s:g} s: request taken, no result")
+        raise typer.Exit(code=1)
+    note = f" ({outcome.cycle_reason})" if outcome.cycle_reason else ""
+    typer.echo(f"cycle {outcome.cycle_id}: {outcome.cycle_state}{note}")
+    if outcome.order_id is None:
+        typer.echo("no order row")
+    else:
+        typer.echo(f"order row {outcome.order_id}: {outcome.order_status}")
+    if not outcome.settled:
+        typer.echo(f"still in progress after {wait_s:g} s: an order may be live")
+    if (
+        outcome.settled
+        and outcome.cycle_state in _ENTRY_LIVE_STATES
+        and outcome.order_status is not None
+        and outcome.order_status not in _ENTRY_FAILED_ORDERS
+    ):
+        return
     raise typer.Exit(code=1)
 
 

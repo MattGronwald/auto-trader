@@ -344,6 +344,15 @@ async def has_order_for_cycle(session: AsyncSession, cycle_id: int) -> bool:
     return bool(n)
 
 
+async def entry_order_for_cycle(session: AsyncSession, cycle_id: int) -> Order | None:
+    """The cycle's entry (`buy`) order row; a cycle has at most one."""
+    return await session.scalar(
+        select(Order)
+        .where(Order.cycle_id == cycle_id, Order.side == "buy")
+        .execution_options(populate_existing=True)
+    )
+
+
 # --- control state -------------------------------------------------------------------
 
 
