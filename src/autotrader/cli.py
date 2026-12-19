@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
@@ -141,7 +142,11 @@ def _run_core_process(
                 profile,
                 cfg.strategy.read_text(),
                 source=source,
-                connect_broker=AlpacaBroker.connect,
+                # order writes follow broker.orders (spec 2026-12-19 4); load_config and the
+                # broker both refuse them outside paper
+                connect_broker=partial(
+                    AlpacaBroker.connect, orders_enabled=cfg.broker.orders != "off"
+                ),
                 lock=lock,
                 control=control,
             )

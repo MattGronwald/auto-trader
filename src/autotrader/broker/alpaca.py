@@ -51,9 +51,10 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
   strange order under our client id stays a mismatch, not a failed lookup).
 - Order writes (`submit_order`, `cancel_order`) are refused before any I/O unless
-  `orders_enabled` (default off; `connect()` takes it, `run core` does not pass it yet;
-  enabling is WP 1.6d-2; paper only: the constructor refuses it unless the client's base
-  URL is `PAPER_URL`, and `mode()` follows the same URL).
+  `orders_enabled` (default off; `connect()` takes it, and `run core` sets it from
+  `broker.orders`: on unless `"off"`, spec 2026-12-19 4; the `repair` CLI keeps it off;
+  paper only: the constructor refuses it unless the client's base URL is `PAPER_URL`, and
+  `mode()` follows the same URL).
   Reads of one order work from 1.6a on (`repair link`).
 - `order_fills` (WP 1.6b) reads the order's `FILL` activities by order id: paged, at most
   1,000 fills, every field validated; the fee is our estimate (`estimate_fee`), the activity

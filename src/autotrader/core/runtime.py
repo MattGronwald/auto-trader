@@ -27,12 +27,20 @@ backfill does not stop the core: it logs `feed.backfill_failed`, leaves the scan
 and disables admission until a restart. `start()` builds the Cycle Runner with admission closed
 and runs `recover()` before the stream starts; a failing `recover()` disables admission and a
 drop-only handler logs every candidate in place of the runner. A broker that cannot place orders
-also disables admission. The runner gets `broker.orders` (spec 2026-12-19 4): it admits scanner
-candidates only under `on`. The supervised `admission.ready` loop opens admission once
-`AdmissionReadiness` (`core/admission.py`) sees a completed cash check, a later Position Manager
-step that evaluated every held position and a passed holdings check. The exits never depend on
-admission, the backfill or `recover()`. Teardown closes the runner first (`runner.close`); a
-cycle it had to abandon makes the exit unclean (`cycle:<id>`).
+also disables admission: with `AlpacaBroker` that is `broker.orders: "off"`, since the CLI
+connects it with `orders_enabled = broker.orders != "off"` (spec 2026-12-19 4, paper only);
+startup logs `core.orders` right after `core.broker_connected`. The runner gets
+`broker.orders`: it admits scanner candidates only under `on`. Operator entries (spec 2026-12-19
+5.2): after `recover()` and before any loop, `OperatorEntries.start()` writes a fresh core
+instance id and settles a stranded `taken`; then the supervised `operator.entries` loop polls
+for a request every `ENTRY_POLL_S` and awaits its admission inline, so a slow admission delays
+only the next poll, never an exit. A failing `start()` logs `operator.disabled` and leaves the
+loop out (no request is taken until a restart); everything else still starts. The supervised
+`admission.ready` loop opens admission once `AdmissionReadiness` (`core/admission.py`) sees a
+completed cash check, a later Position Manager step that evaluated every held position and a
+passed holdings check. The exits never depend on admission, the backfill, `recover()` or the
+operator poll. Teardown closes the runner first (`runner.close`); a cycle it had to abandon makes
+the exit unclean (`cycle:<id>`).
 
 WP 1.5a (spec 2026-10-14):
 - The caller (the CLI) holds the single-writer journal lock (`core/lock.py`) before the
@@ -90,6 +98,7 @@ from autotrader.core.flatten import request_flatten, wait_for_result
 from autotrader.core.kill import ControlGate, ControlStatus
 from autotrader.core.ledger import CashGuard, CashResult, Ledger
 from autotrader.core.lock import JournalLock, canonical_journal
+from autotrader.core.operator import ENTRY_POLL_S, OperatorEntries
 from autotrader.core.position_manager import PositionManager
 from autotrader.core.scanner import CandidateSignal, Scanner
 from autotrader.core.shutdown import EXIT_CLEAN, EXIT_FAILED, ShutdownControl
@@ -359,6 +368,7 @@ async def run_core(
             strategy = await repo.register_strategy(session, profile, profile_yaml)
         broker = await _check_broker(connect_broker, settings)
         holder.close = broker.aclose  # no await in between: from here on teardown closes it
+        log.info("core.orders", orders=cfg.broker.orders)
         if broker.mode() != cfg.mode:  # exit() would reject every exit: nothing to protect
             raise RuntimeError(
                 f"broker mode {broker.mode()!r} does not match config mode {cfg.mode!r}"
@@ -441,6 +451,18 @@ async def run_core(
         bus.subscribe(
             CandidateSignal, runner.on_candidate if recovered else _dropping("recover failed")
         )
+        # The instance id and a stranded `taken` are settled before the first poll (spec
+        # 2026-12-19 5.2); without them no request is ever taken, the rest still starts.
+        operator = OperatorEntries(sessions, runner)
+        operator_loops: list[Loop] = []
+        try:
+            await operator.start()
+        except Exception:
+            log.error("operator.disabled", exc_info=True)
+        else:
+            operator_loops.append(
+                Loop("operator.entries", operator.step, ENTRY_POLL_S, SYNC_STALL_S)
+            )
         if control.requested:  # no await from here on: nothing starts after a stop request
             return None
         poller = ControlPoller(gate, cfg.control.kill_file)
@@ -478,6 +500,7 @@ async def run_core(
                     tick_s,
                     SYNC_STALL_S,  # a holdings read is a broker read like ledger.sync's
                 ),
+                *operator_loops,
             ],
             [Freshness("risk.snapshot", lambda: risk.last_snapshot_at, 2 * snapshot_s)],
         )

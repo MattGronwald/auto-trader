@@ -17,9 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
 import autotrader.cli as cli_module
+from autotrader.broker.alpaca import AlpacaBroker
 from autotrader.cli import _run_core_process, app
 from autotrader.core import flatten as flatten_ops
 from autotrader.core import lock as journal_lock
+from autotrader.core import runtime as core_runtime
 from autotrader.core.config import Settings, load_config, load_profile
 from autotrader.core.logging import configure_logging
 from autotrader.core.shutdown import ShutdownControl, Watchdog
@@ -434,6 +436,43 @@ def test_cli_starts_the_watchdog_before_installing_the_signal_handler(tmp_path: 
     locks.release()
 
     assert seen == [True]
+
+
+@pytest.mark.parametrize(("orders", "enabled"), [("off", False), ("operator", True), ("on", True)])
+def test_run_core_process_passes_orders_enabled_to_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orders: str, enabled: bool
+) -> None:
+    """Spec 2026-12-19 4: `run core` connects with `orders_enabled = broker.orders != "off"`."""
+    cfg = load_config(_tmp_config(tmp_path), Settings(_env_file=None))
+    cfg = cfg.model_copy(update={"broker": cfg.broker.model_copy(update={"orders": orders})})
+    settings = Settings(_env_file=None)
+    connects: list[tuple[Any, dict[str, Any]]] = []
+
+    async def connect(*args: Any, **kwargs: Any) -> str:
+        connects.append((args, kwargs))
+        return "broker"
+
+    async def run_core(*args: Any, connect_broker: Any, **kwargs: Any) -> int:
+        assert await connect_broker(settings) == "broker"
+        return 0
+
+    monkeypatch.setattr(AlpacaBroker, "connect", connect)
+    monkeypatch.setattr(core_runtime, "run_core", run_core)
+    locks = Locks()
+    code = _run_core_process(
+        cfg,
+        settings,
+        load_profile(cfg.strategy),
+        watchdog=Watchdog(thread_factory=Threads(), exit=Spy()),
+        install=Spy(),
+        upgrade=Spy(),
+        make_source=Spy(),
+        acquire=locks,
+    )
+    locks.release()
+
+    assert code == 0
+    assert connects == [((settings,), {"orders_enabled": enabled})]
 
 
 def test_ctrl_c_while_waiting_for_the_lock_exits_130(tmp_path: Path) -> None:
