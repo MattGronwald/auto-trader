@@ -4,7 +4,11 @@ Date: 2026-12-19. Status: approach and decisions approved by the owner in chat (
 D29). Revised after a builder check and a Fable review (owner go): request expiry enforced in
 admission and `check()`, one request at a time with guarded results, the superseding read
 defined as a full `OrderUpdate`, the slower sync loop also under kill-flatten, and the
-acceptance procedure (resume after flatten, midnight baseline). Choices D29 does not fix are
+acceptance procedure (resume after flatten, midnight baseline). Revised again after the Codex
+review of PR #60 (owner go): pre-start requests expire, stranded `taken` answers are finalised,
+the send guarantee is "no submission starts after expiry", the CLI judges by the order row, the
+superseded-decision filter runs under the bus lock, separate measurement windows, a dynamic
+sync interval. Choices D29 does not fix are
 marked **(builder call)** or **(my call)**: the second kind was made while writing this spec and
 is open to the owner's review.
 
@@ -131,10 +135,16 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   `NEW`…`RISK_CHECK`. If `entry_result` names another request or no `admitted` answer arrives,
   it also looks for a cycle whose `signal_features._request_ts` is its `ts`. Prints the result:
   `dropped: <reason>`, or `cycle <id>: <state> (<reason>)` plus the order row id and status when
-  one exists. Exit 0 when the cycle reached `SUBMITTED` / `FILLED`, 1 otherwise.
+  one exists. The outcome is judged from the persisted order row as well as the cycle state:
+  the runner commits `SUBMITTED` before `REJECTED` even for a `rejected` / `not_submitted`
+  result (`core/cycle.py`), so an order row with status `rejected` or `not_submitted`, or no
+  order row, exits 1 whatever the cycle state reads. Exit 0 only when an order row exists with
+  any other status and the cycle is `SUBMITTED` or `FILLED`. Test: the second transition held
+  while the CLI polls.
 - On timeout it clears its own request if it is still pending (compare-and-clear on `ts`) and
-  prints whether it cleared it or the core had already taken it. A taken request cannot send an
-  order after its expiry (§5.2), so nothing is sent after the CLI gave up.
+  prints whether it cleared it or the core had already taken it. No submission starts after
+  the request's expiry (§5.2), and a started submission is bounded by the engine I/O budget
+  (10 s), so nothing reaches Alpaca after the CLI gave up.
 
 ### 5.2 Request protocol
 
@@ -145,9 +155,13 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   does it try admission. A crash after the take loses the request (the CLI reports "taken, no
   result"); it never runs twice.
 - **Expiry.** A request expires at `expires_at = ts + ENTRY_REQUEST_MAX_AGE_S` (30 s, by the
-  core's clock). It is enforced three times, so no order is sent after it:
-  1. at take: an expired request is taken and answered `expired`, never run (covers a request
-     written while the core was down); a `ts` more than 2 s in the future is `expired` too;
+  core's clock). It is enforced three times, so no submission starts after it:
+  1. at take: an expired request is taken and answered `expired`, never run; a `ts` more than
+     2 s in the future is `expired` too. A request whose `ts` is earlier than this core
+     process's start time (recorded once, before the poll starts) is `expired` as well
+     ("written before this core started"), however young: a request never runs across a
+     restart or crash. Tests: a restart within 30 s of the write, and the delayed restart of
+     acceptance item 4;
   2. in admission, after the gate await and again inside the admission build: `dropped:
      request stale`;
   3. in `check()`: `EntryIntent` gains an optional `not_after`; `check()` rejects with
@@ -155,11 +169,24 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
      pre-submit re-check treats it like a failed age bound (late failure → `not_submitted`,
      D25 (2)). Scanner intents carry no `not_after` and are unchanged. `risk/` keeps 100 %
      branch coverage.
+
+  The guarantee is that **no submission starts** after `expires_at`. A submission that started
+  just before it can reach Alpaca later, by at most the engine I/O budget (10 s; the trading
+  transport's deadlines lie inside it, PLAN §3.2 item 4), since write connections are never
+  reused and connection setup comes first. The CLI's minimum wait (30 + 10 s) covers that
+  window. The transport is not changed (owner, review of PR #60).
 - **One request at a time.** The core takes the next request only after the previous one has
   its final answer (`admitted`, `dropped` or `expired`). Every result write is a
   compare-and-set under the state lock: it writes only if `entry_result.request_ts` is its own
   request's `ts` (or, for the take, after the previous answer is final). A CLI call made while a
   taken request awaits its answer is accepted and waits its turn.
+- **No stranded `taken`.** In a running process the admission of a taken request ends in a
+  `finally` that writes `dropped: admission failed` (with the exception's type) if no final
+  answer was written. At startup, before the first poll, the core finalises an unfinished
+  `entry_result` under the state lock: `admitted` + `cycle_id` if a cycle carries that
+  `signal_features._request_ts`, else `dropped: core restarted`. Nothing is replayed. Tests: a
+  crash after the take (with and without a committed cycle) and an admission exception, each
+  followed by a fresh request that runs.
 - After admission the core writes `entry_result` with `admitted` + `cycle_id`, or `dropped`
   + the reason (`_blocked()` reason, gate reasons, cap name, `request stale`, or
   `broker.orders is off`).
@@ -236,15 +263,21 @@ The row stays in resolution; the next pass decides it again from fresh evidence.
   `failed` by `_resolve`. That is accepted: the log is a reminder, not a state change; the row
   carries no incident, so every later `check()` must read it and rejects while that read fails
   (fail closed), and the next pass decides it again.
-- The check must hold both where the decision is made (`_decide`) and where the ledger commits
-  it: a clean read landing between the two must also drop it (the PLAN's "ledger apply before the
-  check's `clear_clock`" case). **Builder call** how: e.g. the resolution carries its read start
-  and the ledger asks the engine under the apply lock, or the engine filters inside the ledger's
-  apply step.
+- The check runs where the decision is made (`_decide`) and again where it becomes final:
+  inside the ledger's write step for that resolution (the incident's and the clock start's
+  `build`, under the bus lock), so a full read registered at any time before that build drops
+  it (the PLAN's "ledger apply before the check's `clear_clock`" case). The resolution carries
+  its read-start counter; the build asks the engine. A read that completes after that build
+  started does not supersede the decision: the incident or clock start commits and stands,
+  fail closed, and the runbook's repair path applies (owner, review of PR #60). Rejected: a
+  later full read clearing a committed type (b) incident, which would make incidents that are
+  not self-clearing today clear themselves.
 - Type (a) rows are unaffected (`check()` never reads a row without a broker id).
 - Tests interleave a sync pass with a concurrent `check()` whose read decodes the row: (1)
-  before `_decide`, (2) after `_decide` and before the ledger apply, (3) after the apply (the
-  decision stands; the later read clears the clock as today). Each for an `OrderNotFound` read
+  before `_decide`, (2) after `_decide` and before the ledger apply, (3) inside the apply,
+  with the bus lock held before the incident's (and, separately, the clock start's) build and
+  the read completing while it waits: the build drops the decision, (4) after the build
+  started (the decision stands; the later read clears the clock as today). Each for an `OrderNotFound` read
   with `_status_unknown` evidence, for a malformed `get_order`, and for a decoded `get_order`
   followed by a malformed `order_fills` (the pass's own decode must not supersede it, nor a
   concurrent `check()` whose fills read also fails). `risk/` stays at 100 % branch
@@ -275,18 +308,23 @@ rate limit to check against (§7.3) and goes to the owner before `on`.
 
 The PLAN's worst case (a pending flatten, three unsettled orders, a failing exit, one open
 `fills_missing` row) cannot be built on demand on paper: IOC orders settle within a poll or two.
-**My call:** measure what can be built, each in its own window because a pending flatten sets
-the pause and so blocks entries: (a) a pending flatten with positions open, (b) an operator
-entry in flight with admission's holdings check running. Check the per-template counts against
-the 1.6d-1 spec 6 model and sum the components. If every measured component matches the model, the worst case is the
+**My call:** measure what can be built, each in its own window, because the parts never
+overlap on demand (a pending flatten sets the pause and blocks entries; `_admission_step`
+returns at once once admission is open, so the holdings check runs only before it opens):
+(a) a pending flatten with positions open; (b) the startup holdings retries, with a journal
+that does not yet match the broker so admission stays closed; (c) an admitted operator entry.
+Check each window's per-template counts against the 1.6d-1 spec 6 model. The conservative
+estimate is the sum of (a), (b)'s peak minute and (c)'s peak minute, as if all overlapped. If every measured component matches the model, the worst case is the
 model's sum (about 162–170/min, i.e. **over** 160). So, before `on`, the order-sync loop
 (`SYNC_S`, `core/runtime.py`) runs every 3 s instead of 2 s while the Position Manager reads
 holdings every step, i.e. a flatten request is pending or a kill is active with
 `kill.flatten` true (**my call**). The Position Manager publishes that fact as an in-memory
-flag it sets in each step; the sync loop reads the flag before sleeping (`Loop.interval_s` is a
-fixed float in `core/supervise.py` today, so the loop takes a callable interval or the sync
-step sleeps the extra second itself, **builder call**). Reading the flag cannot raise or block:
-the slowdown adds no failure mode to the sync step: the three status polls drop from about 90 to 60/min, the model to about
+flag it sets in each step. `Loop.interval_s` (`core/supervise.py`) becomes a value or a
+callable the supervisor reads after each step; the sync loop's callable returns 3 s while the
+flag is set, else 2 s. The supervisor keeps its start-to-start cadence (it already sleeps only
+the rest of the interval), so a sleep inside the step would change nothing. Reading the flag
+cannot raise or block: the slowdown adds no failure mode to the sync step. Tests pin actual step
+start times under a pending flatten, under kill-flatten, and back at 2 s once it clears: the three status polls drop from about 90 to 60/min, the model to about
 132–140/min. Only the loop's cadence changes: `check()`'s and `exit()`'s inline syncs, the exit
 placement and its retries are untouched; booking a flatten's exit fills can lag up to 1 s
 more. A measured component above the 1.6d-1 model stops the WP before `on` and goes back to
