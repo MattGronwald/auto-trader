@@ -8,7 +8,8 @@ acceptance procedure (resume after flatten, midnight baseline). Revised again af
 review of PR #60 (owner go): pre-start requests expire, stranded `taken` answers are finalised,
 the send guarantee is "no submission starts after expiry", the CLI judges by the order row, the
 superseded-decision filter runs under the bus lock, separate measurement windows, a dynamic
-sync interval. Choices D29 does not fix are
+sync interval; after the Codex re-review: requests bound to a core instance id, the running
+core reconciles a settled admission's answer, an eventless bus commit for the clock start. Choices D29 does not fix are
 marked **(builder call)** or **(my call)**: the second kind was made while writing this spec and
 is open to the owner's review.
 
@@ -126,7 +127,8 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
 - Refused (exit 2) when the config read by the CLI has `broker.orders: off` or `mode` other than
   `paper`. The core checks again (§5.3): the CLI's view of the config is advisory.
 - Writes `entry_requested = {symbol, stop_pct, tp_pct, size_fraction, reason, source: "cli",
-  ts}` into `control_state` under the same state lock as flatten (`lock_flatten_state` or a
+  ts, core_instance}` (the id read from `control_state.core_instance`, §5.2; none written yet
+  exits 1 with "no core has run against this journal") into `control_state` under the same state lock as flatten (`lock_flatten_state` or a
   shared helper, **builder call**). A pending request is never replaced: a second CLI call while
   one is pending exits 1 with "an entry request is pending (ts …)".
 - Waits up to 60 s in total (hidden `--wait-s`, as `flatten`; must exceed
@@ -157,11 +159,15 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
 - **Expiry.** A request expires at `expires_at = ts + ENTRY_REQUEST_MAX_AGE_S` (30 s, by the
   core's clock). It is enforced three times, so no submission starts after it:
   1. at take: an expired request is taken and answered `expired`, never run; a `ts` more than
-     2 s in the future is `expired` too. A request whose `ts` is earlier than this core
-     process's start time (recorded once, before the poll starts) is `expired` as well
-     ("written before this core started"), however young: a request never runs across a
-     restart or crash. Tests: a restart within 30 s of the write, and the delayed restart of
-     acceptance item 4;
+     2 s in the future is `expired` too. A request also carries the core instance it was
+     written for: at startup, before the first poll, the core writes a fresh random id to
+     `control_state.core_instance` under the state lock; the CLI copies the id it reads into
+     the request (`core_instance`), and a request without it or with another id is `expired`
+     ("not for this core"), however young. A request written while the core is down carries
+     the previous process's id and so expires at the next start. A request never runs across
+     a restart or crash, whatever the clock does. Tests: a restart within 30 s of the write,
+     with the request `ts` equal to and earlier than the new core's start (a clock stepped
+     back), and the delayed restart of acceptance item 4;
   2. in admission, after the gate await and again inside the admission build: `dropped:
      request stale`;
   3. in `check()`: `EntryIntent` gains an optional `not_after`; `check()` rejects with
@@ -180,13 +186,22 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   compare-and-set under the state lock: it writes only if `entry_result.request_ts` is its own
   request's `ts` (or, for the take, after the previous answer is final). A CLI call made while a
   taken request awaits its answer is accepted and waits its turn.
-- **No stranded `taken`.** In a running process the admission of a taken request ends in a
-  `finally` that writes `dropped: admission failed` (with the exception's type) if no final
-  answer was written. At startup, before the first poll, the core finalises an unfinished
-  `entry_result` under the state lock: `admitted` + `cycle_id` if a cycle carries that
-  `signal_features._request_ts`, else `dropped: core restarted`. Nothing is replayed. Tests: a
-  crash after the take (with and without a committed cycle) and an admission exception, each
-  followed by a fresh request that runs.
+- **No stranded `taken`.** One reconciliation rule finalises a `taken` answer whose final
+  write did not happen, in two places:
+  - in a running process, after the admission attempt has settled (returned or raised: the
+    cycle row, if any, is committed or not by then), and again on every poll while
+    `entry_result` still reads `taken` for a settled request;
+  - at startup, before the first poll.
+
+  The rule: `admitted` + `cycle_id` if a cycle carries that `signal_features._request_ts`,
+  else `dropped` (`admission failed: <type>` or `core restarted`). The write is a
+  compare-and-set under the state lock on both the request's `ts` and the outcome still being
+  `taken`. Admission is never replayed. A write that fails is retried at the next poll; until
+  it succeeds the next request waits (fail closed, no entry). Tests: a failed `admitted` write
+  after the cycle was created (reconciled to `admitted`, and the cycle's order goes out once);
+  a DB outage spanning the result write and the first retries; an admission exception; a crash
+  after the take with and without a committed cycle; each followed by a fresh request that
+  runs.
 - After admission the core writes `entry_result` with `admitted` + `cycle_id`, or `dropped`
   + the reason (`_blocked()` reason, gate reasons, cap name, `request stale`, or
   `broker.orders is off`).
@@ -263,10 +278,14 @@ The row stays in resolution; the next pass decides it again from fresh evidence.
   `failed` by `_resolve`. That is accepted: the log is a reminder, not a state change; the row
   carries no incident, so every later `check()` must read it and rejects while that read fails
   (fail closed), and the next pass decides it again.
-- The check runs where the decision is made (`_decide`) and again where it becomes final:
-  inside the ledger's write step for that resolution (the incident's and the clock start's
-  `build`, under the bus lock), so a full read registered at any time before that build drops
-  it (the PLAN's "ledger apply before the check's `clear_clock`" case). The resolution carries
+- The check runs where the decision is made (`_decide`) and again where it becomes final,
+  under the bus lock: for an incident inside its `build` (it publishes an event, as today); for
+  a clock start, which publishes no event and is a direct SQL update today
+  (`Ledger._resolve`; a test requires no event, and the bus rolls back a unit whose build
+  returns no event), through a new eventless bus operation that runs a write and commits it
+  under the bus lock (**builder call** its name and shape; it gets a read-back verify or the
+  bus's `CommitUncertain` handling like other units). A full read registered at any time before
+  that point drops the decision (the PLAN's "ledger apply before the check's `clear_clock`" case). The resolution carries
   its read-start counter; the build asks the engine. A read that completes after that build
   started does not supersede the decision: the incident or clock start commits and stands,
   fail closed, and the runbook's repair path applies (owner, review of PR #60). Rejected: a
@@ -277,7 +296,9 @@ The row stays in resolution; the next pass decides it again from fresh evidence.
   before `_decide`, (2) after `_decide` and before the ledger apply, (3) inside the apply,
   with the bus lock held before the incident's (and, separately, the clock start's) build and
   the read completing while it waits: the build drops the decision, (4) after the build
-  started (the decision stands; the later read clears the clock as today). Each for an `OrderNotFound` read
+  started (the decision stands; the later read clears the clock as today). Plus: an
+  unsuperseded clock start persists with no event, and a superseded one leaves `resolve_since`
+  unset. Each for an `OrderNotFound` read
   with `_status_unknown` evidence, for a malformed `get_order`, and for a decoded `get_order`
   followed by a malformed `order_fills` (the pass's own decode must not supersede it, nor a
   concurrent `check()` whose fills read also fails). `risk/` stays at 100 % branch
