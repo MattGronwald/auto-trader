@@ -129,8 +129,8 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
 - Refused (exit 2) when the config read by the CLI has `broker.orders: off` or `mode` other than
   `paper`. The core checks again (§5.3): the CLI's view of the config is advisory.
 - Writes `entry_requested = {request_id, symbol, stop_pct, tp_pct, size_fraction, reason, source:
-  "cli", ts, core_instance}` (`request_id` a fresh uuid4 hex, the request's identity; `ts` serves
-  only its expiry) (the id read from `control_state.core_instance`, §5.2; none written yet
+  "cli", ts, mono, core_instance}` (`request_id` a fresh uuid4 hex, the request's identity; `ts`
+  and `mono`, the CLI's `time.monotonic()` at the same moment, serve only its expiry) (the id read from `control_state.core_instance`, §5.2; none written yet
   exits 1 with "no core has run against this journal") into `control_state` under the same state lock as flatten (`lock_flatten_state` or a
   shared helper, **builder call**). A pending request is never replaced: a second CLI call while
   one is pending exits 1 with "an entry request is pending (ts …)".
@@ -160,9 +160,15 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
   does it try admission. A crash after the take loses the request (the CLI reports "taken, no
   result"); it never runs twice.
 - **Expiry.** A request expires at `expires_at = ts + ENTRY_REQUEST_MAX_AGE_S` (30 s, by the
-  core's clock). It is enforced three times, so no submission starts after it:
+  core's wall clock) or at `expires_mono = mono + ENTRY_REQUEST_MAX_AGE_S` (by the core's
+  monotonic clock), whichever comes first. Neither can be extended: a wall-clock step back leaves
+  the monotonic deadline in place (owner, Codex review of PR #61). This relies on the CLI and the
+  core reading one host's monotonic clock, which holds while the journal is a local SQLite file
+  under a local file lock; the move to Postgres (3.5) must revisit it. It is enforced three times,
+  so no submission starts after it:
   1. at take: an expired request is taken and answered `expired`, never run; a `ts` more than
-     2 s in the future is `expired` too. A request also carries the core instance it was
+     2 s ahead of the core's wall clock, or a `mono` more than 2 s ahead of its monotonic clock
+     (written on another host or before a reboot), is `expired` too. A request also carries the core instance it was
      written for: at startup, before the first poll, the core writes a fresh random id to
      `control_state.core_instance` under the state lock; the CLI copies the id it reads into
      the request (`core_instance`), and a request without it or with another id is `expired`
@@ -173,13 +179,16 @@ autotrader accept entry <SYMBOL> --stop-pct <P> --tp-pct <Q> [--size-fraction <F
      back), and the delayed restart of acceptance item 4;
   2. in admission, after the gate await and again inside the admission build: `dropped:
      request stale`;
-  3. in `check()`: `EntryIntent` gains an optional `not_after`; `check()` rejects with
-     `request stale` (no order row) when its clock is past it on entry, and the existing
+  3. in `check()`: `EntryIntent` gains optional `not_after` (wall) and `not_after_mono` (the
+     engine's monotonic clock); `check()` rejects with `request stale` (no order row) when either
+     has passed on entry, and the existing
      pre-submit re-check treats it like a failed age bound (late failure → `not_submitted`,
      D25 (2)). Scanner intents carry no `not_after` and are unchanged. `risk/` keeps 100 %
      branch coverage.
 
-  The guarantee is that **no submission starts** after `expires_at`. A submission that started
+  The guarantee is that **no submission starts** after the earlier of the two deadlines. Tests use
+  independent wall and monotonic clocks, including a wall-clock step back before the take and
+  while admission waits. A submission that started
   just before it can reach Alpaca later, by at most the engine I/O budget (10 s; the trading
   transport's deadlines lie inside it, PLAN §3.2 item 4), since write connections are never
   reused and connection setup comes first. The CLI's minimum wait (30 + 10 s) covers that

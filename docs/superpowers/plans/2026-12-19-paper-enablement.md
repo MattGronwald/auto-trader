@@ -34,6 +34,11 @@ on the PR #60 review.
 - `broker.orders` values are written as quoted strings. A YAML boolean (unquoted `off`/`on`/`yes`/
   `true`…) is refused with a message that names the quoted forms. A boolean is never mapped to a
   value.
+- Every request has two deadlines that cannot be extended (spec 5.2): wall `expires_at = ts + 30 s`
+  and monotonic `expires_mono = mono + 30 s`, where `mono` is the CLI's `time.monotonic()` at the
+  write. Every expiry check (take, admission, `RISK_CHECK`, `check()` entry, pre-submit
+  re-check) fails the request when **either** has passed. This relies on the CLI and the core
+  sharing one host's monotonic clock (true today: the SQLite journal lock is a local file lock).
 - Constants (copied from the spec): `ENTRY_REQUEST_MAX_AGE_S = 30.0`;
   `ENTRY_REQUEST_FUTURE_S = 2.0` (a `ts` more than this far ahead is expired);
   `ENTRY_POLL_S = 1.0`; CLI default wait 60 s; CLI minimum wait
@@ -67,6 +72,11 @@ on the PR #60 review.
 - **A request written for one core run reaching the next one.** The CLI writes while core A runs,
   A crashes after the write and core B starts within 30 s. Expected: B answers `expired` ("not for
   this core") and never admits it. Test in Task 7 (`test_request_for_previous_instance_expires`).
+- **Wall clock stepped back while a request is taken.** The core takes at T, admission waits on the
+  gate, the wall clock steps back 20 s. Expected: the monotonic deadline still expires the request
+  at the CLI's write + 30 s, so nothing is submitted after a 40 s CLI wait gives up. Tests with
+  independent wall and monotonic clocks in Tasks 5, 6 and 7, including a step back before the
+  take (`test_wall_clock_step_back_does_not_extend_expiry`).
 - **Clock stepped back between write and start.** The request `ts` is later than the new core's
   start, but within 2 s of its clock. The instance id must still expire it. Covered by the same Task
   7 test, parametrised on `ts` equal to, earlier than and later than the start.
@@ -111,7 +121,9 @@ on the PR #60 review.
 **Files:**
 - Modify: `src/autotrader/core/config.py` (new `Broker` class near `Shutdown`; `AppConfig`; `load_config`; `StrategyProfile._unique_rule_ids`)
 - Modify: `src/autotrader/broker/alpaca.py:299-348` (`connect`)
-- Modify: `src/autotrader/cli.py` (`_run_core_process` connect argument; `check_config`)
+- Modify: `src/autotrader/cli.py` (`check_config` only; the production `connect` wiring lands in
+  Task 9, after the scanner gate (Task 6) and the Task 2-4 fixes, so no intermediate commit can
+  write to Alpaca)
 - Modify: `config.yaml` (add the `broker:` section with `orders: "off"` and the spec 4 comment)
 - Test: `tests/unit/core/test_config.py`, `tests/unit/broker/test_alpaca.py`, `tests/unit/test_cli.py`
 
@@ -150,9 +162,6 @@ async def test_connect_keeps_orders_off_by_default(router): ...  # not can_place
 
 # tests/unit/test_cli.py
 def test_check_config_prints_orders(tmp_path):  # output contains "orders: off"
-def test_run_core_process_passes_orders_enabled_to_connect(tmp_path, monkeypatch):
-    # config with orders: "operator"; capture run_core's connect_broker; calling it with fake
-    # settings hits AlpacaBroker.connect with orders_enabled=True (monkeypatched connect spy)
 ```
 
 - [ ] **Step 2: Run them and watch them fail**
@@ -168,10 +177,10 @@ Expected: FAIL (`broker` is an unknown key under `extra="forbid"`; `connect` has
   `if config.broker.orders != "off" and config.mode != "paper": raise ConfigError(f"{path}: broker.orders {config.broker.orders!r} is paper only (mode is {config.mode})")`.
 - `_unique_rule_ids` also raises `rule id 'operator' is reserved` when an id equals `OPERATOR_RULE_ID`.
 - `connect` passes `orders_enabled` through to `cls(http, fees=..., orders_enabled=orders_enabled)`.
-  Delete the "Order writes stay off" docstring line. Rewrite the module docstring line 54
-  ("which `connect()` never sets") to say that `run core` sets it from `broker.orders`.
-- `_run_core_process` passes
-  `connect_broker=partial(AlpacaBroker.connect, orders_enabled=cfg.broker.orders != "off")`.
+  The module docstring (line 54) and the `connect` docstring are rewritten in Task 9, when `run
+  core` starts passing it; here they gain only "(default off)".
+- `_run_core_process` is **not** changed here: it keeps `AlpacaBroker.connect` with its default
+  (writes off) until Task 9.
 - `check_config` prints `orders: {cfg.broker.orders}` after `mode:`. `cli_repair` stays as it is
   (writes off).
 
@@ -330,6 +339,15 @@ async def test_concurrent_check_with_failing_fills_does_not_supersede(): ...
 async def test_superseded_clock_start_leaves_resolve_since_unset(): ...
 async def test_type_a_rows_unaffected(): ...  # type (a) link/incident carry read_seq None
 async def test_waiting_row_logs_no_superseded(): ...  # a row inside its window with nothing decided: no log line
+# existing tests in test_unreadable.py that expect the decisions this task drops; rewrite them
+# (names kept, docstrings updated to the new rule):
+# - test_a_check_reading_the_row_during_the_lookup_leaves_the_pass_its_evidence (line ~219):
+#   now no incident; no OrderIncident / OrderIncidentCleared events; the row books and settles
+# - test_unmapped_status_of_the_pass_survives_a_concurrent_clean_read (~637): now no start_clock;
+#   the later clean read books and settles with no clear_clock action
+# - test_unmapped_status_at_the_bound_survives_a_read_during_the_lookup (~675): now no incident
+# Keep the "read completes after the build started" case as its own test (above). The Rig used by
+# the ledger interleaving tests builds Ledger and RiskEngine with one shared ReadSequence.
 # test_runtime.py
 async def test_ledger_and_engine_share_one_read_sequence(...):    # ledger._reads is risk.reads
 ```
@@ -378,7 +396,9 @@ async def test_ledger_and_engine_share_one_read_sequence(...):    # ledger._read
 - Test: `tests/unit/risk/test_engine.py`
 
 **Interfaces:**
-- Produces: `EntryIntent.not_after: AwareDatetime | None = None`; `IO_TIMEOUT_S: Final = 10.0` in
+- Produces: `EntryIntent.not_after: AwareDatetime | None = None` and
+  `EntryIntent.not_after_mono: float | None = None` (on the engine's `monotonic` clock, which is
+  `time.monotonic` in production); `IO_TIMEOUT_S: Final = 10.0` in
   `risk/engine.py`, used as the `io_timeout_s` default.
 
 - [ ] **Step 1: Write the failing tests**
@@ -390,20 +410,23 @@ async def test_check_rejects_request_stale_on_entry_without_order_row(...):
 async def test_check_not_after_passing_at_entry_late_at_recheck_is_not_submitted(...):
     # clock advances past not_after inside the gate's final status call ->
     # OrderResult.status == "not_submitted", row status not_submitted, log reasons include "request stale"
+@pytest.mark.parametrize("which", ["wall", "mono"])
+async def test_check_rejects_when_either_deadline_passed(..., which): ...  # the other still in the future
+async def test_wall_clock_step_back_does_not_extend_expiry(...):
+    # wall clock stepped back 20 s inside the gate call, monotonic past not_after_mono -> not_submitted
 async def test_scanner_intent_without_not_after_unchanged(...):
 ```
 
 - [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/risk/test_engine.py -k "not_after or request_stale" -v`.
 
-- [ ] **Step 3: Implement** — at the top of `check()` inside the entry lock, if
-  `intent.not_after is not None and self._clock() > intent.not_after`, persist a rejected
+- [ ] **Step 3: Implement** — one helper `_request_stale(intent) -> bool`: true when
+  `not_after` is set and `self._clock() > not_after`, or `not_after_mono` is set and
+  `self._monotonic() > not_after_mono`. At the top of `check()` inside the entry lock, if it is
+  true, persist a rejected
   `RiskDecision(reasons=("request stale",))` the same way the state-unavailable path does, and
-  return it. In the `late` tuple, add `("request stale",)` when `not_after` is set and
-  `self._clock() > intent.not_after`. This is a synchronous read, and no await is added before the
-  submit. `not_after` is compared against the wall clock (the request's `ts` is a wall-clock time
-  written by another process), unlike the neighbouring age re-check, which adds monotonic time.
-  A wall-clock step back between the take and the submit could stretch the 30 s by that step; this
-  is accepted and stated in one docstring sentence (the instance id covers restarts).
+  return it. In the `late` tuple, add `("request stale",)` when `_request_stale(intent)`. These are
+  synchronous reads, and no await is added before the submit. The monotonic deadline is what makes
+  a wall-clock step back harmless; say so in the docstring.
 
 - [ ] **Step 4: Run the tests and see them pass**; full suite + `risk/` coverage.
 
@@ -433,11 +456,15 @@ async def test_scanner_intent_without_not_after_unchanged(...):
       size_fraction: Decimal
       reason: str | None
       source: str              # "cli"
-      ts: datetime             # aware; expiry only
+      ts: datetime             # aware; wall-clock expiry
+      mono: float              # the CLI's time.monotonic() at the write; monotonic expiry
       core_instance: str
       def as_json(self) -> dict[str, Any]   # decimals and ts as strings
       @property
       def expires_at(self) -> datetime      # ts + ENTRY_REQUEST_MAX_AGE_S
+      @property
+      def expires_mono(self) -> float       # mono + ENTRY_REQUEST_MAX_AGE_S
+      def stale(self, now: datetime, mono: float) -> bool  # now > expires_at or mono > expires_mono
   def operator_decide(ask: Decimal, req: EntryRequest, limits: RiskLimits) -> StubBuy | StubSkip
   ```
   `operator_decide`: `est_entry = ask × (1 + entry_slippage_bps/10,000)`,
@@ -445,7 +472,8 @@ async def test_scanner_intent_without_not_after_unchanged(...):
   `confidence = min(1, default_win_rate_prior + stub.CONFIDENCE_MARGIN)`,
   `size_fraction = F`. A stop ≤ 0 gives `StubSkip(f"stop {stop} <= 0")`.
 - Produces (`core/cycle.py`):
-  - `CycleRunner.__init__(..., orders: OrdersMode)`. It is **required** (the predicate is
+  - `CycleRunner.__init__(..., orders: OrdersMode, monotonic: Callable[[], float] = time.monotonic)`.
+    `orders` is **required** (the predicate is
     positive). Every existing test call site passes `orders="on"`.
   - `async def on_operator(self, request: EntryRequest) -> EntryAnswer` with
     `EntryAnswer = Admitted(cycle_id: int) | Dropped(reason: str)` (frozen dataclasses in
@@ -471,7 +499,9 @@ async def test_scanner_candidate_dropped_unless_orders_on(orders):
     # "scanner admission off (broker.orders: <orders>)"
 async def test_scanner_candidate_admitted_with_orders_on(): ...
 async def test_operator_entry_admitted_and_filled_through_check(...):
-    # orders "operator", SimBroker; on_operator -> Admitted(id); join(); cycle FILLED;
+    # orders "operator", SimBroker; on_operator -> Admitted(id); join(); cycle SUBMITTED with a
+    # `new` order (SimBroker acks new); then process a qualifying bar, run risk.sync_orders() and
+    # ledger.apply_all() -> cycle FILLED;
     # cycle rule_id "operator", signal_features["_request_id"] == request.request_id;
     # the intent passed to check() has not_after == request.expires_at, stop/tp from percents
 async def test_operator_entry_dropped_under_orders_off(): ...    # SimBroker, open admission -> Dropped("broker.orders is off"), no cycle
@@ -481,6 +511,7 @@ async def test_operator_entry_blocked_by_gate(): ...              # Dropped("ent
 async def test_operator_entry_caps_apply(): ...                   # open cycle on symbol -> Dropped("open cycle on symbol")
 async def test_operator_request_expired_after_gate_await(): ...   # clock passes expires_at during gate -> Dropped("request stale")
 async def test_operator_request_expired_inside_build(): ...       # expiry during bus-lock wait -> Dropped("request stale")
+async def test_operator_monotonic_deadline_survives_wall_step_back(): ... # wall stepped back during gate, mono past -> Dropped("request stale")
 async def test_operator_cycle_expires_after_risk_check_advance(): ... # EXPIRED reason "request stale", check() not called
 async def test_operator_skip_on_stop_not_positive(): ...          # stop_pct 100 not reachable (CLI); unit test operator_decide
 async def test_cycle_admitted_log_carries_source(): ...           # cycle.admitted source="operator" / "scanner"
@@ -502,13 +533,13 @@ async def test_cycle_for_request_finds_only_operator_cycle_with_that_id(): ...
     `_admit_row(symbol, rule_id, features, details, *, recheck: Callable[[datetime], str | None] | None, entry: _Entry) -> int | str`.
     It returns the cycle id or the drop reason. The scanner path passes `recheck=None` and keeps
     its staleness check before the gate. The operator path passes
-    `recheck=lambda now: "request stale" if now > request.expires_at else None`, which runs after
-    the gate await and inside `build`.
+    `recheck=lambda now: "request stale" if request.stale(now, self._monotonic()) else None`, which
+    runs after the gate await and inside `build`.
   - `_run` / `_prepare` take an `_Entry` instead of a `CandidateSignal`:
-    `@dataclass(frozen=True) class _Entry: symbol: str; decide: Callable[[CycleSnapshot], Awaitable[Decision]]; stale: Callable[[datetime], str | None]; not_after: datetime | None`.
+    `@dataclass(frozen=True) class _Entry: symbol: str; decide: Callable[[CycleSnapshot], Awaitable[Decision]]; stale: Callable[[datetime], str | None]; not_after: datetime | None; not_after_mono: float | None`.
     The scanner `_Entry` wraps `self._decide(candidate, snap)` and `signal_is_stale` ("signal
-    stale"). The operator `_Entry` wraps `operator_decide` and the expiry ("request stale"). The
-    intent gets `not_after=entry.not_after`.
+    stale"). The operator `_Entry` wraps `operator_decide` and `request.stale` ("request stale"). The
+    intent gets `not_after=entry.not_after` and `not_after_mono=entry.not_after_mono`.
   - `cycle.admitted` and `cycle.dropped` carry `source="scanner"|"operator"`. Operator drops log
     `request_id`.
   - Update the module docstring: admission now applies to both sources, and the `orders` gate is
@@ -535,12 +566,12 @@ async def test_cycle_for_request_finds_only_operator_cycle_with_that_id(): ...
   class EntryRequestRefused(Exception)            # message is the CLI's text
   def parse_entry_request(value: object) -> EntryRequest | None   # caller tests the raw value for null first; None = malformed
   async def lock_entry_state(session) -> None     # UPDATE entry_requested SET key=key (as flatten)
-  async def request_entry(sessions, *, symbol, stop_pct, tp_pct, size_fraction, reason, now) -> EntryRequest
+  async def request_entry(sessions, *, symbol, stop_pct, tp_pct, size_fraction, reason, now, mono) -> EntryRequest  # mono: time.monotonic()
       # raises EntryRequestRefused("no core has run against this journal") / ("an entry request is pending (ts …)")
   async def clear_own_request(sessions, request_id: str) -> bool   # compare-and-clear; True = cleared
   async def read_entry_result(session) -> dict[str, Any] | None
   class OperatorEntries:
-      def __init__(self, sessions, runner: OperatorAdmitter, *, clock=lambda: datetime.now(UTC)) -> None
+      def __init__(self, sessions, runner: OperatorAdmitter, *, clock=lambda: datetime.now(UTC), monotonic=time.monotonic) -> None
       instance: str                               # set by start()
       async def start(self) -> None               # write a fresh core_instance, then reconcile a stranded `taken` ("core restarted")
       async def step(self) -> None                # one poll; never raises (logs operator.step_failed)
@@ -556,8 +587,9 @@ async def test_request_entry_never_replaces_a_pending_request(): ...
 async def test_take_is_at_most_once(): ...                         # two steps -> admitter called once; requested null
 async def test_take_writes_taken_before_admission(): ...           # admitter sees entry_result outcome "taken"
 async def test_admitted_answer_written_by_request_id(): ...
-@pytest.mark.parametrize("ts_offset_s", [-31, +3])
-async def test_expired_at_take_is_never_run(ts_offset_s): ...      # outcome "expired"; admitter not called
+@pytest.mark.parametrize("case", ["wall_old", "wall_future", "mono_old", "mono_future"])
+async def test_expired_at_take_is_never_run(case): ...             # outcome "expired"; admitter not called
+async def test_wall_step_back_before_take_does_not_extend(): ...   # wall looks 5 s old, mono 31 s old -> expired
 @pytest.mark.parametrize("ts_vs_start", ["equal", "earlier", "later_within_2s"])
 async def test_request_for_previous_instance_expires(ts_vs_start): ...  # new start() id != request's -> "expired" ("not for this core")
 async def test_request_without_instance_expires(): ...
@@ -565,7 +597,8 @@ async def test_next_request_waits_until_previous_final(): ...      # second requ
 async def test_failed_admitted_write_reconciled_to_admitted_and_order_once(): ...
     # result write raises once; next step reconciles admitted+cycle_id via cycle_for_request; admitter called once
 async def test_db_outage_spans_result_write_and_retries(): ...     # fail N steps; no new take meanwhile; then answer written
-async def test_admission_exception_reconciled_to_dropped(): ...    # "admission failed: RuntimeError"
+async def test_admission_exception_reconciled_to_dropped(): ...    # no cycle -> "admission failed: RuntimeError"
+async def test_admitter_commits_cycle_then_raises_is_admitted(): ... # cycle_for_request finds it -> admitted + id
 async def test_crash_after_take_with_committed_cycle_startup_admitted(): ...
 async def test_crash_after_take_without_cycle_startup_dropped_core_restarted(): ...
 async def test_fresh_request_runs_after_each_reconciliation(): ... # parametrised over the four cases above
@@ -587,20 +620,24 @@ async def test_malformed_request_logged_once_per_take(): ...
     step starts: any `taken` seen at the start of a step is settled. Reconciliation therefore reads
     the journal, not only memory:
     1. Read `entry_result` without the lock. If its outcome is `taken`, reconcile it under the lock
-       (CAS on `request_id` and `taken`): the answer remembered in memory for that `request_id`
-       if there is one (an `Admitted` / `Dropped` / `expired` / malformed `dropped` whose write
-       failed, or the type of a raised admission); else `cycle_for_request` → `admitted` + id;
-       else `dropped` with `admission failed: <type>` when the type is remembered, `admission
-       failed: unknown` when nothing is (e.g. the take's commit raised but committed). Then
+       (CAS on `request_id` and `taken`). A remembered **final answer** for that `request_id`
+       (an `Admitted` / `Dropped` / `expired` / malformed `dropped` whose write failed) is written
+       as it is. Anything else, including a remembered admission exception, goes to the journal
+       first: `cycle_for_request` -> `admitted` + id; only if no cycle exists, `dropped` with
+       `admission failed: <type>` (the remembered exception type) or `admission failed: unknown`
+       (nothing remembered, e.g. the take's commit raised but committed). An exception is not
+       evidence that no cycle exists. Then
        return; the next request waits. A failed reconciliation write is retried next step.
     2. Read `entry_requested` without the lock. If the raw value is null, return.
     3. Under `lock_entry_state`: re-read it (and `entry_result`; if it reads `taken`, roll back and
        return: step 1 handles it next time). Set `entry_requested` to null and write `taken`, then
        commit. Parse the value once, here (a malformed value is logged once).
-    4. Classify the request as expired when `now > expires_at`, when `ts > now + 2 s`, or when
-       `core_instance != self.instance`. An expired request gets the `expired` answer by CAS.
-    5. Otherwise call `runner.on_operator(request)` inside `try/except Exception`, keep the answer
-       (or the exception type) in memory keyed by `request_id`, and CAS-write it. The memory entry
+    4. Classify the request as expired when `request.stale(now, mono_now)`, when
+       `ts > now + 2 s`, when `mono > mono_now + 2 s` (written on another host or before a
+       reboot), or when `core_instance != self.instance`. An expired request gets the `expired` answer by CAS.
+    5. Otherwise call `runner.on_operator(request)` inside `try/except Exception`. A returned answer
+       is kept in memory keyed by `request_id` and CAS-written. A raised exception keeps only its
+       type, and the answer comes from the step 1 rule (journal first), in the same step. The memory entry
        is dropped once a final answer is written.
   - Every answer write is a CAS under the lock on `entry_result.request_id == id and outcome == "taken"`.
   - `start()` writes `core_instance = uuid4().hex` under the lock. It then reconciles a stranded
@@ -659,6 +696,7 @@ async def test_entry_order_for_cycle_returns_the_buy_row(): ...
     the percents are parsed as `Decimal`, and the wait must be at least
     `ENTRY_REQUEST_MAX_AGE_S + IO_TIMEOUT_S`. Each failure prints the reason and exits 2. The same
     applies to `cfg.mode != "paper"` and `cfg.broker.orders == "off"`.
+  - `request_entry(..., now=datetime.now(UTC), mono=time.monotonic())`, both read together.
   - Wait loop (poll 0.5 s, one overall deadline):
     1. Wait for `entry_result.request_id == own`.
     2. On `admitted`, wait until the cycle has left `NEW`…`RISK_CHECK`.
@@ -680,7 +718,8 @@ async def test_entry_order_for_cycle_returns_the_buy_row(): ...
 
 **Files:**
 - Modify: `src/autotrader/core/runtime.py` (`start()`, the loop list, module docstring)
-- Test: `tests/unit/core/test_runtime.py`
+- Modify: `src/autotrader/cli.py` (`_run_core_process` passes `orders_enabled`), `src/autotrader/broker/alpaca.py` (docstrings)
+- Test: `tests/unit/core/test_runtime.py`, `tests/unit/test_cli.py`
 
 **Interfaces:**
 - Consumes: `CycleRunner(orders=)`, `OperatorEntries`. (The shared `ReadSequence` landed in Task 4.)
@@ -689,16 +728,28 @@ async def test_entry_order_for_cycle_returns_the_buy_row(): ...
 
 ```python
 async def test_core_logs_orders_value(...):                       # core.orders orders="operator"
-async def test_operator_entries_loop_runs_and_admits(...):        # SimBroker, orders "operator", request written -> cycle FILLED
+async def test_operator_mode_core_drops_scanner_candidate_after_readiness_opens(...):
+    # SimBroker (can place orders), orders "operator": wait for cycle.admission_open, publish a
+    # CandidateSignal -> cycle.dropped "scanner admission off (broker.orders: operator)", no cycle row
+# test_cli.py
+def test_run_core_process_passes_orders_enabled_to_connect(tmp_path, monkeypatch): ...
+    # orders "operator" -> run_core's connect_broker calls AlpacaBroker.connect with orders_enabled=True;
+    # orders "off" -> orders_enabled=False (monkeypatched connect spy)
+async def test_operator_entries_loop_runs_and_admits(...):        # SimBroker, orders "operator", request written -> cycle SUBMITTED, order new;
+    # then drive a fill (sim.process_bar with a qualifying bar) and wait for the ledger.sync loop -> FILLED
 async def test_core_instance_written_before_first_poll(...):
 async def test_operator_start_failure_disables_operator_entries_only(...):
     # start() raises -> log operator.disabled, scanner/exit loops still start, no request taken
 async def test_operator_poll_never_blocks_exits(...):             # a hung admitter: positions.manage keeps stepping
 ```
 
-- [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/core/test_runtime.py -k "orders or operator" -v`.
+- [ ] **Step 2: Run them and watch them fail** — `uv run pytest tests/unit/core/test_runtime.py tests/unit/test_cli.py -k "orders or operator" -v`.
 
 - [ ] **Step 3: Implement**
+  - `_run_core_process` passes
+    `connect_broker=partial(AlpacaBroker.connect, orders_enabled=cfg.broker.orders != "off")`. Rewrite
+    `alpaca.py`'s module docstring line 54 ("which `connect()` never sets") and delete the
+    `connect` docstring's "Order writes stay off" line: `run core` now sets it from `broker.orders`.
   - (`CycleRunner(..., orders=cfg.broker.orders)` landed in Task 6.) Log
     `core.orders orders=<value>` right after `core.broker_connected`.
   - `operator = OperatorEntries(sessions, runner)`, and `await operator.start()` after
@@ -710,7 +761,7 @@ async def test_operator_poll_never_blocks_exits(...):             # a hung admit
 
 - [ ] **Step 4: Run the tests and see them pass**; full suite.
 
-- [ ] **Step 5: Commit** — `git commit -m "feat: run core wires broker.orders, operator entries and the shared read sequence"`
+- [ ] **Step 5: Commit** — `git commit -m "feat: run core enables paper writes from broker.orders and runs operator entries"`
 
 ---
 
@@ -722,18 +773,24 @@ async def test_operator_poll_never_blocks_exits(...):             # a hung admit
 
 **Interfaces:**
 - Produces: `class RequestRate` (in `alpaca_http.py`):
-  `record(template: str, headers: httpx.Headers | None, now: datetime) -> None` and `flush() -> None`.
-  It holds per-UTC-minute counts by template plus the last rate-limit headers seen. On the first
-  `record` in a later minute it logs `alpaca.request_rate` for the previous minute (`api`,
-  `minute`, `requests`, `by_template`, `limit`, `remaining`, `reset`). `flush()` (called from
-  `aclose`) logs the open minute. A minute without requests is never logged.
+  - `begin(template: str, now: datetime) -> int`: called in `_send` **before any I/O**; returns the
+    attempt's minute key (UTC minute of `now`), adds 1 to that minute's attempts and outstanding.
+  - `end(minute: int, template: str, outcome: Literal["response", "failed", "cancelled", "not_sent"], headers: httpx.Headers | None, now: datetime) -> None`:
+    books the outcome into the **start** minute, decrements outstanding, keeps `headers` of a
+    `response` as that minute's latest, then logs every minute that is past and has no
+    outstanding attempts.
+  - `flush() -> None` (called from `aclose`): logs every unlogged minute, with `outstanding` set.
+  - The line `alpaca.request_rate`: `api`, `minute`, `requests` (attempts minus `not_sent`),
+    `by_template`, `cancelled`, `not_sent`, `outstanding`, `limit`, `remaining`, `reset`. A
+    minute without attempts is never logged. A minute's line waits for its open attempts (at most
+    the transport deadline) and is then logged by the next `end`/`begin`; `begin` also logs past
+    minutes with nothing outstanding.
 - `_AlpacaClient.__init__(..., clock: Callable[[], datetime] = lambda: datetime.now(UTC))`, passed
   through by `AlpacaHttp.__init__` and `AlpacaDataHttp.__init__` (so tests can inject it).
-- `record` logs a finished minute **before** it folds in the new response's headers, so the line
-  carries the last headers seen in that minute (the spec 7.2 comparison needs this). Requests that
-  end in `CancelledError` are counted and also reported as `cancelled` in the line: a cancel
-  during connect sent nothing, so the total is conservative for the 160/min check and `cancelled`
-  tells how far it may exceed what Alpaca counted.
+- Headers stay with the minute the request started in, so a line carries that minute's last
+  response headers (the spec 7.2 comparison). A `cancelled` attempt is counted in `requests` and
+  also reported as `cancelled`: a cancel during connect sent nothing, so the total is conservative
+  for the 160/min check and `cancelled` tells how far it may exceed what Alpaca counted.
 
 - [ ] **Step 1: Look up the header names.** Read Alpaca's current trading-API and market-data
   rate-limit docs and record the exact header names. Do not write them from memory. Put them in a
@@ -744,7 +801,7 @@ async def test_operator_poll_never_blocks_exits(...):             # a hung admit
 ```python
 async def test_counts_per_minute_and_template_logged_at_boundary(...):
     # 3 requests minute m (2 templates), 1 in m+1 -> one alpaca.request_rate for m: requests 3, by_template {..}
-async def test_request_not_sent_is_not_counted(...):        # ConnectError -> not counted
+async def test_request_not_sent_is_not_counted(...):        # ConnectError -> not in requests; not_sent == 1
 async def test_failed_after_send_is_counted(...):           # ReadTimeout -> counted
 async def test_non_2xx_counted_with_headers(...):           # 429 with headers -> remaining/limit/reset logged
 async def test_no_log_for_minute_without_requests(...):
@@ -752,14 +809,19 @@ async def test_flush_on_aclose_logs_open_minute(...):
 async def test_data_client_logs_api_data(...):              # api="data"
 async def test_boundary_line_carries_previous_minutes_headers(...):
 async def test_cancelled_counted_and_reported(...):          # cancelled == 1 in the line
+async def test_attempt_counted_in_its_start_minute(...):     # sent 12:00:59, times out 12:01:04 -> minute 12:00
+async def test_out_of_order_completion_across_boundary(...): # A starts m, B starts m+1, B ends first ->
+    # m logged only after A ends; A in m, B in m+1
+async def test_flush_reports_outstanding(...):
 ```
 
 - [ ] **Step 3: Run them and watch them fail** — `uv run pytest tests/unit/broker/test_alpaca_http.py tests/unit/broker/test_alpaca_data.py -k request_rate -v`.
 
-- [ ] **Step 4: Implement** — in `_send`, call `self._rate.record(template, response.headers, self._clock())`
-  after a response is received, and `record(template, None, …)` in the generic `except Exception`
-  and `CancelledError` branches. The `RequestNotSent` branches record nothing. `record` does no
-  I/O except the boundary log line, and it never raises: wrap the log in `try/except Exception`.
+- [ ] **Step 4: Implement** — in `_send`, `minute = self._rate.begin(template, self._clock())` before
+  the closed-client check, then exactly one `end(...)` on every path: `not_sent` in both
+  `RequestNotSent` branches, `cancelled` in the `CancelledError` branch, `failed` in the generic
+  `except Exception`, `response` (with `response.headers`) after a response. `begin`/`end` do no
+  I/O except the log line, and never raise: wrap the log in `try/except Exception`.
 
 - [ ] **Step 5: Run the tests and see them pass**; full suite.
 
@@ -839,7 +901,8 @@ async def test_sync_step_back_to_2s_once_cleared(...):
   Task 13 with their outcomes). The "No submit queued after the pre-submit re-check" item closes
   too: no task adds a queue or an await there (Tasks 5 and 10 checked); record that in SPEC's
   broker section. Add the entry-request keys (`entry_requested`, `entry_result`) to the pre-live
-  "`SELECT ... FOR UPDATE` flatten guards" follow-up. Update CLAUDE.md's `run core` line and add the `accept entry`
+  "`SELECT ... FOR UPDATE` flatten guards" follow-up. Add to the 3.5 items: operator-request expiry assumes the CLI
+  and the core share one host's monotonic clock (spec 5.2); revisit with Postgres. Update CLAUDE.md's `run core` line and add the `accept entry`
   command line. Set D29's status to `accepted`.
 - [ ] **Step 6: Commit** — `git commit -m "docs: 1.6d-2 enablement in SPEC, runbook, PLAN, CLAUDE.md; D29 accepted"`
 
