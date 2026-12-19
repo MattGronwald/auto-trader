@@ -1204,6 +1204,7 @@ async def test_flag_set_under_kill_with_kill_flatten(
 ) -> None:
     h = Harness(sessions, bus, config=app_config(kill_flatten=True))
     h.controls.latest = KILLED
+    assert h.pm.reads_holdings_every_step is False
     await h.pm.step()
     assert h.pm.reads_holdings_every_step is True
 

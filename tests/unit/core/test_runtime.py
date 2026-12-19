@@ -2904,6 +2904,10 @@ async def test_operator_poll_never_blocks_exits(
     assert code == EXIT_FAILED
 
 
+SYNC_FAST_S, SYNC_SLOW_S = 0.02, 0.4
+SYNC_MID_S = (SYNC_FAST_S + SYNC_SLOW_S) / 2  # splits a fast gap from a slow one
+
+
 def _record_sync_starts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     starts: list[float] = []
 
@@ -2914,8 +2918,55 @@ def _record_sync_starts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return starts
 
 
+def _capture_pm(monkeypatch: pytest.MonkeyPatch) -> list[PositionManager]:
+    """Records the core's Position Manager so a test can wait for its cadence flag."""
+    made: list[PositionManager] = []
+
+    class Capturing(PositionManager):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(runtime, "PositionManager", Capturing)
+    return made
+
+
 def _gaps(starts: list[float], since: int) -> list[float]:
     return [b - a for a, b in zip(starts[since:], starts[since + 1 :], strict=False)]
+
+
+def _median(values: list[float]) -> float:
+    return sorted(values)[len(values) // 2]
+
+
+async def _flag_flips(
+    starts: list[float], made: list[PositionManager], to: bool, timeout: float = 10.0
+) -> int:
+    """Waits for the cadence flag to read `to` and returns the index of the first sync start
+    whose interval was read after the flip: the gaps from there on use the new cadence."""
+    await _wait_for(lambda: bool(made) and made[0].reads_holdings_every_step is to, timeout)
+    return len(starts)
+
+
+async def _start_cadence_core(
+    cfg: AppConfig, lock: JournalLock, control: ShutdownControl, broker: Any
+) -> tuple[asyncio.Task[int], io.StringIO]:
+    async def connect(_: Settings) -> Any:
+        return broker
+
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    task = start_core(
+        cfg,
+        lock,
+        control,
+        connect_broker=connect,
+        sync_s=SYNC_FAST_S,
+        sync_slow_s=SYNC_SLOW_S,
+        manage_s=0.01,
+    )
+    await _wait_for(lambda: bool(_named(buf, "core.started")), timeout=10)
+    return task, buf
 
 
 async def _pending_flatten(cfg: AppConfig) -> None:
@@ -2932,21 +2983,18 @@ async def test_sync_step_starts_3s_apart_under_pending_flatten(
     cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     starts = _record_sync_starts(monkeypatch)
-
-    async def connect(_: Settings) -> Any:
-        return HoldingBroker()  # cannot trade, holds BTC: the request stays pending
-
+    made = _capture_pm(monkeypatch)
     control, _ = make_control()
-    task = start_core(
-        cfg, lock, control, connect_broker=connect, sync_s=0.02, sync_slow_s=0.12, manage_s=0.01
-    )
+    # cannot trade, holds BTC: the request stays pending
+    task, _ = await _start_cadence_core(cfg, lock, control, HoldingBroker())
     try:
-        await _wait_for(lambda: len(starts) >= 4)  # the fast cadence
-        assert max(_gaps(starts, 0)) < 0.1
-        await _pending_flatten(cfg)
-        await _wait_for(lambda: len(starts) >= 12)
-        slow = _gaps(starts, len(starts) - 4)
-        assert all(gap >= 0.11 for gap in slow)
+        await _wait_for(lambda: len(starts) >= 6)
+        assert made[0].reads_holdings_every_step is False
+        assert _median(_gaps(starts, 0)) < SYNC_MID_S  # the fast cadence
+        await _pending_flatten(cfg)  # after core.started: no race with startup's writes
+        since = await _flag_flips(starts, made, True)
+        await _wait_for(lambda: len(starts) >= since + 4, timeout=10)
+        assert all(gap >= SYNC_MID_S for gap in _gaps(starts, since))
     finally:
         control.begin("stop")
         assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
@@ -2956,28 +3004,19 @@ async def test_sync_step_starts_3s_apart_under_kill_flatten(
     cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     starts = _record_sync_starts(monkeypatch)
+    made = _capture_pm(monkeypatch)
     kill_cfg = cfg.model_copy(update={"kill": cfg.kill.model_copy(update={"flatten": True})})
-
-    async def connect(_: Settings) -> Any:
-        return HoldingBroker()
-
     control, _ = make_control()
-    task = start_core(
-        kill_cfg,
-        lock,
-        control,
-        connect_broker=connect,
-        sync_s=0.02,
-        sync_slow_s=0.12,
-        manage_s=0.01,
-    )
+    task, _ = await _start_cadence_core(kill_cfg, lock, control, HoldingBroker())
     try:
-        await _wait_for(lambda: len(starts) >= 4)
+        await _wait_for(lambda: len(starts) >= 6)
+        assert made[0].reads_holdings_every_step is False
+        assert _median(_gaps(starts, 0)) < SYNC_MID_S
         kill_cfg.control.kill_file.parent.mkdir(parents=True, exist_ok=True)
         kill_cfg.control.kill_file.touch()
-        await _wait_for(lambda: len(starts) >= 12)
-        slow = _gaps(starts, len(starts) - 4)
-        assert all(gap >= 0.11 for gap in slow)
+        since = await _flag_flips(starts, made, True)
+        await _wait_for(lambda: len(starts) >= since + 4, timeout=10)
+        assert all(gap >= SYNC_MID_S for gap in _gaps(starts, since))
     finally:
         control.begin("stop")
         assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
@@ -2987,6 +3026,7 @@ async def test_sync_step_back_to_2s_once_cleared(
     cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     starts = _record_sync_starts(monkeypatch)
+    made = _capture_pm(monkeypatch)
     broker = HoldingBroker()
     flat = False
 
@@ -2994,21 +3034,17 @@ async def test_sync_step_back_to_2s_once_cleared(
         return flat
 
     broker.release = released
-
-    async def connect(_: Settings) -> Any:
-        return broker
-
     control, _ = make_control()
-    task = start_core(
-        cfg, lock, control, connect_broker=connect, sync_s=0.02, sync_slow_s=0.12, manage_s=0.01
-    )
+    task, _ = await _start_cadence_core(cfg, lock, control, broker)
     try:
         await _pending_flatten(cfg)
-        await _wait_for(lambda: len(starts) >= 4)
-        assert min(_gaps(starts, 1)) >= 0.11  # slow while pending
+        since = await _flag_flips(starts, made, True)
+        await _wait_for(lambda: len(starts) >= since + 3, timeout=10)
+        assert all(gap >= SYNC_MID_S for gap in _gaps(starts, since))  # slow while pending
         flat = True  # the broker holds nothing: the request is answered and cleared
-        await _wait_for(lambda: len(starts) >= 14)
-        assert max(_gaps(starts, len(starts) - 4)) < 0.1
+        since = await _flag_flips(starts, made, False)
+        await _wait_for(lambda: len(starts) >= since + 6, timeout=10)
+        assert _median(_gaps(starts, since)) < SYNC_MID_S
     finally:
         control.begin("stop")
         assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
