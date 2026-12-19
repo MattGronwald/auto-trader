@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from autotrader.core.config import (
+    OPERATOR_RULE_ID,
     RUNNER_CLOSE_BUDGET_S,
     ConfigError,
     Settings,
@@ -329,6 +330,56 @@ def test_live_requires_allow_live(tmp_path: Path) -> None:
 def test_mode_must_match_alpaca_paper_flag(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="ALPACA_PAPER"):
         load_config(CONFIG, paper_settings(alpaca_paper=False))
+
+
+def test_broker_orders_defaults_to_off_when_section_missing(tmp_path: Path) -> None:
+    data: dict[str, Any] = yaml.safe_load(CONFIG.read_text())
+    data.pop("broker", None)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data))
+
+    assert load_config(path, paper_settings()).broker.orders == "off"
+
+
+@pytest.mark.parametrize("value", ["off", "operator", "on"])
+def test_broker_orders_accepts_quoted_values(tmp_path: Path, value: str) -> None:
+    path = _write_config(tmp_path, broker={"orders": value})
+
+    assert load_config(path, paper_settings()).broker.orders == value
+
+
+@pytest.mark.parametrize("raw", ["off", "on", "yes", "true", "false"])
+def test_broker_orders_refuses_yaml_booleans(tmp_path: Path, raw: str) -> None:
+    data: dict[str, Any] = yaml.safe_load(CONFIG.read_text())
+    data.pop("broker")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data) + f"broker:\n  orders: {raw}\n")
+
+    with pytest.raises(ConfigError, match=r'broker\.orders.*"off".*"operator".*"on"'):
+        load_config(path, paper_settings())
+
+
+@pytest.mark.parametrize("orders", ["operator", "on"])
+def test_broker_orders_refused_in_live_even_with_allow_live(tmp_path: Path, orders: str) -> None:
+    path = _write_config(tmp_path, mode="live", broker={"orders": orders})
+
+    with pytest.raises(ConfigError, match=r"broker\.orders .* paper only"):
+        load_config(path, paper_settings(allow_live=True, alpaca_paper=False))
+
+
+def test_broker_orders_off_is_fine_in_live(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, mode="live", broker={"orders": "off"})
+
+    config = load_config(path, paper_settings(allow_live=True, alpaca_paper=False))
+
+    assert config.broker.orders == "off"
+
+
+def test_profile_refuses_reserved_operator_rule_id(profile_data: dict[str, Any]) -> None:
+    profile_data["signal_rules"][0]["id"] = OPERATOR_RULE_ID
+
+    with pytest.raises(ConfigError, match="rule id 'operator' is reserved"):
+        parse_profile(profile_data)
 
 
 def test_stale_exit_must_follow_alert(tmp_path: Path) -> None:

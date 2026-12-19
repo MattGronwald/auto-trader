@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -310,6 +310,8 @@ class StrategyProfile(_Frozen):
     @classmethod
     def _unique_rule_ids(cls, rules: tuple[SignalRule, ...]) -> tuple[SignalRule, ...]:
         ids = [r.id for r in rules]
+        if OPERATOR_RULE_ID in ids:
+            raise ValueError(f"rule id '{OPERATOR_RULE_ID}' is reserved")
         if dupes := sorted({i for i in ids if ids.count(i) > 1}):
             raise ValueError(f"duplicate rule id {', '.join(dupes)}")
         return rules
@@ -393,6 +395,28 @@ class Shutdown(_Frozen):
         return self
 
 
+OrdersMode = Literal["off", "operator", "on"]
+
+# Reserved `rule_id` of an operator-requested entry; a strategy profile may not use it.
+OPERATOR_RULE_ID: Final = "operator"
+
+
+class Broker(_Frozen):
+    # "off": no order writes; "operator": only operator entry requests; "on": scanner
+    # cycles too. Paper only (`load_config`).
+    orders: OrdersMode = "off"
+
+    @field_validator("orders", mode="before")
+    @classmethod
+    def _not_a_boolean(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError(
+                'broker.orders must be the quoted string "off", "operator" or "on" '
+                "(YAML reads unquoted off/on as booleans)"
+            )
+        return value
+
+
 class AppConfig(_Frozen):
     mode: Literal["paper", "live"]
     strategy: ConfigPath
@@ -402,6 +426,7 @@ class AppConfig(_Frozen):
     kill: Kill
     feed: Feed
     shutdown: Shutdown
+    broker: Broker = Broker()
 
     @property
     def kill_flatten(self) -> bool:
@@ -482,6 +507,10 @@ def load_config(path: Path, settings: Settings) -> AppConfig:
     config = _validate(AppConfig, _read_yaml(path), str(path), {"base_dir": path.parent})
     if config.mode == "live" and not settings.allow_live:
         raise ConfigError(f"{path}: mode is live but ALLOW_LIVE=1 is not set")
+    if config.broker.orders != "off" and config.mode != "paper":
+        raise ConfigError(
+            f"{path}: broker.orders {config.broker.orders!r} is paper only (mode is {config.mode})"
+        )
     if settings.alpaca_paper != (config.mode == "paper"):
         raise ConfigError(
             f"{path}: mode is {config.mode} but ALPACA_PAPER={str(settings.alpaca_paper).lower()}"

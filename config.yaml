@@ -22,3 +22,11 @@ feed:                           # D6
 shutdown:
   flatten: false                # D7: flatten on graceful stop
   timeout_s: 30                 # WP 1.5a: graceful teardown budget; watchdog at +5 s
+
+broker:
+  # Order writes (paper only; live refuses anything but "off"). Quoted string: YAML reads an
+  # unquoted off/on as a boolean, which is refused.
+  #   "off"      no writes (default)
+  #   "operator" only operator entry requests
+  #   "on"       operator requests and scanner cycles
+  orders: "off"

@@ -333,6 +333,7 @@ def check_config(config: ConfigOption = Path("config.yaml")) -> None:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"mode: {cfg.mode}")
+    typer.echo(f"orders: {cfg.broker.orders}")
     typer.echo(f"profile: {profile.name} ({len(profile.signal_rules)} signal rules)")
     typer.echo(f"hash: {profile.hash}")
 

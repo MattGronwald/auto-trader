@@ -64,6 +64,7 @@ def test_check_config_reports_profile(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.exit_code == 0, result.output
     assert "mode: paper" in result.output
+    assert "orders: off" in result.output
     assert "profile: fast_momentum_v1" in result.output
     assert "hash: " in result.output
 
