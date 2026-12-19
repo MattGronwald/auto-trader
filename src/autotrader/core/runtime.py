@@ -15,7 +15,9 @@ snapshot and a day-start baseline within `2 x snapshot_s`.
 
 WP 1.5c (spec 2026-10-19, 4.7-4.8): `exit()` is called by the Position Manager in the
 supervised `positions.manage` loop (every 1 s), and the `ledger.sync` loop reads every unsettled
-order and books its fills every 2 s through the shared `Ledger`; a hung order read never delays
+order and books its fills every 2 s (every 3 s while a flatten request is pending or a kill
+with `kill.flatten` is active, when each Position Manager step reads the holdings: spec
+2026-12-19 7.3) through the shared `Ledger`; a hung order read never delays
 the Position Manager. With `shutdown.flatten`, teardown runs a bounded `flatten` step after the
 startup and `runner.close` steps: it requests a flatten (keeping a pending CLI request) and waits
 up to half the remaining budget for the still-running loops to reach flat, then teardown
@@ -118,6 +120,7 @@ SUPERVISE_S = 1.0  # stall/freshness checks and stream supervision
 FEED_STALL_S = 30.0
 CONTROL_STALL_S = 10.0
 SYNC_S = 2.0  # order sync: broker reads and ledger bookings
+SYNC_SLOW_S = 3.0  # order sync while the Position Manager reads holdings every step (7.3)
 SYNC_STALL_S = 30.0
 MANAGE_S = 1.0  # Position Manager step
 MANAGE_STALL_S = 30.0
@@ -346,6 +349,7 @@ async def run_core(
     snapshot_s: float = SNAPSHOT_S,
     supervise_s: float = SUPERVISE_S,
     sync_s: float = SYNC_S,
+    sync_slow_s: float = SYNC_SLOW_S,
     manage_s: float = MANAGE_S,
 ) -> int:
     """Run until shutdown is requested. Returns EXIT_CLEAN, or EXIT_FAILED when a teardown
@@ -486,7 +490,12 @@ async def run_core(
                     snapshot_s,
                     2 * snapshot_s,
                 ),
-                Loop("ledger.sync", partial(_sync_step, risk, ledger), sync_s, SYNC_STALL_S),
+                Loop(
+                    "ledger.sync",
+                    partial(_sync_step, risk, ledger),
+                    lambda: sync_slow_s if pm.reads_holdings_every_step else sync_s,
+                    SYNC_STALL_S,
+                ),
                 Loop(
                     "positions.manage",
                     partial(readiness.manage, pm.step),

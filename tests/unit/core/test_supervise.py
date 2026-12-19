@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import types
 from typing import Any
 
 from structlog.testing import capture_logs
@@ -238,3 +239,47 @@ async def test_freshness_is_tracked_separately_from_liveness() -> None:
     sup.check()
     assert events(buf).count("risk.snapshot_fresh") == 1
     await sup.stop(clock.now + 1)
+
+
+async def test_callable_interval_read_after_each_step() -> None:
+    clock = Clock()
+    starts: list[float] = []
+    interval = 2.0
+
+    async def step() -> None:
+        nonlocal interval
+        starts.append(clock.now - 1000.0)
+        if len(starts) == 2:
+            interval = 3.0  # the second step's end reads the new value
+
+    async def pause(self: Supervisor, stopping: asyncio.Event, seconds: float) -> None:
+        clock.now += seconds
+        if len(starts) >= 4:
+            stopping.set()
+
+    sup = Supervisor([Loop("ledger.sync", step, lambda: interval, 30)], clock=clock)
+    sup._pause = types.MethodType(pause, sup)  # type: ignore[method-assign]
+    sup.start()
+    await until(lambda: len(starts) >= 4)
+    await sup.stop(clock.now + 1)
+    assert starts[:4] == [0.0, 2.0, 5.0, 8.0]
+
+
+async def test_callable_interval_raising_logged_and_loop_continues() -> None:
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    clock = Clock()
+    calls = 0
+
+    async def step() -> None:
+        nonlocal calls
+        calls += 1
+
+    def interval() -> float:
+        raise RuntimeError("bug")
+
+    sup = Supervisor([Loop("ledger.sync", step, interval, 30)], clock=clock)
+    sup.start()
+    await until(lambda: calls >= 3)
+    await sup.stop(clock.now + 1)
+    assert events(buf).count("ledger.sync.step_failed") >= 2

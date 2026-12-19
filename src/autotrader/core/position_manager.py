@@ -221,6 +221,7 @@ class PositionManager:
         self._started = clock()  # cold-start grace for never-priced symbols
         self._backoff: dict[Key, Backoff] = {}
         self._pending: dict[Key, set[int]] = {}
+        self._reads_holdings = False
         self._dust: dict[int, tuple[Decimal, Decimal]] = {}  # position id -> (held, min_qty)
         self._last_unresolved_log: dict[Key, datetime] = {}
         self._last_stuck_log: dict[Key, datetime] = {}
@@ -261,6 +262,13 @@ class PositionManager:
             await self._flat_check(control.request, control, now, can_trade)
         return StepReport(tuple(checks))
 
+    @property
+    def reads_holdings_every_step(self) -> bool:
+        """True while the last step's control phase found a flatten request pending, or a kill
+        active with `kill.flatten`: each step then reads the holdings (spec 2026-12-19 7.3). An
+        in-memory flag only; reading it never raises and never waits."""
+        return self._reads_holdings
+
     # --- control: kill handling, flatten passes, external sales -----------------------
 
     async def _control_phase(self, now: datetime, can_trade: bool) -> _Control:
@@ -283,6 +291,7 @@ class PositionManager:
                 request = await read_request(session)
             latest = self._controls.latest
             killed = latest is not None and latest.killed
+            self._reads_holdings = request is not None or (killed and self._config.kill_flatten)
             if (killed or request is not None) and can_trade:
                 await self._cancel_entries(now)
             reason: ExitReason | None = None

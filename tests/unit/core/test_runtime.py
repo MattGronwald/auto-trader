@@ -2902,3 +2902,113 @@ async def test_operator_poll_never_blocks_exits(
         "loop:operator.entries"
     ]
     assert code == EXIT_FAILED
+
+
+def _record_sync_starts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    starts: list[float] = []
+
+    async def recording(risk: Any, ledger: Any) -> None:
+        starts.append(time.monotonic())
+
+    monkeypatch.setattr("autotrader.core.runtime._sync_step", recording)
+    return starts
+
+
+def _gaps(starts: list[float], since: int) -> list[float]:
+    return [b - a for a, b in zip(starts[since:], starts[since + 1 :], strict=False)]
+
+
+async def _pending_flatten(cfg: AppConfig) -> None:
+    engine = make_engine(cfg.database.url)
+    try:
+        await request_flatten(
+            make_sessionmaker(engine), source="cli", reason="t", now=datetime.now(UTC)
+        )
+    finally:
+        await engine.dispose()
+
+
+async def test_sync_step_starts_3s_apart_under_pending_flatten(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _record_sync_starts(monkeypatch)
+
+    async def connect(_: Settings) -> Any:
+        return HoldingBroker()  # cannot trade, holds BTC: the request stays pending
+
+    control, _ = make_control()
+    task = start_core(
+        cfg, lock, control, connect_broker=connect, sync_s=0.02, sync_slow_s=0.12, manage_s=0.01
+    )
+    try:
+        await _wait_for(lambda: len(starts) >= 4)  # the fast cadence
+        assert max(_gaps(starts, 0)) < 0.1
+        await _pending_flatten(cfg)
+        await _wait_for(lambda: len(starts) >= 12)
+        slow = _gaps(starts, len(starts) - 4)
+        assert all(gap >= 0.11 for gap in slow)
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
+
+
+async def test_sync_step_starts_3s_apart_under_kill_flatten(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _record_sync_starts(monkeypatch)
+    kill_cfg = cfg.model_copy(update={"kill": cfg.kill.model_copy(update={"flatten": True})})
+
+    async def connect(_: Settings) -> Any:
+        return HoldingBroker()
+
+    control, _ = make_control()
+    task = start_core(
+        kill_cfg,
+        lock,
+        control,
+        connect_broker=connect,
+        sync_s=0.02,
+        sync_slow_s=0.12,
+        manage_s=0.01,
+    )
+    try:
+        await _wait_for(lambda: len(starts) >= 4)
+        kill_cfg.control.kill_file.parent.mkdir(parents=True, exist_ok=True)
+        kill_cfg.control.kill_file.touch()
+        await _wait_for(lambda: len(starts) >= 12)
+        slow = _gaps(starts, len(starts) - 4)
+        assert all(gap >= 0.11 for gap in slow)
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
+
+
+async def test_sync_step_back_to_2s_once_cleared(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _record_sync_starts(monkeypatch)
+    broker = HoldingBroker()
+    flat = False
+
+    def released() -> bool:
+        return flat
+
+    broker.release = released
+
+    async def connect(_: Settings) -> Any:
+        return broker
+
+    control, _ = make_control()
+    task = start_core(
+        cfg, lock, control, connect_broker=connect, sync_s=0.02, sync_slow_s=0.12, manage_s=0.01
+    )
+    try:
+        await _pending_flatten(cfg)
+        await _wait_for(lambda: len(starts) >= 4)
+        assert min(_gaps(starts, 1)) >= 0.11  # slow while pending
+        flat = True  # the broker holds nothing: the request is answered and cleared
+        await _wait_for(lambda: len(starts) >= 14)
+        assert max(_gaps(starts, len(starts) - 4)) < 0.1
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)

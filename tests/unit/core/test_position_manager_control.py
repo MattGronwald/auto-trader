@@ -1177,3 +1177,41 @@ async def test_a_failing_control_source_never_stops_the_position_loop(
     assert len(named(logs, "positions.control_failed")) == 1
     assert (await h.position(pid)).exit_trigger == "stop"
     assert len(await h.sells(BTC)) == 1
+
+
+# --- the sync-cadence flag (spec 2026-12-19 7.3) ---------------------------------------
+
+
+async def test_flag_set_while_flatten_pending_and_cleared_after(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    assert h.pm.reads_holdings_every_step is False
+    await h.open_position(BTC)
+    await ask_flatten(h)
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is True
+    h.bar(BTC, 100.0)
+    await h.sync()
+    await h.pm.step()  # flat: the request is answered and cleared
+    assert await pending_request(h) is None
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is False
+
+
+async def test_flag_set_under_kill_with_kill_flatten(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, config=app_config(kill_flatten=True))
+    h.controls.latest = KILLED
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is True
+
+
+async def test_flag_false_under_kill_without_kill_flatten(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    h.controls.latest = KILLED
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is False

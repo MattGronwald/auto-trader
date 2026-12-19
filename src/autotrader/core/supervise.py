@@ -1,6 +1,7 @@
 """Supervised background loops (WP 1.5a, spec 2026-10-14 section 3).
 
-Each `Loop` runs `step()` every `interval_s` (start to start: the pause is the rest of the
+Each `Loop` runs `step()` every `interval_s` (a number, or a callable read after each step
+so the cadence can change at run time; start to start: the pause is the rest of the
 interval; an overrun starts the next step at once, no catch-up) in its own task, so a hung
 step in one loop never delays another. The heartbeat is when `step()` last completed;
 `check()` logs a stall once per transition and never cancels a slow step (cancelling could
@@ -27,7 +28,7 @@ log = structlog.get_logger(__name__)
 class Loop:
     name: str
     step: Callable[[], Awaitable[None]]
-    interval_s: float
+    interval_s: float | Callable[[], float]
     stall_after_s: float
     stall_level: Literal["warning", "error"] = "warning"
 
@@ -131,9 +132,16 @@ class Supervisor:
             except Exception:
                 log.exception(f"{loop.name}.step_failed")
             self._beats[loop.name] = self._clock()
+            interval = loop.interval_s
+            if callable(interval):
+                try:
+                    interval = interval()
+                except Exception:  # a bug in the callable: logged like a failing step, no pause
+                    log.exception(f"{loop.name}.step_failed")
+                    interval = 0.0
             # Start-to-start cadence: sleep only for the rest of the interval. An overrun
             # starts the next step at once, with no catch-up burst.
-            await self._pause(stopping, max(0.0, loop.interval_s - (self._clock() - started)))
+            await self._pause(stopping, max(0.0, interval - (self._clock() - started)))
 
     async def _pause(self, stopping: asyncio.Event, seconds: float) -> None:
         with contextlib.suppress(TimeoutError):
