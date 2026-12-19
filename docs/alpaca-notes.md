@@ -253,9 +253,10 @@ first logs `alpaca.ack_invalid` with the broker order id.
 
 **Logging.** One `alpaca.http` line per call that returns or raises: method, path template, order
 id (own field), status or error type, elapsed ms, `X-Request-ID`; Alpaca's `message` for a non-2xx.
-Never headers or keys. A call cancelled in flight (the engine's I/O budget, a data call's
-deadline, a shutdown) writes a `warning` line with `error="Cancelled"`, its elapsed ms and no
-request id, and the cancellation propagates.
+No other header (the three rate-limit values go to `alpaca.request_rate`), never keys. A call
+cancelled in flight (the engine's I/O budget, a data call's deadline, a shutdown) writes a
+`warning` line with `error="Cancelled"`, its elapsed ms and no request id, and the cancellation
+propagates.
 The request id is also in every `BrokerError` message raised from a response, so an operator can
 quote it to Alpaca.
 

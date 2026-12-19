@@ -135,14 +135,15 @@ A request written while no core runs, or for an earlier core process, expires at
 | Admitted, order row live | `cycle <id>: SUBMITTED` or `FILLED`, then `order row <id>: <status>` | 0 |
 | Admitted, any other end (`REJECTED`, `EXPIRED`, `ERROR`, or an order row `rejected` / `not_submitted`) | `cycle <id>: <state> (<reason>)`, then `no order row` or `order row <id>: <status>` | 1 |
 | Admitted, still in `RISK_CHECK` at the deadline | the cycle and order lines, then `still in progress after 60 s: an order may be live` | 1 |
-| Journal or other error | `accept entry failed (...)` on stderr | 1 |
+| Journal or other error | `accept entry failed (...)` on stderr. A request already written stays pending after this error or a Ctrl-C and can still run until 30 s after the write (it expires otherwise) | 1 |
 
 `dropped` reasons: `broker.orders is off` (the core runs with `"off"`), the closed-admission
 reasons (`startup reconciliation pending`, `admission disabled: ...`, `admission suspended: commit
 uncertain`, `shutting down`), `gate unavailable: <type>`, `entries blocked: <reasons>` (kill,
 pause, daily-loss pause), the cap reasons, `request stale` (expired during admission),
 `malformed request`, `admission failed: <type>` (an unexpected error; the log has
-`operator.admission_failed`) and `core restarted` (the core stopped after taking it, before it
+`operator.admission_failed`), `not admitted` (the admission wrote no cycle and recorded no other
+reason) and `core restarted` (the core stopped after taking it, before it
 answered). A cycle that `check()` rejects ends `REJECTED` with the reason of "Entries rejected"
 (for example `expectancy ...`) and no order row; one whose request expired after admission ends
 `EXPIRED` (`request stale`). After `still in progress ...` or `request taken, no result`, check
@@ -205,7 +206,7 @@ Stages, each a `config.yaml` edit and a restart (see "Order writes (`broker.orde
 | 1 | `uv run autotrader run core` with `"operator"` | `core.orders` (`operator`), `cycle.admission_open`; a scanner candidate then logs `cycle.dropped` with `scanner admission off (broker.orders: operator)` |
 | 2 | `accept entry BTC/USD --stop-pct P --tp-pct Q`, then the same for ETH/USD and SOL/USD, one position at a time | cycle `FILLED`, order row `filled`, fills booked with `fee_estimated`, a position open, the next 60 s cash check clean (no `CashDiscrepancy`). Close each position (`flatten`) and lift the manual pause ("Resuming after a pause") before the next symbol's entry: check 8 blocks entries while a held position has no fresh last trade. Retry while check 2 rejects on quote or last-trade age (a rejected try places no order); ETH and SOL fail it most of the time, so spread the tries over time |
 | 3 | `accept entry` with a take-profit too close for check 11 (e.g. `--tp-pct 0.1`) | `cycle <id>: REJECTED (...)`, `no order row`, exit 1 |
-| 4 | (a) set the pause, `accept entry`: `dropped: entries blocked: ...`; (b) stop the core, run `accept entry ... --wait-s 90`, start the core 30-90 s after the request was written | (a) `dropped`, no cycle; (b) `expired: ...` (`not for this core` or `request stale`), no cycle |
+| 4 | (a) set the pause, `accept entry`: `dropped: entries blocked: ...`; (b) stop the core, run `accept entry ... --wait-s 90`, start the core about 35-60 s after the request was written | (a) `dropped`, no cycle; (b) `expired: ...` (`not for this core` or `request stale`), no cycle |
 | 5 | `uv run autotrader flatten` with a position open | reduce-only exit sent and filled, position closed, `flatten_result.flat` true, dust handled per D23 |
 | 6 | an entry left to the Position Manager (time exit after `max_hold_min`, or a stop / take-profit if the price gets there first) | `positions.exit_triggered`, exit row `filled`, position closed with its `exit_reason` |
 | 7 | `uv run autotrader kill` with a position open, then `kill --clear` | entries blocked (`dropped: entries blocked: ...`), exits still possible; `kill --clear` |
@@ -1045,7 +1046,8 @@ Every Alpaca REST call (trading or market data) that returns or raises writes on
 line: `api` (`trading` or `data`), `method`, `path` (the template, e.g.
 `/orders/{id}`), `order_id` for a single-order call, `status` or `error` (the exception type
 name), `elapsed_ms`, and `request_id` (Alpaca's `X-Request-ID`); a non-2xx adds Alpaca's
-`message`. It is `info` for a 2xx and `warning` otherwise; headers and keys are never logged. The
+`message`. It is `info` for a 2xx and `warning` otherwise. Besides `X-Request-ID` here and the
+three rate-limit values in `alpaca.request_rate` (below), no header is logged; keys never are. The
 request id is also in the text of every `BrokerError` raised from a response, so the incident or
 `risk.*` line carries it too: quote it when asking Alpaca about a call. A call cancelled while in
 flight (the engine's I/O budget ran out, a data call's deadline or a shutdown cut it) writes an
@@ -1060,9 +1062,10 @@ per UTC minute that had at least one attempt: `api`, `minute` (ISO UTC start), `
 (attempts that left the process: answered, failed or cancelled in flight), `by_template` (the
 same per path template, e.g. `{"/orders/{id}": 87}`), `cancelled`, `not_sent` (attempts the
 transport proved unsent; not in `requests`), `outstanding` (still in flight when the line was
-written), and `limit`, `remaining`, `reset`: the minute's last seen `X-RateLimit-Limit`,
-`X-RateLimit-Remaining` and `X-RateLimit-Reset` headers (`docs/alpaca-notes.md`), as strings of
-digits, or null when absent or not digits. An attempt counts in the minute it started. The line
+written), and `limit`, `remaining`, `reset`: the `X-RateLimit-Limit`, `X-RateLimit-Remaining`
+and `X-RateLimit-Reset` headers (`docs/alpaca-notes.md`) of the minute's last response that
+carried at least one of them with a valid value (a response without any, e.g. a proxy 502,
+leaves them as they were), as strings of digits, or null when absent or not digits. An attempt counts in the minute it started. The line
 is written by the first request after the minute is over (and none of its attempts is still in
 flight), or at shutdown, not at the wall-clock boundary: a quiet client logs a minute late. A
 minute whose attempts were all not sent logs `requests=0` with `not_sent=N`. Alpaca allows 200

@@ -402,7 +402,7 @@ Required:
 3. An operator entry rejected by `check()` (e.g. a take-profit too close for check 11): cycle
    `REJECTED`, no order row.
 4. A request dropped by the gate (pause set) and one expired: stop the core, run `accept entry
-   --wait-s 90`, start the core 30–90 s after the request was written; the core answers
+   --wait-s 90`, start the core about 35–60 s after the request was written; the core answers
    `expired`.
 5. `flatten`: reduce-only exit sent and filled, position closed, `flatten_result.flat`, dust
    handled per D23.
