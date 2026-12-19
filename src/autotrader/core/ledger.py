@@ -541,25 +541,42 @@ class Ledger:
             await self._incident(r)
         else:
             if r.action == "start_clock":
-                stmt = (
-                    sql_update(Order)
-                    .where(
-                        Order.id == r.order_row_id,
-                        Order.resolve_since.is_(None),
-                        Order.incident.is_(None),
-                        Order.settled_at.is_(None),
-                    )
-                    .values(resolve_since=r.at)
+                await self._bus.commit_tx(
+                    lambda session: self._start_clock(session, r),
+                    lambda session: self._clock_started(session, r),
+                    what="start_clock",
                 )
-            else:  # clear_clock: only the clock its read observed
-                stmt = (
+                return
+            # clear_clock: only the clock its read observed
+            async with self._sessions() as session:
+                await session.execute(
                     sql_update(Order)
                     .where(Order.id == r.order_row_id, Order.resolve_since == r.clock)
                     .values(resolve_since=None)
                 )
-            async with self._sessions() as session:
-                await session.execute(stmt)
                 await session.commit()
+
+    @staticmethod
+    async def _start_clock(session: AsyncSession, r: OrderResolution) -> bool:
+        result = cast(
+            CursorResult[Any],
+            await session.execute(
+                sql_update(Order)
+                .where(
+                    Order.id == r.order_row_id,
+                    Order.resolve_since.is_(None),
+                    Order.incident.is_(None),
+                    Order.settled_at.is_(None),
+                )
+                .values(resolve_since=r.at)
+            ),
+        )
+        return result.rowcount == 1
+
+    @staticmethod
+    async def _clock_started(session: AsyncSession, r: OrderResolution) -> bool:
+        order = await session.get(Order, r.order_row_id)
+        return order is not None and order.resolve_since == r.at
 
     async def _link(self, r: OrderResolution) -> None:
         async def build(session: AsyncSession) -> DomainEvent | None:

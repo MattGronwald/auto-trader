@@ -1735,6 +1735,7 @@ async def bare_row(
     broker_order_id: str | None = None,
     incident: str | None = None,
     resolve_since: datetime | None = None,
+    settled_at: datetime | None = None,
     symbol: str = BTC,
     status: str = "pending",
 ) -> int:
@@ -1762,6 +1763,7 @@ async def bare_row(
         o.incident = incident
         o.incident_at = None if incident is None else T0
         o.resolve_since = resolve_since
+        o.settled_at = settled_at
         await s.commit()
         return row.id
 
@@ -1846,6 +1848,30 @@ async def test_incident_writes_once_clears_the_clock_and_logs(
     assert [(e["order_row"], e["symbol"], e["reason"], e["log_level"]) for e in found] == [
         (row, BTC, "not_found", "error")
     ]
+
+
+async def test_start_clock_persists_with_no_event(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    row = await bare_row(sessions)
+    await ledger.apply_resolutions([start_clock(row, T1)])
+    assert (await order_row(sessions, row)).resolve_since == T1
+    assert await event_types(sessions) == []
+
+
+async def test_start_clock_guard_unchanged(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    clocked = await bare_row(sessions, resolve_since=T0)
+    marked = await bare_row(sessions, incident="not_found")
+    settled = await bare_row(sessions, settled_at=T0)
+    await ledger.apply_resolutions(
+        [start_clock(clocked, T1), start_clock(marked, T1), start_clock(settled, T1)]
+    )
+    assert (await order_row(sessions, clocked)).resolve_since == T0
+    assert (await order_row(sessions, marked)).resolve_since is None
+    assert (await order_row(sessions, settled)).resolve_since is None
+    assert await event_types(sessions) == []
 
 
 async def test_start_clock_never_moves_an_existing_clock(

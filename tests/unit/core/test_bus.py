@@ -777,3 +777,106 @@ async def test_publish_tx_empty_tuple_writes_and_delivers_nothing(
     assert await _events(sessions) == []
     async with sessions() as s:
         assert await repo.get_control(s, "k") is None
+
+
+# --- commit_tx: an eventless unit (WP 1.6d-2, spec 6.2) -------------------------------
+
+
+def note_write(
+    key: str,
+    *,
+    ok: bool = True,
+    hold: asyncio.Event | None = None,
+    entered: asyncio.Event | None = None,
+) -> Callable[[AsyncSession], Awaitable[bool]]:
+    async def write(session: AsyncSession) -> bool:
+        session.add(m.ControlState(key=key, value=True))
+        await session.flush()
+        if entered is not None:
+            entered.set()
+        if hold is not None:
+            await hold.wait()
+        return ok
+
+    return write
+
+
+def key_visible(key: str) -> Callable[[AsyncSession], Awaitable[bool]]:
+    async def verify(session: AsyncSession) -> bool:
+        return await session.get(m.ControlState, key) is not None
+
+    return verify
+
+
+async def never_visible(session: AsyncSession) -> bool:
+    return False
+
+
+async def event_count(sessions: async_sessionmaker[AsyncSession]) -> int:
+    async with sessions() as s:
+        return len((await s.execute(select(m.Event))).scalars().all())
+
+
+async def test_commit_tx_commits_write_and_publishes_no_event(
+    bus: EventBus, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    seen = collect(bus)
+    assert await bus.commit_tx(note_write("a"), key_visible("a"), what="t") is True
+    await bus.drain()
+    assert await has_control(sessions, "a")
+    assert await event_count(sessions) == 0
+    assert seen == []
+
+
+async def test_commit_tx_rolls_back_when_write_returns_false(
+    bus: EventBus, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    assert await bus.commit_tx(note_write("a", ok=False), key_visible("a"), what="t") is False
+    assert not await has_control(sessions, "a")
+
+
+async def test_commit_tx_waits_for_the_bus_lock(
+    bus: EventBus, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    hold, entered = asyncio.Event(), asyncio.Event()
+    holder = asyncio.create_task(
+        bus.publish_tx(note_build("a", hold=hold, entered=entered), note_visible)
+    )
+    await entered.wait()
+    waiter = asyncio.create_task(bus.commit_tx(note_write("b"), key_visible("b"), what="t"))
+    await asyncio.sleep(0.05)
+    assert not waiter.done()
+    assert not await has_control(sessions, "b")
+    hold.set()
+    await holder
+    assert await waiter is True
+    assert await has_control(sessions, "b")
+
+
+async def test_commit_tx_commit_error_confirmed_by_verify_returns_true(
+    hbus: EventBus, hook: CommitHook, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    hook.fail_after = 1
+    with capture_logs() as logs:
+        assert await hbus.commit_tx(note_write("a"), key_visible("a"), what="t") is True
+    assert await has_control(sessions, "a")
+    assert any(e["event"] == "bus.commit_recovered" for e in logs)
+
+
+async def test_commit_tx_commit_error_unconfirmed_raises_commit_uncertain(
+    hbus: EventBus, hook: CommitHook, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    hook.fail_before = 1
+    with capture_logs() as logs, pytest.raises(CommitUncertain):
+        await hbus.commit_tx(note_write("a"), never_visible, what="t")
+    assert any(e["event"] == "bus.commit_uncertain" for e in logs)
+    assert not await has_control(sessions, "a")
+
+
+async def test_commit_tx_after_close_raises_bus_closed(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    b = EventBus(sessions)
+    await b.close()
+    with pytest.raises(BusClosedError):
+        await b.commit_tx(note_write("a"), key_visible("a"), what="t")

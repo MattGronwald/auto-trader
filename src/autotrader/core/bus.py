@@ -31,6 +31,10 @@ confirms (deliver), anything else raises `CommitUncertain` after calling `on_unc
 from the unit itself. Delivery is exactly once for confirmed commits; an uncertain or
 abandoned unit may be persisted without delivery (the `events` table stays the record).
 
+`commit_tx(write, verify, what=)` (WP 1.6d-2) is the same unit without an event: `write`
+runs under the lock and commits only if it returns True; a commit error is resolved by
+`verify` exactly as above. It is for bookkeeping that must serialise with event units.
+
 `close(budget_s)` is bounded: it marks the bus closed, waits for in-flight publishes
 and units and for the subscriber backlog until the deadline, then stops the workers.
 Anything still running at the deadline is logged `bus.task_abandoned` and left to
@@ -102,6 +106,7 @@ class EventBus:
         self._closed = False
         self._lock = asyncio.Lock()
         self._units: set[asyncio.Task[DomainEvent | None]] = set()
+        self._commit_units: set[asyncio.Task[bool]] = set()
 
     def subscribe[E: DomainEvent](
         self, event_type: type[E], handler: Callable[[E], Awaitable[None]]
@@ -176,42 +181,98 @@ class EventBus:
                         ts=each.ts,
                         commit=False,
                     )
-                try:
-                    await session.commit()
-                except Exception as e:
-                    # On SQLite a failed COMMIT may still hold a lock that blocks the
-                    # read-back in the fresh session below.
-                    try:
-                        await session.rollback()
-                    except Exception:
-                        log.exception("bus.rollback_failed", event_type=event_type)
-                    if not await self._confirmed(verify, event):
-                        error = CommitUncertain(f"{event_type} may or may not be committed")
-                        log.error(
-                            "bus.commit_uncertain",
-                            event_type=event_type,
-                            cycle_id=event.cycle_id,
-                            error=repr(e),
-                        )
-                        if on_uncertain is not None:
-                            try:
-                                on_uncertain(error)
-                            except Exception:
-                                log.exception("bus.on_uncertain_failed")
-                        raise error from e
-                    log.warning(
-                        "bus.commit_recovered", event_type=event_type, cycle_id=event.cycle_id
-                    )
+                await self._commit_or_recover(
+                    session,
+                    lambda fresh: verify(fresh, event),
+                    what=event_type,
+                    cycle_id=event.cycle_id,
+                    on_uncertain=on_uncertain,
+                )
             for each in events:
                 self._enqueue(each)
         return event
 
-    async def _confirmed(self, verify: Verify, event: DomainEvent) -> bool:
+    async def commit_tx(
+        self,
+        write: Callable[[AsyncSession], Awaitable[bool]],
+        verify: Callable[[AsyncSession], Awaitable[bool]],
+        *,
+        what: str,
+    ) -> bool:
+        """Run `write` under the bus lock in one session; commit if it returns True, else
+        roll back. Returns whether it committed. Enqueues no event. A commit error is
+        resolved like a transactional publish: `verify` in a fresh session confirms (True) or
+        `CommitUncertain` is raised."""
+        if self._closed:
+            raise BusClosedError("event bus is closed")
+        unit = asyncio.create_task(self._commit_unit(write, verify, what), name="bus:commit")
+        self._commit_units.add(unit)
+        unit.add_done_callback(self._commit_unit_done)
+        return await asyncio.shield(unit)
+
+    def _commit_unit_done(self, unit: asyncio.Task[bool]) -> None:
+        self._commit_units.discard(unit)
+        if unit.cancelled():
+            return
+        exc = unit.exception()
+        if exc is not None and not isinstance(exc, CommitUncertain):
+            log.error("bus.unit_failed", error=repr(exc))
+
+    async def _commit_unit(
+        self,
+        write: Callable[[AsyncSession], Awaitable[bool]],
+        verify: Callable[[AsyncSession], Awaitable[bool]],
+        what: str,
+    ) -> bool:
+        async with self._lock:
+            if self._closed:  # closed while waiting for the lock
+                raise BusClosedError("event bus is closed")
+            async with self._sessions() as session:
+                if not await write(session):
+                    await session.rollback()
+                    return False
+                await self._commit_or_recover(session, verify, what=what)
+                return True
+
+    async def _commit_or_recover(
+        self,
+        session: AsyncSession,
+        verify: Callable[[AsyncSession], Awaitable[bool]],
+        *,
+        what: str,
+        cycle_id: int | None = None,
+        on_uncertain: OnUncertain | None = None,
+    ) -> None:
+        """Commit `session`; on a commit error roll back and `verify` in a fresh session:
+        confirmed means the commit landed, otherwise raise `CommitUncertain`."""
+        try:
+            await session.commit()
+        except Exception as e:
+            # On SQLite a failed COMMIT may still hold a lock that blocks the read-back in
+            # the fresh session below.
+            try:
+                await session.rollback()
+            except Exception:
+                log.exception("bus.rollback_failed", event_type=what)
+            if not await self._confirmed(verify, what):
+                error = CommitUncertain(f"{what} may or may not be committed")
+                log.error("bus.commit_uncertain", event_type=what, cycle_id=cycle_id, error=repr(e))
+                if on_uncertain is not None:
+                    try:
+                        on_uncertain(error)
+                    except Exception:
+                        log.exception("bus.on_uncertain_failed")
+                raise error from e
+            log.warning("bus.commit_recovered", event_type=what, cycle_id=cycle_id)
+
+    async def _confirmed(
+        self, verify: Callable[[AsyncSession], Awaitable[bool]], what: str
+    ) -> bool:
         try:
             async with self._sessions() as session:
-                return await verify(session, event)
+                return await verify(session)
         except Exception:
-            log.exception("bus.verify_failed", event_type=type(event).__name__)
+            log.exception("bus.verify_failed", event_type=what)
             return False
 
     def _enqueue(self, event: DomainEvent) -> None:
@@ -240,8 +301,8 @@ class EventBus:
             async with asyncio.timeout(remaining()):
                 async with self._lock:  # in-flight publishes and units hold it
                     pass
-                if self._units:
-                    await asyncio.wait(set(self._units))
+                if self._units or self._commit_units:
+                    await asyncio.wait({*self._units, *self._commit_units})
                 await self.drain()
         except TimeoutError:
             log.warning("bus.close_timeout", budget_s=budget_s)
@@ -250,7 +311,7 @@ class EventBus:
             task.cancel()
         if workers:
             await asyncio.wait(workers, timeout=remaining())
-        pending: list[asyncio.Task[Any]] = [*workers, *self._units]
+        pending: list[asyncio.Task[Any]] = [*workers, *self._units, *self._commit_units]
         for task in pending:
             if not task.done():
                 log.error("bus.task_abandoned", task=task.get_name())
