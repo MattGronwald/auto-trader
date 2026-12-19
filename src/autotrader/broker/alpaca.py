@@ -664,7 +664,9 @@ class AlpacaBroker:
 
     def _writes_enabled(self) -> None:
         if not self._orders_enabled:
-            raise OrderMethodsUnavailable("AlpacaBroker order writes are disabled until WP 1.6d-2")
+            raise OrderMethodsUnavailable(
+                "AlpacaBroker order writes are disabled (broker.orders: off)"
+            )
 
     def _state(self, raw: Any, request_id: str | None) -> tuple[OrderState, Decimal]:
         """The order's state and `filled_qty` from a response body. The status is classified

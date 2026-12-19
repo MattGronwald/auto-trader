@@ -402,8 +402,8 @@ OPERATOR_RULE_ID: Final = "operator"
 
 
 class Broker(_Frozen):
-    # "off": no order writes; "operator": only operator entry requests; "on": scanner
-    # cycles too. Paper only (`load_config`).
+    # "off": no order writes; "operator": exits, flatten, cancels, kill-flatten and operator
+    # entry requests; "on": scanner cycles too. Paper only (`load_config`).
     orders: OrdersMode = "off"
 
     @field_validator("orders", mode="before")

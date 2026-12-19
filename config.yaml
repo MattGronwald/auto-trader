@@ -26,7 +26,7 @@ shutdown:
 broker:
   # Order writes (paper only; live refuses anything but "off"). Quoted string: YAML reads an
   # unquoted off/on as a boolean, which is refused.
-  #   "off"      no writes (default)
-  #   "operator" only operator entry requests
-  #   "on"       operator requests and scanner cycles
+  #   "off"      no writes (default): exits latch without sending, no entries
+  #   "operator" exits, flatten, cancels, kill-flatten; entries only from `accept entry`
+  #   "on"       as "operator", and scanner candidates are admitted too
   orders: "off"

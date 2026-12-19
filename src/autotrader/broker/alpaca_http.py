@@ -98,8 +98,9 @@ MESSAGE_CAP = 200
 # (https://docs.alpaca.markets/us/reference/stockbars, components.headers ratelimit_limit /
 # ratelimit_remaining / ratelimit_reset, "Request limit per minute") and the Broker API page
 # https://docs.alpaca.markets/us/docs/broker-api-rate-limits ("returned on every response").
-# The trading reference pages do not document headers; the trading API sent the same names
-# in our probe (docs/alpaca-notes.md). One set of names serves both clients.
+# The trading reference pages document no rate-limit headers; whether the trading API sends
+# these names is checked in the paper acceptance run (docs/alpaca-notes.md). One set of names
+# serves both clients; a header that is absent is logged as None.
 RATE_LIMIT_HEADERS: Final = ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
 _RATE_VALUE_RE = re.compile(r"[0-9]{1,20}")
 

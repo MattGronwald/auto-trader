@@ -86,7 +86,10 @@ validation keeps the raw `Quote.ts`.
 source or volume (REST's bar where REST answered): the late bar is ignored
 (`feed.late_bar_ignored`) and its DB row stays. For a minute the finalised history does
 not hold, the latest late version is persisted and, if traded, kept for `last_trade`.
-Older than the in-memory window, it only fills a missing DB row.
+Older than the in-memory window, it only fills a missing DB row. A failed late write is
+logged (`feed.bar_write_failed`, `late=True`) and dropped, not retried: a traded version is
+then not kept for `last_trade`, an empty one still removes the minute's trade, and the next
+REST refresh or restart backfill fills the minute.
 
 Backfill always refetches the full G5 window, so holes left in the DB by an earlier run
 heal on restart; it warms history but publishes no events, so the scanner never fires on

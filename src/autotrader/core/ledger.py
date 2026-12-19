@@ -47,7 +47,7 @@ quantum (`OrderUpdate.fees` None or a schedule without one, e.g. SimBroker) ther
 Order resolver decisions (WP 1.5d-2, spec 2026-11-10 3.5-3.7) arrive with the sync pass as
 `SyncResult.resolutions`; `apply_all` applies them first, each in its own unit, then books.
 Each is a conditional `UPDATE` whose guard lives in its `WHERE` clause (never a Python check
-before the write: another session may commit between the two): a link only on a
+of journal state before the write: another session may commit between the two): a link only on a
 `pending`/`unknown` row with no broker id, no incident and no settlement (`OrderResolved`); an
 incident only once (`OrderIncident`), a type (a) incident only while the row is still
 `pending`/`unknown` with no broker id, a type (b) incident only while `resolve_since`

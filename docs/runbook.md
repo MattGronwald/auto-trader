@@ -7,16 +7,22 @@ Requirements live in `SPEC.md`, delivery status in `PLAN.md`.
 The examples assume the default `config.yaml` (journal `data/autotrader.db`, SQLite). Run SQL with
 `sqlite3 data/autotrader.db`. Never delete journal rows; change only the columns a procedure names.
 
-## Current limits (WP 1.6d-1)
+## Current limits (WP 1.6d-2)
 
-- `run core` connects `AlpacaBroker`, which cannot place orders until WP 1.6d-2: its order writes
-  (submit, cancel) raise `OrderMethodsUnavailable` and `can_place_orders()` is false. Single-order
-  reads and the client-id lookup work since WP 1.6a, and since WP 1.6b `order_fills` reads an
-  order's executions from Alpaca's `FILL` activities, so a linked order with fills books and
-  settles like a SimBroker order. The Position Manager still
-  evaluates and latches triggers (`positions.exit_triggered`) and logs
-  `positions.broker_cannot_trade` once, but sends no exits and no cancels. A flatten stays pending
-  with `reason: "broker cannot place orders"`.
+- `run core` connects `AlpacaBroker` with order writes behind `broker.orders` in `config.yaml`
+  (paper only; see "Order writes (`broker.orders`)"). Under `"off"`, the default, its order writes
+  (submit, cancel) raise `OrderMethodsUnavailable` and `can_place_orders()` is false: the Position
+  Manager still evaluates and latches triggers (`positions.exit_triggered`) and logs
+  `positions.broker_cannot_trade` once, but sends no exits and no cancels, and a flatten stays
+  pending with `reason: "broker cannot place orders"`. Under `"operator"` and `"on"` exits,
+  flatten, cancels and kill-flatten are sent. Single-order reads and the client-id lookup work
+  since WP 1.6a, and since WP 1.6b `order_fills` reads an order's executions from Alpaca's `FILL`
+  activities, so a linked order with fills books and settles like a SimBroker order.
+- The paper acceptance of WP 1.6d-2 is open (see "Paper acceptance (1.6d-2)"): until it is
+  recorded, run `"operator"`, not `"on"`. The trading-API request rate under a flatten, whether
+  the trading and data APIs share one rate budget, and what a submit answered 401 or 429 means
+  are measured there (PLAN §4). A submit answered 401 or 429 stays `unknown` and goes to the
+  resolver.
 - An Alpaca fill carries no fee, so its fee is our estimate from the account's fee tier (read at
   `connect()`), always the taker rate, rounded **up** per fill: a buy's coin fee to 1e-9 BTC, a
   sell's USD fee to a cent (`fills.fee_estimated` true). The estimate is never below Alpaca's
@@ -39,31 +45,192 @@ The examples assume the default `config.yaml` (journal `data/autotrader.db`, SQL
   lasts (see "A linked order whose read keeps failing"). A hanging `order_fills` or `get_order`
   of an ordinary linked row can still use up an entry's I/O budget (10 s; fail-closed, that
   entry rejects; PLAN §4 "Later WPs").
-- With `SimBroker` the Cycle Runner places entries once admission opens; with `AlpacaBroker`
-  admission stays disabled until WP 1.6d-2 (`cycle.admission_disabled`, reason `broker cannot place
-  orders`), so `run core` places no entries there. The rejection reasons in "Entries rejected"
-  below are enforced by `RiskEngine.check()` for every admitted candidate. How admission opens
+- With `SimBroker` the Cycle Runner places entries once admission opens. With `AlpacaBroker`
+  admission is disabled under `broker.orders: "off"` (`cycle.admission_disabled`, reason `broker
+  cannot place orders`); under `"operator"` only operator entries (`autotrader accept entry`, see
+  "Operator entries (`accept entry`)") are admitted, under `"on"` scanner candidates too. The
+  rejection reasons in "Entries rejected"
+  below are enforced by `RiskEngine.check()` for every admitted entry, operator entries included. How admission opens
   is in "Startup and admission".
 - An order the engine cannot account for (no broker id, or one the broker no longer knows) is
   looked up by its client id for 80 s, then becomes an incident. The resolver never marks
   `not_submitted` by itself and never retries the order: the operator repairs it with
-  `autotrader repair` (see "Resolving an order incident"). On `AlpacaBroker` the lookup and `repair link` work since WP 1.6a; no order rows
-  exist there before 1.6d-2 enables writes, so no such incident arises in production yet.
+  `autotrader repair` (see "Resolving an order incident"). On `AlpacaBroker` the lookup and `repair
+  link` work since WP 1.6a; order rows exist there once `broker.orders` has left `"off"`.
 - Recovering from an `oversell` anomaly is `autotrader repair oversell` (see "Manual coins in a
   traded symbol").
-- An external sale that failed is retried only after the order-sync loop has settled the failed
-  row, so external retries run every max(backoff, about 2 s).
+- The order-sync loop runs every 2 s, and every 3 s while a flatten request is pending or a kill
+  with `kill.flatten` is active (each Position Manager step then reads the holdings; the slower
+  sync keeps the trading-API rate under Alpaca's limit). Booking a flatten's exit fills can lag up
+  to 1 s more. An external sale that failed is retried only after the order-sync loop has settled
+  the failed row, so external retries run every max(backoff, about 3 s).
 - An entry on a symbol with an unsettled sell row (an external sale included) is rejected by
   `check()` (`unsettled sell on <SYM>`, see "Entries rejected"), so a partly filled external
   sale can no longer merge into a new trade's P&L.
-- The flatten-state guards rely on SQLite's write lock. Postgres needs `SELECT ... FOR UPDATE`
-  (WP 3.5 ownership work).
+- The flatten-state and entry-request guards (`flatten_requested` / `flatten_result`,
+  `entry_requested` / `entry_result`) rely on SQLite's write lock. Postgres needs `SELECT ... FOR
+  UPDATE` (WP 3.5 ownership work). An entry request's 30 s expiry also counts on the CLI and the
+  core reading one host's monotonic clock (true with the local SQLite journal; 3.5 revisits it).
+
+## Order writes (`broker.orders`)
+
+```yaml
+broker:
+  orders: "off"   # "off" | "operator" | "on", always quoted
+```
+
+| Value | Writes | Entries |
+|---|---|---|
+| `"off"` (default; also when the `broker` section is missing) | none: exits and cancels latch without sending | none: admission disabled (`broker cannot place orders`) |
+| `"operator"` | exits, flatten, cancels, kill-flatten | operator entries only (`accept entry`); scanner candidates are dropped (`scanner admission off (broker.orders: operator)`) |
+| `"on"` | the same | operator entries and scanner candidates |
+
+- Paper only: `check-config` and `run core` refuse `"operator"` / `"on"` unless `mode: paper`,
+  whatever `ALLOW_LIVE` says (`broker.orders '...' is paper only`). Write the value quoted: an
+  unquoted `off` or `on` is a YAML boolean, which is refused with a message naming the quoted forms.
+- The value is read once at startup: change it in `config.yaml` and restart. `check-config` prints
+  `orders: <value>`; `run core` logs `core.orders` (`orders`) right after connecting the broker.
+  The `repair` commands never write orders, whatever the value.
+- Stages (WP 1.6d-2): `"operator"` for the paper acceptance; `"on"` only after the acceptance is
+  recorded and the owner says so.
+- **Going back to `"off"` with open positions** is allowed. After the restart the Position Manager
+  still manages them, but every exit latches without sending (`positions.broker_cannot_trade`,
+  once) and a flatten stays pending with `reason: "broker cannot place orders"`, so stops and time
+  exits are not enforced. Flatten before switching off, or close the positions in the Alpaca
+  dashboard and account for them (see "Accounting for an external sale").
+
+## Operator entries (`accept entry`)
+
+```
+uv run autotrader accept entry SYMBOL --stop-pct P --tp-pct Q [--size-fraction F] [--reason TEXT]
+```
+
+Asks the running core for one entry on a universe symbol (e.g. `BTC/USD`), with the stop `P` %
+below and the take-profit `Q` % above the estimated entry (`ask × (1 + entry_slippage_bps /
+10,000)`), and `F` (default 1) the fraction of the size the Risk Engine computes. The confidence is
+the stub's (prior + 0.10); the operator cannot set it. Needs `broker.orders` `"operator"` or `"on"`
+and `mode: paper`. The CLI never places an order: it writes `control_state.entry_requested` and
+waits up to 60 s (`--wait-s`, hidden, at least 40 s) for the core's answer, then for the cycle to
+leave `NEW` ... `RISK_CHECK`.
+
+The core polls every second, takes the request at most once, and runs it through the same
+admission as a scanner candidate (closed-admission reasons, the gate: kill, pause, daily limits;
+the caps: `max_concurrent_cycles`, an open cycle or open entry order on the symbol) and the
+unchanged `check()`. A request expires 30 s after the CLI wrote it (on the core's wall clock or its
+monotonic clock, whichever passes first; it is never extended); no submission starts after that.
+A request written while no core runs, or for an earlier core process, expires at the next start
+(`not for this core`): it never runs across a restart.
+
+| Situation | Output | Exit |
+|---|---|---|
+| Bad input (symbol not in the universe, `P` not in (0, 100), `Q` <= 0, `F` not in (0, 1], `--wait-s` < 40) | the reason on stderr | 2 |
+| `broker.orders` is `"off"`, or `mode` is not `paper` | `refused: ...` on stderr | 2 |
+| Invalid config | `invalid config: ...` on stderr | 1 |
+| No core has ever started against this journal | `no core has run against this journal` | 1 |
+| A request is already pending | `an entry request is pending (ts ...)` | 1 |
+| Dropped by the core | `dropped: <reason>` | 1 |
+| Expired at the take | `expired: <reason>` (`request stale`, `request ahead of the core's clock`, `not for this core`) | 1 |
+| No answer in time, request still pending | `no answer after 60 s: request cleared` (the CLI removed it) | 1 |
+| No answer in time, the core had taken it | `no answer after 60 s: request taken, no result` | 1 |
+| Admitted, order row live | `cycle <id>: SUBMITTED` or `FILLED`, then `order row <id>: <status>` | 0 |
+| Admitted, any other end (`REJECTED`, `EXPIRED`, `ERROR`, or an order row `rejected` / `not_submitted`) | `cycle <id>: <state> (<reason>)`, then `no order row` or `order row <id>: <status>` | 1 |
+| Admitted, still in `RISK_CHECK` at the deadline | the cycle and order lines, then `still in progress after 60 s: an order may be live` | 1 |
+| Journal or other error | `accept entry failed (...)` on stderr | 1 |
+
+`dropped` reasons: `broker.orders is off` (the core runs with `"off"`), the closed-admission
+reasons (`startup reconciliation pending`, `admission disabled: ...`, `admission suspended: commit
+uncertain`, `shutting down`), `gate unavailable: <type>`, `entries blocked: <reasons>` (kill,
+pause, daily-loss pause), the cap reasons, `request stale` (expired during admission),
+`malformed request`, `admission failed: <type>` (an unexpected error; the log has
+`operator.admission_failed`) and `core restarted` (the core stopped after taking it, before it
+answered). A cycle that `check()` rejects ends `REJECTED` with the reason of "Entries rejected"
+(for example `expectancy ...`) and no order row; one whose request expired after admission ends
+`EXPIRED` (`request stale`). After `still in progress ...` or `request taken, no result`, check
+the cycles and their order rows (below) before you run `accept entry` again.
+
+**Check 11.** The win probability is capped at prior + 0.10 (0.50) and the target is the
+operator's choice, so a far enough take-profit passes the expectancy check: for operator entries
+check 11 is exercised, not a gate. A take-profit too close for it is rejected as for any entry.
+Operator cycles (`rule_id` `operator`) never count towards the strategy's win rate.
+
+Read the request state and the cycle:
+
+```sql
+SELECT key, value FROM control_state WHERE key IN ('entry_requested', 'entry_result', 'core_instance');
+SELECT id, state, reject_reason FROM cycles WHERE rule_id = 'operator' ORDER BY id DESC LIMIT 5;
+SELECT id, status, side, broker_order_id FROM orders WHERE cycle_id = <cycle id>;
+```
+
+`entry_result.outcome` is `taken` until the core answers `admitted` (with `cycle_id`), `dropped`
+or `expired` (with `reason`). A `taken` left by a crash or a failed write is finalised from the
+journal at the next poll or start (a cycle for the request means `admitted`); admission is never
+replayed. The next request waits until the previous one is final.
+
+Log lines (all `info` unless noted):
+- `operator.request_taken` (`request_id`), `operator.request_answered` (`request_id`, `outcome`,
+  `reason`, `cycle_id`); `cycle.admitted` / `cycle.dropped` carry `source="operator"` and
+  `request_id`.
+- `operator.request_malformed` (error, `value`): the pending request could not be parsed; it is
+  taken and answered `dropped: malformed request`. A bug or a hand edit: check the row.
+- `operator.admission_failed` (error, traceback, `request_id`): admission raised; the request is
+  answered `dropped: admission failed: <type>`, or `admitted` if the cycle row committed anyway.
+- `operator.answer_write_failed` (error, traceback): the final answer could not be written; it is
+  retried every poll and no new request is taken until it succeeds. Check the journal database.
+- `operator.step_failed` (error, traceback): a poll failed (usually the journal); the next poll
+  retries.
+- `operator.disabled` (error, at startup): the core could not write its instance id or settle an
+  earlier `taken`. Operator entries are off for this run; everything else runs. A request written
+  meanwhile is never taken (the CLI clears it at its timeout) and expires at the next start.
+  Fix the journal and restart the core.
+
+## Paper acceptance (1.6d-2)
+
+The owner runs the orders (D29 (1)): each mechanism must be seen working once on a real paper
+order. Record every result in `docs/alpaca-notes.md` ("Paper acceptance (WP 1.6d-2)") as a
+bounded observation: date, sample, symbol, the log lines or rows that show it.
+
+Before any entry, the core must have run across 00:00 UTC (`trading_day_tz`), so a snapshot in
+the 120 s before midnight exists; otherwise every entry that day rejects with `daily-loss
+baseline unavailable`. Start stage 1 the day before.
+
+Stages, each a `config.yaml` edit and a restart (see "Order writes (`broker.orders`)"):
+1. `orders: "operator"` on the paper account, with an empty or flat journal and broker.
+2. The items below, then the request-rate and shared-budget measurements (items 10-11).
+3. `orders: "on"` only after stage 2 is recorded and the owner says so.
+
+**Required** (each seen once):
+
+| # | Do | Look for |
+|---|---|---|
+| 1 | `uv run autotrader run core` with `"operator"` | `core.orders` (`operator`), `cycle.admission_open`; a scanner candidate then logs `cycle.dropped` with `scanner admission off (broker.orders: operator)` |
+| 2 | `accept entry BTC/USD --stop-pct P --tp-pct Q`, then the same for ETH/USD and SOL/USD, one position at a time | cycle `FILLED`, order row `filled`, fills booked with `fee_estimated`, a position open, the next 60 s cash check clean (no `CashDiscrepancy`). Close each position (`flatten`) and lift the manual pause ("Resuming after a pause") before the next symbol's entry: check 8 blocks entries while a held position has no fresh last trade. Retry while check 2 rejects on quote or last-trade age (a rejected try places no order); ETH and SOL fail it most of the time, so spread the tries over time |
+| 3 | `accept entry` with a take-profit too close for check 11 (e.g. `--tp-pct 0.1`) | `cycle <id>: REJECTED (...)`, `no order row`, exit 1 |
+| 4 | (a) set the pause, `accept entry`: `dropped: entries blocked: ...`; (b) stop the core, run `accept entry ... --wait-s 90`, start the core 30-90 s after the request was written | (a) `dropped`, no cycle; (b) `expired: ...` (`not for this core` or `request stale`), no cycle |
+| 5 | `uv run autotrader flatten` with a position open | reduce-only exit sent and filled, position closed, `flatten_result.flat` true, dust handled per D23 |
+| 6 | an entry left to the Position Manager (time exit after `max_hold_min`, or a stop / take-profit if the price gets there first) | `positions.exit_triggered`, exit row `filled`, position closed with its `exit_reason` |
+| 7 | `uv run autotrader kill` with a position open, then `kill --clear` | entries blocked (`dropped: entries blocked: ...`), exits still possible; `kill --clear` |
+| 8 | restart the core with a position open | holdings check passes, `cycle.admission_open`, the position's exits resume |
+| 9 | from the logs of items 2-8 | per order: submit-to-ack and ack-to-first-read times (`alpaca.http`) against `order_visibility_allowance_s` (60 s) and `order_resolution_timeout_s` (80 s) |
+| 10 | request rate, each window on its own: (a) a pending flatten with positions open; (b) the startup holdings retries, with a journal that does not yet match the broker so admission stays closed; (c) an admitted operator entry | `alpaca.request_rate` (`api="trading"`) per minute and per template, against the 1.6d-1 spec 6 model; the sum of (a), (b)'s and (c)'s peak minutes at most 160. A component above the model stops before `"on"` |
+| 11 | shared budget: a window with both APIs active | the trading lines' `remaining` against the trading `requests` counted in the same window (if data calls lower it, the budget is shared); whether trading responses carry all three `X-RateLimit-*` headers |
+
+Also record any submit answered 401 or 429 (`alpaca.http` status) and the resolver's outcome for
+its row.
+
+**Best-effort** (record if seen; otherwise they move to PLAN follow-ups with their gate): a
+partly filled, then cancelled IOC order and a multi-fill buy (try an entry larger than the visible
+ask size); the buy-side close-at-0 residue; an IOC buy sized exactly at the cash cap; the
+`qty_available` mapping under a resting sell; delayed visibility; an order final more than 80 s
+after `submitted_at`; a partly booked `fills_missing` buy followed by an exit.
 
 ## Startup and admission
 
 `run core` builds the Cycle Runner with admission closed, runs `recover()` (it settles cycles the
 previous process left open) before the feed stream starts, and subscribes the runner to
-`CandidateSignal`. Exits, kill polling and the order sync never depend on admission. A supervised
+`CandidateSignal`. It then writes a fresh core instance id and settles an operator request left
+`taken` by the previous process, and starts the `operator.entries` loop (every second; see
+"Operator entries (`accept entry`)"). Exits, kill polling and the order sync never depend on
+admission or on that loop. A supervised
 loop, `admission.ready` (every second), opens admission, once and for good, when all of these hold:
 
 1. Nothing disabled it (see "Admission disabled" below).
@@ -86,7 +253,11 @@ outcome) and `short` (symbols failing the holdings check), then repeats every 10
 admission stays closed. It is never logged while admission is disabled (`ready()` returns
 before any logging); the `cycle.admission_disabled` startup line is the signal then. Until it
 opens, a candidate is dropped with `cycle.dropped`
-(`admission disabled: ...` or `startup reconciliation pending`). Dropped candidates still count
+(`admission disabled: ...` or `startup reconciliation pending`). Once it is open, under
+`broker.orders: "operator"` every scanner candidate is dropped with `scanner admission off
+(broker.orders: operator)` (info, `source="scanner"`): expected, only operator entries are
+admitted then. Operator requests are answered the same way (see "Operator entries (`accept
+entry`)"). Dropped candidates still count
 toward the scanner's per-symbol hourly limit (`max_candidates_per_symbol_per_hour`), so a symbol
 that signalled often while admission was closed can stay silent for up to an hour after it opens.
 
@@ -103,7 +274,7 @@ These disable admission until the next restart; the exits keep running. Each log
 
 | Reason | Level | What to do |
 |---|---|---|
-| `broker cannot place orders` | warning | Expected with `AlpacaBroker` before WP 1.6d-2. Nothing to fix. |
+| `broker cannot place orders` | warning | Expected with `AlpacaBroker` under `broker.orders: "off"`. Nothing to fix; see "Order writes (`broker.orders`)" to enable paper writes. |
 | `backfill failed` | error | The history backfill raised (`feed.backfill_failed`) and the scanner is not subscribed. Since WP 1.6c-1 the backfill makes no retries: a single 429 or 504, or its 60 s deadline (`alpaca data history exceeded 60 s`), fails it. Restart once the data API answers. |
 | `recover failed` | error | `recover()` raised (traceback in the log). Fix the cause (usually the journal or a hung database), then restart. Candidates are logged as dropped meanwhile. |
 
@@ -189,11 +360,12 @@ Known costs (accepted, SPEC §4.7):
 `RiskEngine.check()` rejects an entry with one of these reasons. Each reason in the table
 below is a gather-time rejection: a persisted risk decision, no pause is set and no order row is
 written (the pre-submit case after the table is different). Exits are never affected. With
-`AlpacaBroker` `run core` calls no `check()` until WP 1.6d-2 (admission is disabled), so there these
-describe what the engine will do.
+`AlpacaBroker` `check()` runs only for entries `broker.orders` admits (operator entries under
+`"operator"`, scanner candidates too under `"on"`).
 
 | Reason | Meaning | Clears when |
 |---|---|---|
+| `request stale` | An operator entry's request expired (30 s after `accept entry` wrote it) before `check()` started. | Nothing to clear: run `accept entry` again. |
 | `daily-loss baseline unavailable` | No equity snapshot in [trading-day start - 120 s, trading-day start] (2 x the 60 s snapshot interval). | The next trading day that has such a snapshot. Nothing to fix. |
 | `equity snapshot overdue` | The snapshot loop has not committed a snapshot yet in this process, or the last one is older than 120 s. | A snapshot loop commit (within 60 s once the loop is healthy). |
 | `cash reconciliation failed` | The ledger cash check has not completed since startup, or its guard, snapshot or check stage raised. | A completed cash check with result baseline, ok or discrepancy (not `skipped`). After a `CommitUncertain` error it holds until the core is restarted. A completed check can also be `skipped`: the ledger skips the comparison when any order row has `settled_at` NULL (at either guard read) or the order/fill generation (`max(orders.id)`, fill watermark) moved between the reads. A skipped check neither sets nor clears the fault and logs no `ledger.cash_check_failed`, so after a restart one stuck unsettled row keeps entries rejected, and keeps admission closed (see "Startup and admission"). Find it with `SELECT id, symbol, side, status FROM orders WHERE settled_at IS NULL;` and settle it (see below). |
@@ -205,8 +377,8 @@ describe what the engine will do.
 | `notional <N> above broker maximum <M>` | `qty × entry limit` exceeds the broker's per-order maximum (Alpaca $200,000). The entry rejects; it is never shrunk to fit. | Nothing per entry; at PoC size it should not occur. If it does, check the sizing caps in the profile. |
 | `held position <SYM> has no current price (<age fault>)` | A non-dust holding's last trade fails the last-trade age rule at the decision (the cause in brackets). Without brackets: the feed has no last trade for it or the symbol is stale. Its value is unknown, so exposure cannot be checked; cost basis is not used. Unpriced dust is ignored. | A fresh traded bar on the held symbol. A quiet held symbol keeps blocking further entries meanwhile; exits are unaffected. A holding of a symbol outside the profile universe (e.g. bought by hand) is never priced and blocks every entry until it is sold (flatten sells it as an external sale). |
 
-Pre-submit re-check: a fault, an overdue snapshot, `trading day changed` or a price-age fault
-that appears after the gather but before the broker call marks the order row `not_submitted` (log
+Pre-submit re-check: a fault, an overdue snapshot, `trading day changed`, an operator request's
+expiry (`request stale`) or a price-age fault that appears after the gather but before the broker call marks the order row `not_submitted` (log
 `risk.entry_not_submitted` with `reasons`); nothing is sent. The age faults are the quote and
 last-trade reasons of the table, for the snapshot the order was sized from, aged by the time
 since that snapshot was built (WP 1.6c-2, D25); a fresher quote in the feed at submit time does
@@ -241,6 +413,10 @@ the real fills by a few cents, so one `CashDiscrepancy` right after the row sett
 
 ### Log lines to act on
 
+- Described in their own sections: `core.orders` (startup, the `broker.orders`
+  value) in "Order writes (`broker.orders`)"; `operator.*` in "Operator entries (`accept
+  entry`)"; `alpaca.request_rate` in "Alpaca request log"; `risk.decision_superseded` (info, no
+  action) in "What the resolver does".
 - `ledger.anomaly_unrecorded` (error): the pause/event commit of a ledger anomaly raised; the
   error is re-raised and the anomaly may not be recorded. Check `control_state.paused` and the
   `LedgerAnomaly` events; set the pause by hand if it is missing, then investigate the anomaly.
@@ -297,9 +473,11 @@ the real fills by a few cents, so one `CashDiscrepancy` right after the row sett
   events (the drain hit the deadline or a failing write). They are lost, as on a restart: the
   bars are in history and the journal; only their events were never published. Nothing to do
   unless it is frequent (then the journal is slow at shutdown).
-- `feed.bar_write_failed` (warning: `symbol`, `ts`, `error`): a 1m bar could not be written to
-  the journal. It stays in memory and is retried by the next finalise tick; its `BarClosed` is
-  published once the write succeeds. `feed.bar_unpersisted` (error: `symbol`, `ts`): the
+- `feed.bar_write_failed` (warning: `symbol`, `ts`, `error`; `late=True` for a late bar): a 1m
+  bar could not be written to the journal. It stays in memory and is retried by the next
+  finalise tick; its `BarClosed` is published once the write succeeds. A late bar (one for an
+  already finalised window) is not retried: it is dropped, a traded version does not count as
+  the last trade, and the next REST refresh or restart backfill fills the minute. `feed.bar_unpersisted` (error: `symbol`, `ts`): the
   minute's window closed with the write still failing. The bar is in history (signals use it)
   and announced, but its DB row is missing or stale; the next restart's backfill rewrites it within the backfill window.
   Check the journal database if either repeats.
@@ -418,7 +596,7 @@ clears the request, publishes `FlattenCompleted` and logs `positions.flat`.
 `flatten --cancel` clears a pending request and records `flatten_result = {request_ts, flat:
 false, cancelled: true}` (exit 0; `no flatten request pending` if there was none). It does not
 lift the pause and does not un-latch triggers already set. Cancel a request that cannot finish
-(for example with Alpaca before WP 1.6d-2): otherwise it latches `flatten` on every new position
+(for example with Alpaca under `broker.orders: "off"`): otherwise it latches `flatten` on every new position
 after a resume.
 
 **Dust that adds up to a holding.** Every closed position writes its sub-`min_qty` remainder off
@@ -458,7 +636,7 @@ settle. A journal without a `journal_id` row (hand-deleted) fails entries closed
 
 ### What the resolver does
 
-The ledger's 2 s sync pass (`RiskEngine.sync_orders`) resolves two kinds of unsettled row
+The ledger's sync pass (`RiskEngine.sync_orders`, every 2 s; 3 s during a flatten or kill-flatten) resolves two kinds of unsettled row
 (`check()` runs its own order read before an entry, without the resolver):
 - (a) `pending`/`unknown` with no broker id and no submit call in flight;
 - (b) a row with a broker id whose `get_order` raised `OrderNotFound` or `UnknownOrderStatus` (the
@@ -479,7 +657,8 @@ Past it, or at once on a mismatch, the row becomes an incident: `risk.order_inci
 an `OrderIncident` event, and a reminder `risk.order_incident_open` every 60 s while it is
 unsettled. A (b) clock start or incident is dropped, with `risk.decision_superseded` (info,
 `order_row`, `decision`), when a full read of the row (status and fills) completed after the
-read it was decided from started; the row stays in resolution and the next pass decides again.
+read it was decided from started (checked when the pass decides and again under the bus lock
+right before the write); the row stays in resolution and the next pass decides again.
 No action is needed. A read that completes after the write does not undo it. While a (b) row is within its bound, entries fail closed on all symbols; afterwards
 the incident itself blocks only its own symbol, like an (a) incident. That holds only while the
 core keeps running: after a restart (and every repair needs one, the core must be stopped) the
@@ -670,7 +849,7 @@ lines to act on"). Once `submitted_at` is 80 s past, the sync loop's resolver pa
 fills_missing`), an `OrderIncident` event and the `risk.order_incident_open` reminder every 60 s.
 The bound counts from `submitted_at` in the journal, so a restart neither delays nor resets it;
 when the first read that sees the order final is already past it (a restart after downtime), the
-incident is written one pass (2 s) later. A read that fails is never a shortfall: that is
+incident is written one pass (2 s, or 3 s during a flatten or kill-flatten) later. A read that fails is never a shortfall: that is
 `risk.order_sync_failed`.
 
 A shortfall row behind an earlier row on its symbol that holds back its bookings (an open
@@ -876,6 +1055,21 @@ Once the clients begin closing (teardown), a connection that finishes its connec
 closed unused and the call fails as not sent (`RequestNotSent`), so no request goes out after
 the close.
 
+**Request rate.** Each client (`api` `trading` or `data`) logs one `alpaca.request_rate` (info)
+per UTC minute that had at least one attempt: `api`, `minute` (ISO UTC start), `requests`
+(attempts that left the process: answered, failed or cancelled in flight), `by_template` (the
+same per path template, e.g. `{"/orders/{id}": 87}`), `cancelled`, `not_sent` (attempts the
+transport proved unsent; not in `requests`), `outstanding` (still in flight when the line was
+written), and `limit`, `remaining`, `reset`: the minute's last seen `X-RateLimit-Limit`,
+`X-RateLimit-Remaining` and `X-RateLimit-Reset` headers (`docs/alpaca-notes.md`), as strings of
+digits, or null when absent or not digits. An attempt counts in the minute it started. The line
+is written by the first request after the minute is over (and none of its attempts is still in
+flight), or at shutdown, not at the wall-clock boundary: a quiet client logs a minute late. A
+minute whose attempts were all not sent logs `requests=0` with `not_sent=N`. Alpaca allows 200
+requests per minute on the trading API; the core's design target is at most 160 (PLAN §4). A
+`remaining` near 0 means calls are about to be answered 429 (a submit then stays `unknown` and
+goes to the resolver).
+
 **DNS outage on the trading side.** Trading lookups run on their own threads, 2 for reads and 4
 for writes (orders), each lookup cut after the 3 s connect timeout. A lookup that hangs in the
 OS resolver keeps its thread, and its slot, until the OS gives up (often tens of seconds). Once
@@ -1007,8 +1201,8 @@ cause's text. It needs no repair: nothing reached Alpaca. Any other failure, and
 times out inside the engine's I/O budget, may have been written: the row becomes `unknown` and goes
 to the resolver as before. A cancelled caller is not mapped to either; the cancellation propagates.
 
-With `AlpacaBroker` no order is ever placed before 1.6d-2 (`can_place_orders()` is false and
-admission is disabled), so none of this arises in production yet.
+With `AlpacaBroker` under `broker.orders: "off"` no order is sent (`can_place_orders()` is false
+and admission is disabled), so none of this arises there.
 
 ## Accounting for an external sale
 

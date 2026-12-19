@@ -215,8 +215,9 @@ verification on, no cookies kept.
 order-sync loop and the Position Manager call `asset_rules` per symbol, so uncached, three
 unsettled orders on three symbols already use about 180 of the 200. `AlpacaBroker` caches
 `asset_rules` per symbol for 5 minutes (`ASSET_RULES_TTL_S`); `min_order_size` (`min_qty`) is about $1
-and likely moves with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. 1.6d-2 has to measure the real
-request rate before enabling writes (PLAN §4).
+and likely moves with price, and for buys the $10 minimum dominates, so a 5-minute cache is acceptable. Both clients log the
+real rate per minute (`alpaca.request_rate`, `docs/runbook.md`, with the rate-limit headers
+below); the 1.6d-2 paper acceptance measures it before `broker.orders: on` (PLAN §4).
 
 **Response values.** Decimals must be plain decimal strings (`-?digits(.digits)?`, the form every
 recorded response uses; whitespace, `_`, a `+`, an exponent, NaN or Infinity fail the read) and in
@@ -425,8 +426,39 @@ client (`AlpacaDataHttp` in `broker/alpaca_http.py`); `alpaca-py` is used for th
   `{"bars": {}, "next_page_token": null}`. A per-symbol `null` was never observed (we reject it).
 - **Every response carries `X-Request-ID` and `X-RateLimit-Limit: 200`.** Whether the data
   API's 200/min is a budget separate from the trading API's is **not verified**. It must be
-  answered (paper evidence or Alpaca's docs) before 1.6d-2 turns writes on, because a shared budget
+  answered (paper evidence or Alpaca's docs) before `broker.orders: on`, because a shared budget
   would let a failing data API push `POST /orders` into 429 (PLAN §4).
+
+## Rate-limit headers (verified in the docs 2026-12-19)
+
+- Names: `X-RateLimit-Limit` (requests per minute), `X-RateLimit-Remaining`,
+  `X-RateLimit-Reset` (UNIX epoch of the reset). Sources: the market-data OpenAPI reference
+  (https://docs.alpaca.markets/us/reference/stockbars, response headers `ratelimit_limit`,
+  `ratelimit_remaining`, `ratelimit_reset`) and the Broker API rate-limit page
+  (https://docs.alpaca.markets/us/docs/broker-api-rate-limits, "returned on every response").
+  The trading API reference documents no rate-limit headers.
+- Observed: the market-data probe above (2026-12-06) recorded `X-RateLimit-Limit: 200` on data
+  responses. Whether the trading API sends all three is checked in the paper acceptance run.
+- `AlpacaHttp` (`RATE_LIMIT_HEADERS`) reads these names on both clients and logs the minute's last
+  values in `alpaca.request_rate`; a value that is absent or not digits is logged as null.
+
+## Paper acceptance (WP 1.6d-2)
+
+Observations from the owner-run acceptance (`docs/runbook.md`, "Paper acceptance (1.6d-2)"),
+recorded as bounded observations (date, sample, symbol). Pending until the run:
+
+- Required items 1-9 (admission under `operator`; filled operator entries on BTC, ETH and SOL; a
+  `check()` rejection; a gate drop and an expired request; flatten; a Position Manager exit; kill;
+  restart with a position; resolver bounds): pending.
+- Request rate per window (pending flatten with positions; startup holdings retries; an admitted
+  operator entry), per template, against the 1.6d-1 model: pending.
+- Shared rate budget (trading `X-RateLimit-Remaining` against counted trading requests while
+  the data API is active): pending.
+- Trading-API rate-limit headers present (all three names above): pending.
+- Submit answered 401 or 429, with the resolver's outcome: pending (recorded if one occurs).
+- Best-effort items (partial fill then cancel, multi-fill buy, close-at-0 residue, cash-cap
+  sizing, `qty_available` under a resting sell, delayed visibility, an order final more than 80 s
+  after `submitted_at`, a partly booked `fills_missing` buy before an exit): pending.
 
 ## Not verified yet
 

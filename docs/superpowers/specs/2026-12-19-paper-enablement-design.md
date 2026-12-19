@@ -294,9 +294,8 @@ The row stays in resolution; the next pass decides it again from fresh evidence.
   (fail closed), and the next pass decides it again.
 - The check runs where the decision is made (`_decide`) and again where it becomes final,
   under the bus lock: for an incident inside its `build` (it publishes an event, as today); for
-  a clock start, which publishes no event and is a direct SQL update today
-  (`Ledger._resolve`; a test requires no event, and the bus rolls back a unit whose build
-  returns no event), through a new eventless bus operation that runs a write and commits it
+  a clock start, which publishes no event (`Ledger._resolve`; a test requires no event, and the
+  bus rolls back a unit whose build returns no event), through a new eventless bus operation that runs a write and commits it
   under the bus lock (**builder call** its name and shape; it gets a read-back verify or the
   bus's `CommitUncertain` handling like other units). A full read registered at any time before
   that point drops the decision (the PLAN's "ledger apply before the check's `clear_clock`" case). The resolution carries
@@ -323,11 +322,11 @@ The row stays in resolution; the next pass decides it again from fresh evidence.
 ### 7.1 Request counters
 
 - `AlpacaHttp` (trading) and the data client count every HTTP request attempt (sent or failed
-  after the first byte, not `RequestNotSent`) per UTC minute, per path template. At each minute
-  boundary they log `alpaca.request_rate` (`api="trading"|"data"`, `minute`, `requests`,
+  after the first byte, not `RequestNotSent`) per UTC minute, per path template. Once a minute is
+  over (written by the next request, or at shutdown) they log `alpaca.request_rate` (`api="trading"|"data"`, `minute`, `requests`,
   `by_template`), and the last seen rate-limit headers (limit, remaining, reset; Alpaca's
   header names verified against current docs at implementation, never hard-coded from memory).
-  No log for a minute with no request.
+  No log for a minute with no attempt; a minute whose attempts were all not sent logs `requests=0`.
 - The counter is a plain in-process tally: no lock, no I/O on the request path.
 
 ### 7.2 Shared rate budget (D24 (4))

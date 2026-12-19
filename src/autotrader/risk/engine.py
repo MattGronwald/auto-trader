@@ -97,9 +97,9 @@ then fails; a malformed status read does not (no status decoded).
 Unreadable order (WP 1.6d-1 spec 4.1): a `MalformedResponse` from a linked row's `get_order` or
 `order_fills` (the broker answered about this order and the answer cannot be used) makes it a
 type (b) candidate. The evidence belongs to the sync pass whose read raised it (`_Read.malformed`,
-like `not_found`), never to shared state: a concurrent `check()` read cannot turn the pass's
-decision into another reason (Codex r1 on PR #59; a full one drops it, below), and a pass whose
-read was `OrderNotFound` or `UnknownOrderStatus` has no malformed evidence. At the bound,
+like `not_found`), never to shared state: a concurrent `check()` read cannot remove it (Codex
+r1 on PR #59; a full read drops the decision, below), and a pass whose read was `OrderNotFound`
+or `UnknownOrderStatus` has no malformed evidence. At the bound,
 after `unknown_status`, a row whose direct read this pass was malformed becomes the incident
 `unreadable_order` (type (b) clock guard in the ledger; the row may still be `new`).
 A malformed client-id lookup is `lookup_failed`, never `unreadable_order`, and an asset rules
@@ -126,7 +126,10 @@ lock, inside the incident's build and the clock start's write (`read_seq` on the
 dropped decision logs `risk.decision_superseded` (`order_row`, `decision`), only when something
 was decided: the row stays in `failed` and the next pass decides it again. A read that completes
 after that build started supersedes nothing: the incident or clock start stands (fail closed).
-Type (a) rows are never read, so never superseded.
+Type (a) rows are never read, so never superseded. Not covered: a concurrent read that decodes
+the status and then fails on its fills clears `_status_unknown` (by design, above) without
+superseding anything, so a pass whose `unknown_status` came only from that shared evidence of an
+earlier pass can decide the lookup outcome or `unreadable_order` instead.
 
 Every read failure in the read step and the re-read logs `risk.order_sync_failed`
 (`_log_sync_failure`): with its traceback the first time a row fails with an exception type,
@@ -273,8 +276,8 @@ class _Read:
     # a provable client id is `no_ownership_proof` at once, whatever `_status_unknown` holds.
     not_found: set[int] = field(default_factory=set)
     # Rows whose direct read (`get_order` or `order_fills`) raised `MalformedResponse` in this
-    # pass (spec 4.1): at the bound `unreadable_order`. Per pass, so a concurrent `check()` that
-    # reads the row cleanly cannot change this pass's decision (Codex r1 on PR #59).
+    # pass (spec 4.1): at the bound `unreadable_order`. Per pass, so a concurrent `check()` read
+    # cannot remove this evidence (Codex r1 on PR #59); a full one supersedes the decision.
     malformed: set[int] = field(default_factory=set)
     # Rows whose direct read raised `UnknownOrderStatus` in this pass (spec 3.4, 4.2): the
     # pass's own evidence, also when a concurrent `check()` that reads the row cleanly drops it
