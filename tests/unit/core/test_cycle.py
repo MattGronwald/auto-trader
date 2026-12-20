@@ -1427,6 +1427,34 @@ async def test_operator_request_expired_after_gate_await(
     assert await all_cycles(sessions) == []
 
 
+async def test_operator_request_expired_after_gate_await_never_reaches_the_insert_unit(
+    sessions: async_sessionmaker[AsyncSession],
+    bus: EventBus,
+    strategy_id: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the re-check right after the gate await stops the request before the bus."""
+    clock = Clock()
+    request = entry_request()
+
+    def step() -> None:
+        clock.now = request.expires_at + timedelta(microseconds=1)
+
+    runner = await make_runner(
+        sessions, bus, SteppingGate(step), FakeRisk(), strategy_id, clock=clock, orders="operator"
+    )
+    published: list[Any] = []
+    real_publish = runner._bus.publish_tx
+
+    async def spy(*a: Any, **kw: Any) -> Any:
+        published.append(a)
+        return await real_publish(*a, **kw)
+
+    monkeypatch.setattr(runner._bus, "publish_tx", spy)
+    assert await runner.on_operator(request) == Dropped("request stale")
+    assert published == []
+
+
 async def test_operator_request_expired_inside_build(
     sessions: async_sessionmaker[AsyncSession],
     bus: EventBus,

@@ -912,6 +912,23 @@ def test_accept_refused_with_orders_off_exits_2(tmp_path: Path) -> None:
     assert _entry_state(config) == (None, None)
 
 
+def test_accept_refused_outside_paper_mode_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`mode: live` with orders off is a config load_config accepts; the mode check comes first."""
+    config = _entry_config(tmp_path, orders="off")
+    config.write_text(config.read_text().replace("mode: paper", "mode: live", 1))
+    monkeypatch.chdir(tmp_path)  # no .env
+    monkeypatch.setenv("ALLOW_LIVE", "1")
+    monkeypatch.setenv("ALPACA_PAPER", "false")
+
+    result = runner.invoke(app, [*ENTRY, "-c", str(config)])
+
+    assert result.exit_code == 2
+    assert "mode is live" in result.output
+    assert "broker.orders is off" not in result.output
+
+
 def test_accept_wait_below_minimum_refused_exits_2(tmp_path: Path) -> None:
     config = _entry_config(tmp_path)
 

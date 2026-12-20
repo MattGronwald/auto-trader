@@ -700,6 +700,47 @@ async def test_result_write_is_compare_and_set(
     assert await result(sessions) == other
 
 
+async def test_result_write_keeps_a_final_answer_of_the_same_request(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    clocks = Clocks()
+    final: dict[str, Any] = {}
+
+    async def answered_elsewhere(request: EntryRequest) -> EntryAnswer:
+        final.update(answer(request, "admitted", cycle_id=7))
+        await put(sessions, ENTRY_RESULT_KEY, final)  # same request id, no longer `taken`
+        return Dropped("paused")
+
+    core = await started(sessions, FakeAdmitter(sessions, answered_elsewhere), clocks)
+    await ask(sessions, clocks)
+    await core.step()
+    assert await result(sessions) == final
+
+
+async def test_take_rechecks_a_taken_result_inside_the_lock(
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clocks = Clocks()
+    admitter = FakeAdmitter(sessions)
+    core = await started(sessions, admitter, clocks)
+    req = await ask(sessions, clocks)
+    other = {"request_id": "b" * 32, "request_ts": TS.isoformat(), "outcome": "taken"}
+    calls = 0
+
+    async def becomes_taken(session: AsyncSession) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:  # the take's lock: the unlocked read above saw no `taken`
+            await put(sessions, ENTRY_RESULT_KEY, other)
+        await _real_lock(session)
+
+    monkeypatch.setattr(operator, "lock_entry_state", becomes_taken)
+    await core.step()
+    assert admitter.calls == []
+    assert await result(sessions) == other
+    assert await pending(sessions) == req.as_json()  # not consumed
+
+
 async def test_idle_poll_opens_no_write_transaction(
     sessions: async_sessionmaker[AsyncSession], fault: LockFault
 ) -> None:
