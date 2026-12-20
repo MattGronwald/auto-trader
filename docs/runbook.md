@@ -132,10 +132,12 @@ A request written while no core runs, or for an earlier core process, expires at
 | Expired at the take | `expired: <reason>` (`request stale`, `request ahead of the core's clock`, `not for this core`) | 1 |
 | No answer in time, request still pending | `no answer after 60 s: request cleared` (the CLI removed it) | 1 |
 | No answer in time, the core had taken it | `no answer after 60 s: request taken, no result` | 1 |
-| Admitted, order row live | `cycle <id>: SUBMITTED` or `FILLED`, then `order row <id>: <status>` | 0 |
+| Admitted, order row live: cycle `SUBMITTED` or `FILLED` and an order row whose status is not `rejected` / `not_submitted` (so `unknown` and `canceled` count too) | `cycle <id>: SUBMITTED` or `FILLED`, then `order row <id>: <status>` | 0 |
 | Admitted, any other end (`REJECTED`, `EXPIRED`, `ERROR`, or an order row `rejected` / `not_submitted`) | `cycle <id>: <state> (<reason>)`, then `no order row` or `order row <id>: <status>` | 1 |
 | Admitted, still in `RISK_CHECK` at the deadline | the cycle and order lines, then `still in progress after 60 s: an order may be live` | 1 |
 | Journal or other error | `accept entry failed (...)` on stderr. A request already written stays pending after this error or a Ctrl-C and can still run until 30 s after the write (it expires otherwise) | 1 |
+
+Exit 0 means an order was submitted, not that it filled. Read the printed order-row status: for the acceptance checks `filled` is what counts, and `unknown` goes to the resolver.
 
 `dropped` reasons: `broker.orders is off` (the core runs with `"off"`), the closed-admission
 reasons (`startup reconciliation pending`, `admission disabled: ...`, `admission suspended: commit
