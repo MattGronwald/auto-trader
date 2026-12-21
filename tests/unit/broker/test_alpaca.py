@@ -66,8 +66,10 @@ def settings(**kw: Any) -> Settings:
     return Settings(_env_file=None, alpaca_api_key_id=KEY, alpaca_api_secret_key=SECRET, **kw)
 
 
-async def connect(router: Router, **kw: Any) -> AlpacaBroker:
-    return await AlpacaBroker.connect(settings(**kw), transport=router.transport)
+async def connect(router: Router, *, orders_enabled: bool = False, **kw: Any) -> AlpacaBroker:
+    return await AlpacaBroker.connect(
+        settings(**kw), orders_enabled=orders_enabled, transport=router.transport
+    )
 
 
 def account_router(account: dict[str, Any] | None = None) -> Router:
@@ -372,9 +374,15 @@ async def test_mode_follows_the_base_url() -> None:  # spec 2026-12-09 5.2
         await http.aclose()
 
 
-async def test_connect_never_enables_writes() -> None:
+async def test_connect_keeps_orders_off_by_default() -> None:
     b = await connect(account_router())
     assert b.can_place_orders() is False
+    await b.aclose()
+
+
+async def test_connect_enables_orders_on_paper_when_asked() -> None:
+    b = await connect(account_router(), orders_enabled=True)
+    assert b.can_place_orders() is True
     await b.aclose()
 
 

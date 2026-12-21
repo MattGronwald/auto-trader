@@ -52,6 +52,7 @@ from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
 from autotrader.risk.checks import check_entry
 from autotrader.risk.engine import Accounting, Gate, OrderResult, RiskEngine
+from autotrader.risk.reads import ReadSequence
 from autotrader.risk.types import (
     CancelResult,
     EntryIntent,
@@ -215,8 +216,10 @@ def make_engine_(
     healthy: bool = True,
     order_visibility_allowance_s: float = 60.0,
     order_resolution_timeout_s: float = 80.0,
+    reads: ReadSequence | None = None,
 ) -> RiskEngine:
     clock = clock or Clock(NOW)
+    reads = reads or ReadSequence()  # shared with the default ledger, as in `run core`
     view = view or FakeView()
     if view.clock is None:  # unpinned feed timestamps follow the engine clock (fresh)
         view.clock = clock
@@ -228,13 +231,14 @@ def make_engine_(
         gate=gate,
         market=view,
         sessions=sessions,
-        ledger=ledger or Ledger(EventBus(sessions), sessions, clock=clock),
+        ledger=ledger or Ledger(EventBus(sessions), sessions, clock=clock, reads=reads),
         trading_day_tz=tz,
         clock=clock,
         io_timeout_s=io_timeout_s,
         monotonic=time.monotonic if monotonic is None else monotonic,
         order_visibility_allowance_s=order_visibility_allowance_s,
         order_resolution_timeout_s=order_resolution_timeout_s,
+        reads=reads,
     )
     if healthy:  # a fresh loop snapshot and a reconciled cash step (spec 2026-11-09 4, 5.2)
         engine.last_snapshot_at = (time.monotonic if monotonic is None else monotonic)()
@@ -3050,3 +3054,102 @@ async def test_last_trade_ages_past_the_bound_before_submit(
     await _assert_aged_not_submitted(
         result, broker, logs, sessions, "last trade 121.0 s old > 120 s"
     )
+
+
+# --- not_after: a stale operator request is refused (WP 1.6d-2 spec 5.2 item 3) ----------
+
+
+class HookGate:
+    """Allows every status() call; runs `hook` inside the second one (the pre-submit call)."""
+
+    def __init__(self, hook: Callable[[], None]) -> None:
+        self.hook = hook
+        self.calls = 0
+
+    async def status(self, now: datetime | None = None) -> ControlStatus:
+        self.calls += 1
+        if self.calls == 2:
+            self.hook()
+        return ControlStatus(killed=False, reasons=())
+
+
+async def test_check_rejects_request_stale_on_entry_without_order_row(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    result = await make_engine_(sim, sessions, gate).check(
+        intent(cycle_id, not_after=NOW - timedelta(seconds=1))
+    )
+    assert not result.decision.approved and result.decision.reasons == ("request stale",)
+    assert result.status is None
+    (dec,) = await decisions(sessions)
+    assert not dec.approved
+    assert await orders(sessions) == []
+    assert sim._orders == {}  # broker.submit_order never called
+
+
+async def test_check_not_after_passing_at_entry_late_at_recheck_is_not_submitted(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    clock = Clock(NOW)
+    gate = HookGate(lambda: setattr(clock, "now", NOW + timedelta(seconds=31)))
+    engine = make_engine_(sim, sessions, gate, clock=clock)
+    with capture_logs() as logs:
+        result = await engine.check(intent(cycle_id, not_after=NOW + timedelta(seconds=30)))
+    assert result.decision.approved and result.status == "not_submitted"
+    (row,) = await orders(sessions)
+    assert (row.status, row.broker_order_id) == ("not_submitted", None)
+    (line,) = [e for e in logs if e["event"] == "risk.entry_not_submitted"]
+    assert "request stale" in line["reasons"]
+    assert sim._orders == {}
+
+
+@pytest.mark.parametrize("which", ["wall", "mono"])
+async def test_check_rejects_when_either_deadline_passed(
+    sim: SimBroker,
+    sessions: async_sessionmaker[AsyncSession],
+    gate: ControlGate,
+    cycle_id: int,
+    which: str,
+) -> None:
+    mono = Mono()
+    mono.t = 100.0
+    engine = make_engine_(sim, sessions, gate, monotonic=mono)
+    past_wall, past_mono = NOW - timedelta(seconds=1), 99.0
+    future_wall, future_mono = NOW + timedelta(seconds=30), 130.0
+    result = await engine.check(
+        intent(
+            cycle_id,
+            not_after=past_wall if which == "wall" else future_wall,
+            not_after_mono=past_mono if which == "mono" else future_mono,
+        )
+    )
+    assert result.decision.reasons == ("request stale",)
+    assert await orders(sessions) == []
+
+
+async def test_wall_clock_step_back_does_not_extend_expiry(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], cycle_id: int
+) -> None:
+    clock, mono = Clock(NOW), Mono()
+    mono.t = 100.0
+
+    def step() -> None:
+        clock.now = NOW - timedelta(seconds=20)  # the wall clock steps back ...
+        mono.t = 131.0  # ... while 31 s really passed
+
+    engine = make_engine_(sim, sessions, HookGate(step), clock=clock, monotonic=mono)
+    result = await engine.check(
+        intent(cycle_id, not_after=NOW + timedelta(seconds=30), not_after_mono=mono.t + 30.0)
+    )
+    assert result.decision.approved and result.status == "not_submitted"
+    (row,) = await orders(sessions)
+    assert (row.status, row.broker_order_id) == ("not_submitted", None)
+    assert sim._orders == {}
+
+
+async def test_scanner_intent_without_not_after_unchanged(
+    sim: SimBroker, sessions: async_sessionmaker[AsyncSession], gate: ControlGate, cycle_id: int
+) -> None:
+    result = await make_engine_(sim, sessions, gate).check(intent(cycle_id))
+    assert result.decision.approved and result.status == "new"
+    assert len(sim._orders) == 1

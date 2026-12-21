@@ -94,6 +94,7 @@ async def restart(h: Harness) -> Restarted:
         bus=h.bus,
         sessions=h.sessions,
         clock=h.clock,
+        orders="on",
     )
     await runner.recover()
     readiness = AdmissionReadiness(

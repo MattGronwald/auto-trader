@@ -307,6 +307,7 @@ class Hypothesis(Base):
 
 class ControlState(Base):
     """Keys: paused, paused_until, kill, mode, cash_check, flatten_requested, flatten_result,
+    entry_requested, entry_result, core_instance (core/operator.py),
     journal_id (8 hex chars, written once by migration 0007, part of every client order id)."""
 
     __tablename__ = "control_state"

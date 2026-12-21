@@ -73,16 +73,18 @@ from the status's `avg_fill_price`. Its failing status read still fails it.
 
 Unknown status (spec 3.4): a status read or lookup that meets an unmapped broker status
 (`UnknownOrderStatus`) means the order exists in a state we cannot book. A row whose direct read
-or client-id lookup raised it is remembered in memory (`_status_unknown`) until a direct read of
+or client-id lookup raised it is remembered in memory (`_status_unknown`), unless that pass is
+superseded (below), until a direct read of
 it succeeds, a lookup links it (type (a)), or it leaves resolution (neither a candidate nor a
 failed read); while remembered, every inconclusive outcome at the bound (`lookup_failed`,
 `not_found`, `lookup_inconsistent`, not looked up) becomes the incident `unknown_status`, which
 `repair link` accepts only once the broker order is final. Only `no_ownership_proof` and
 `client_id_mismatch` (both returned before this check) still win. A sync pass whose own direct
 read met the unmapped status also keeps that fact per pass (`_Read.unknown`), so a concurrent
-`check()` that reads the row cleanly and drops it from `_status_unknown` before `_decide` runs
-cannot turn the pass's decision into `no_ownership_proof` or the lookup outcome (Codex r2 on PR
-#59). A type (b) row without a provable client id whose direct read this pass met an unmapped
+`check()` whose read decodes the status and drops the row from `_status_unknown` before
+`_decide` runs cannot turn the pass's decision into `no_ownership_proof` (Codex r2 on PR #59);
+when that read was full, the pass's decision is dropped anyway (superseded, below). A type (b)
+row without a provable client id whose direct read this pass met an unmapped
 status or was malformed, or that is in `_status_unknown`, skips the lookup and waits for the
 bound (`unknown_status` / `unreadable_order`) unless this pass's read was `OrderNotFound`, which
 is `no_ownership_proof` at once (WP 1.6d-1 spec 4.2); a type (a) row without one is
@@ -91,14 +93,15 @@ A type (a) row (no broker id, e.g. the submit ack carried the unmapped status) i
 from its first lookup that meets the status, so a later failed lookup cannot downgrade it to
 `lookup_failed` (Fable review I1, 2026-11-23). `repair not-submitted` refuses an `unknown_status`
 row. A direct read whose status decodes clears the marker at once, even if its executions read
-then fails; a malformed status read does not (no status decoded).
+then fails, and a full read clears it again when it is stamped (superseded, below); a malformed
+status read does not (no status decoded).
 
 Unreadable order (WP 1.6d-1 spec 4.1): a `MalformedResponse` from a linked row's `get_order` or
 `order_fills` (the broker answered about this order and the answer cannot be used) makes it a
 type (b) candidate. The evidence belongs to the sync pass whose read raised it (`_Read.malformed`,
-like `not_found`), never to shared state: a concurrent `check()` that reads the row cleanly while
-the pass awaits its lookup cannot change what the pass decides (Codex r1 on PR #59), and a pass
-whose read was `OrderNotFound` or `UnknownOrderStatus` has no malformed evidence. At the bound,
+like `not_found`), never to shared state: a concurrent `check()` read cannot remove it (Codex
+r1 on PR #59; a full read drops the decision, below), and a pass whose read was `OrderNotFound`
+or `UnknownOrderStatus` has no malformed evidence. At the bound,
 after `unknown_status`, a row whose direct read this pass was malformed becomes the incident
 `unreadable_order` (type (b) clock guard in the ledger; the row may still be `new`).
 A malformed client-id lookup is `lookup_failed`, never `unreadable_order`, and an asset rules
@@ -109,6 +112,33 @@ incident until the row settles, and a final status whose fills fall short stays
 row with it; `repair link` and `repair not-submitted` refuse it. Nothing about it is kept in
 memory across passes, so a restart inside the window loses nothing (the persisted clock keeps the
 bound).
+
+Superseded decisions (WP 1.6d-2 spec 6.2): a sync pass's type (b) decision (its clock start or
+incident) is dropped when another read of the row produced a full `OrderUpdate` after the pass's
+own read of the row started. The order is a counter shared with the ledger (`risk/reads.py`), not
+clock time: `_read` takes `ReadSequence.start()` right before each linked row's direct read
+(`_Read.read_start`), and `_read_order` stamps the row (`full_read`) when it returns, so reads
+from `check()`, from the sync loop and from the incident re-read all count. A full read is the
+status and the fills read: the read that today also emits `clear_clock`, except that a
+`fills_override` row whose executions read failed passes its status without fills, which is no
+full read here (the conservative reading of spec 6.2) although it still emits `clear_clock`. A
+read that decoded the status and then failed on its fills proves nothing and supersedes nothing,
+the pass's own included. `_resolve` asks after `_decide`; the ledger asks again under the bus
+lock, inside the incident's build and the clock start's write (`read_seq` on the resolution). A
+dropped decision logs `risk.decision_superseded` (`order_row`, `decision`), only when something
+was decided: the row stays in `failed` and the next pass decides it again. A superseded pass
+also remembers nothing for later passes: neither an unmapped status its direct read or lookup
+met (`_status_unknown`) nor its lookup outcome (`_last_outcome`). What it met after the newer
+read was stamped is not stored (checked when the read raises and after the lookup); what it
+stored before, also while the newer read awaited its rules or fills after decoding the status,
+the stamp clears, as it clears any earlier pass's lookup outcome. So evidence the newer full
+read cleared stays cleared; only `risk.order_status_unknown` still logs what the broker
+answered. A read that completes
+after that build started supersedes nothing: the incident or clock start stands (fail closed).
+Type (a) rows are never read, so never superseded. Not covered: a concurrent read that decodes
+the status and then fails on its fills clears `_status_unknown` (by design, above) without
+superseding anything, so a pass whose `unknown_status` came only from that shared evidence of an
+earlier pass can decide the lookup outcome or `unreadable_order` instead.
 
 Every read failure in the read step and the re-read logs `risk.order_sync_failed`
 (`_log_sync_failure`): with its traceback the first time a row fails with an exception type,
@@ -161,7 +191,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
-from typing import Literal, Protocol, TypeVar
+from typing import Final, Literal, Protocol, TypeVar
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -194,6 +224,7 @@ from autotrader.core.types import Bar, Quote
 from autotrader.journal import repo
 from autotrader.journal.models import Order
 from autotrader.risk.checks import check_entry, check_exit, market_age_faults
+from autotrader.risk.reads import ReadSequence
 from autotrader.risk.resolve import (
     SELF_CLEARING_INCIDENTS,
     IncidentReason,
@@ -236,6 +267,8 @@ FILLS_MISSING_REREAD_S = 30.0
 # (WP 1.6d-1 spec 4.1); a new type is logged at once, with its traceback.
 _SYNC_FAILED_LOG_S = 60.0
 
+IO_TIMEOUT_S: Final = 10.0  # the budget of one locked section (the `io_timeout_s` default)
+
 
 @dataclass
 class _Read:
@@ -252,8 +285,8 @@ class _Read:
     # a provable client id is `no_ownership_proof` at once, whatever `_status_unknown` holds.
     not_found: set[int] = field(default_factory=set)
     # Rows whose direct read (`get_order` or `order_fills`) raised `MalformedResponse` in this
-    # pass (spec 4.1): at the bound `unreadable_order`. Per pass, so a concurrent `check()` that
-    # reads the row cleanly cannot change this pass's decision (Codex r1 on PR #59).
+    # pass (spec 4.1): at the bound `unreadable_order`. Per pass, so a concurrent `check()` read
+    # cannot remove this evidence (Codex r1 on PR #59); a full one supersedes the decision.
     malformed: set[int] = field(default_factory=set)
     # Rows whose direct read raised `UnknownOrderStatus` in this pass (spec 3.4, 4.2): the
     # pass's own evidence, also when a concurrent `check()` that reads the row cleanly drops it
@@ -264,6 +297,9 @@ class _Read:
     # Open self-clearing incident rows (`SELF_CLEARING_INCIDENTS`) due for a re-read: only
     # `sync_orders` reads them, last (plan call 14); `check()` ignores them.
     due_incidents: list[Order] = field(default_factory=list)
+    # The `ReadSequence` value taken right before each linked row's direct read (spec 6.2 of
+    # WP 1.6d-2): a type (b) decision whose row a full read stamped later is dropped.
+    read_start: dict[int, int] = field(default_factory=dict)
 
     def result(self) -> SyncResult:
         return SyncResult(
@@ -349,11 +385,12 @@ class RiskEngine:
         ledger: Accounting,
         trading_day_tz: str = "UTC",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-        io_timeout_s: float = 10.0,
+        io_timeout_s: float = IO_TIMEOUT_S,
         monotonic: Callable[[], float] = time.monotonic,
         snapshot_interval_s: float = 60.0,
         order_visibility_allowance_s: float = 60.0,
         order_resolution_timeout_s: float = 80.0,
+        reads: ReadSequence | None = None,
     ) -> None:
         self._broker = broker
         self._profile = profile
@@ -389,11 +426,13 @@ class RiskEngine:
         self._visibility_allowance = timedelta(seconds=order_visibility_allowance_s)
         self._resolution_timeout = timedelta(seconds=order_resolution_timeout_s)
         # Last lookup outcome per candidate row, for the incident reason when a later pass
-        # cannot look it up (spent budget). Per process: after a restart the reason defaults.
+        # cannot look it up (spent budget); a superseded pass stores none and a full read of
+        # the row drops it. Per process: after a restart the reason defaults.
         self._last_outcome: dict[int, IncidentReason] = {}
-        # Rows whose direct read or client-id lookup raised `UnknownOrderStatus` (Codex P2-3,
-        # r2, r3; Fable I1): kept until a direct read succeeds, a lookup links the row, or it
-        # leaves resolution. Per process, like _last_outcome.
+        # Rows whose direct read or client-id lookup raised `UnknownOrderStatus`, unless a newer
+        # full read superseded that read (spec 6.2 of WP 1.6d-2): kept until a direct read
+        # decodes the status (again when its full read is stamped), a lookup links the row, or
+        # it leaves resolution. Per process, like _last_outcome.
         self._status_unknown: set[int] = set()
         # `risk.order_sync_failed` rate limit (spec 4.1, plan call 8): the exception types
         # already logged per row and the monotonic time of each row's last line; pruned to
@@ -408,6 +447,13 @@ class RiskEngine:
         # that are open self-clearing incidents or carry no incident. Per process: after a
         # restart the first pass reads the row.
         self._fills_missing_read_at: dict[int, float] = {}
+        # Order of type (b) read starts and full reads (WP 1.6d-2 spec 6.2), shared with the
+        # ledger so it can drop a superseded decision under the bus lock.
+        self._reads = reads or ReadSequence()
+
+    @property
+    def reads(self) -> ReadSequence:
+        return self._reads
 
     async def _journal_id(self) -> str | None:
         """The journal's id (client ids embed it), read once and cached when found."""
@@ -452,8 +498,21 @@ class RiskEngine:
     def can_place_orders(self) -> bool:
         return self._broker.can_place_orders()
 
+    def _request_stale(self, intent: EntryIntent) -> bool:
+        """An operator request's deadline has passed on either clock (spec 5.2 item 3).
+        The monotonic deadline is what makes a wall-clock step back harmless: stepping the
+        wall clock back cannot extend a request. Synchronous reads only."""
+        return (intent.not_after is not None and self._clock() > intent.not_after) or (
+            intent.not_after_mono is not None and self._monotonic() > intent.not_after_mono
+        )
+
     async def check(self, intent: EntryIntent) -> OrderResult:
         async with self._entry_lock:
+            if self._request_stale(intent):
+                decision = RiskDecision(approved=False, reasons=("request stale",))
+                await self._persist(intent.cycle_id, "entry", decision, self._clock())
+                log.info("risk.entry_rejected", symbol=intent.symbol, reason="request stale")
+                return OrderResult(decision)
             deadline = self._monotonic() + self._io_timeout
             now = self._clock()
             try:
@@ -517,6 +576,7 @@ class RiskEngine:
                 # synchronous state and clock reads only, so no await separates this from
                 # the submit.
                 late = (
+                    *(("request stale",) if self._request_stale(intent) else ()),
                     *self.health_faults(),
                     *(
                         ("trading day changed",)
@@ -701,6 +761,7 @@ class RiskEngine:
         self._sync_failed_logged_at = {
             k: v for k, v in self._sync_failed_logged_at.items() if k in unsettled
         }
+        self._reads.forget(unsettled)
         self_clearing = {row.id for row in rows if row.incident in SELF_CLEARING_INCIDENTS}
         # Only open self-clearing incident rows and past-bound shortfalls (no incident) are
         # stamped.
@@ -746,6 +807,7 @@ class RiskEngine:
                     ahead.add(sym)
                     read.candidates.append((row, "a"))
                 continue
+            read.read_start[row.id] = self._reads.start()
             try:
                 update = await self._read_order(row, broker_id, min_qty, deadline, track=True)
             except OrderNotFound as e:  # the broker no longer knows the id: type (b)
@@ -756,7 +818,9 @@ class RiskEngine:
                 read.candidates.append((row, "b"))
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
-                self._status_unknown.add(row.id)
+                # a full read that completed meanwhile cleared the evidence: not restored
+                if not self._reads.superseded(row.id, read.read_start[row.id]):
+                    self._status_unknown.add(row.id)
                 read.unknown.add(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
@@ -828,15 +892,10 @@ class RiskEngine:
         for row, kind in read.candidates:
             if kind == "a" and row.id in self._in_flight:  # its submit is still running
                 continue
-            since = now
-            if kind == "b":
-                if row.resolve_since is None:
-                    resolutions.append(
-                        OrderResolution(order_row_id=row.id, action="start_clock", at=since)
-                    )
-                else:
-                    since = row.resolve_since
+            start_clock = kind == "b" and row.resolve_since is None
+            since = now if row.resolve_since is None or kind == "a" else row.resolve_since
             clock = since if kind == "b" else None
+            seq = read.read_start[row.id] if kind == "b" else None
             reason = await self._decide(
                 row,
                 kind,
@@ -848,12 +907,33 @@ class RiskEngine:
                 read.not_found,
                 read.malformed,
                 read.unknown,
+                seq,
             )
+            if seq is not None and self._reads.superseded(row.id, seq):
+                # a newer full read of the row (WP 1.6d-2 spec 6.2): it stays in `failed`
+                if start_clock or reason is not None:
+                    log.info(
+                        "risk.decision_superseded",
+                        order_row=row.id,
+                        decision=reason or "start_clock",
+                    )
+                continue
+            if start_clock:
+                resolutions.append(
+                    OrderResolution(
+                        order_row_id=row.id, action="start_clock", at=since, read_seq=seq
+                    )
+                )
             if reason is None:
                 continue
             resolutions.append(
                 OrderResolution(
-                    order_row_id=row.id, action="incident", at=now, reason=reason, clock=clock
+                    order_row_id=row.id,
+                    action="incident",
+                    at=now,
+                    reason=reason,
+                    clock=clock,
+                    read_seq=seq,
                 )
             )
             incidents[row.id] = reason
@@ -957,6 +1037,7 @@ class RiskEngine:
         not_found: set[int],
         malformed: set[int],
         unknown: set[int],
+        seq: int | None,
     ) -> IncidentReason | None:
         """One candidate: appends a link, or returns the incident reason (None = wait).
         A direct read or a lookup (either kind of row, type (a) included) that met an
@@ -970,7 +1051,8 @@ class RiskEngine:
         `no_ownership_proof` at once, except a type (b) row in `unknown`, `_status_unknown` or
         `malformed` whose direct read this pass was not `OrderNotFound` (`not_found`): it skips
         the lookup and waits for the bound, then is `unknown_status` / `unreadable_order`
-        (spec 4.2)."""
+        (spec 4.2). A type (b) pass superseded by the time its lookup returns (`seq`, spec 6.2
+        of WP 1.6d-2) adds nothing to `_status_unknown` or `_last_outcome`."""
         cid = row.client_order_id
         provable = cid is not None and owns(cid, jid)
         if not provable and not (
@@ -987,8 +1069,7 @@ class RiskEngine:
                 )
             except UnknownOrderStatus as e:  # found, but in a state we do not map
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
-                self._status_unknown.add(row.id)  # remembered like a direct read (Fable I1)
-                outcome = "unknown_status"
+                outcome = "unknown_status"  # remembered like a direct read, below
             except Exception:  # "don't know", never a zero match
                 log.warning("risk.order_lookup_failed", order_row=row.id, exc_info=True)
                 outcome = "lookup_failed"
@@ -1022,7 +1103,12 @@ class RiskEngine:
                     return None
                 else:  # type (b): the broker knows the order but cannot read it (3.7)
                     outcome = "lookup_inconsistent"
-            self._last_outcome[row.id] = outcome
+            # a superseded pass (spec 6.2 of WP 1.6d-2) remembers nothing: its decision is
+            # dropped, and a newer full read may already have cleared the evidence
+            if seq is None or not self._reads.superseded(row.id, seq):
+                if outcome == "unknown_status":
+                    self._status_unknown.add(row.id)
+                self._last_outcome[row.id] = outcome
         start = row.submitted_at if kind == "a" else since
         if now >= start + self._resolution_timeout:
             # only no_ownership_proof and client_id_mismatch (both returned before this check) win
@@ -1073,7 +1159,11 @@ class RiskEngine:
         never lacks them. With `track` (only `_read`), a decoded status clears the row's
         unmapped-status evidence at once, even if the executions read then fails (spec 4.1:
         evidence follows the read stage). An asset rules failure is never `MalformedResponse`
-        here: it says nothing about this order, so it never makes the row a candidate."""
+        here: it says nothing about this order, so it never makes the row a candidate. A read
+        that returns stamps the row as a full read (`ReadSequence.full_read`, WP 1.6d-2 spec
+        6.2), except a `fills_override` status passed on without its fills; with `track` the
+        stamp also clears the unmapped-status evidence again and the row's last lookup outcome
+        (`_last_outcome`), in the same step."""
         status = await self._within(deadline, partial(self._broker.get_order, broker_id))
         if track:
             self._status_unknown.discard(row.id)
@@ -1085,6 +1175,7 @@ class RiskEngine:
                 raise BrokerError(str(e)) from e
             min_qty[symbol] = rules.min_qty
         fills: list[Fill] = []
+        full = True  # status and fills read (WP 1.6d-2 spec 6.2)
         if status.filled_qty > row.filled_qty:
             read = partial(
                 self._broker.order_fills,
@@ -1098,6 +1189,15 @@ class RiskEngine:
                 if not row.fills_override:
                     raise
                 log.warning("risk.override_fills_unread", order_row=row.id, error=type(e).__name__)
+                full = False  # a status without fills is no full read
+        if full:
+            # One synchronous step with the stamp: an older read or lookup that met an unmapped
+            # status while this read awaited its rules or fills saw no stamp yet and remembered
+            # it; the row was readable, so neither that nor an older lookup outcome stands.
+            if track:
+                self._status_unknown.discard(row.id)
+                self._last_outcome.pop(row.id, None)
+            self._reads.full_read(row.id)
         return OrderUpdate(
             order_row_id=row.id,
             status=status.status,

@@ -51,9 +51,10 @@ docs/alpaca-notes.md for sources, raw values and open questions.
   A looked-up order's client id and symbol are withheld when off-pattern (not raised, so a
   strange order under our client id stays a mismatch, not a failed lookup).
 - Order writes (`submit_order`, `cancel_order`) are refused before any I/O unless
-  `orders_enabled`, which `connect()` never sets (enabling is WP 1.6d-2; paper only: the
-  constructor refuses it unless the client's base URL is `PAPER_URL`, and `mode()` follows
-  the same URL).
+  `orders_enabled` (default off; `connect()` takes it, and `run core` sets it from
+  `broker.orders`: on unless `"off"`, spec 2026-12-19 4; the `repair` CLI keeps it off;
+  paper only: the constructor refuses it unless the client's base URL is `PAPER_URL`, and
+  `mode()` follows the same URL).
   Reads of one order work from 1.6a on (`repair link`).
 - `order_fills` (WP 1.6b) reads the order's `FILL` activities by order id: paged, at most
   1,000 fills, every field validated; the fee is our estimate (`estimate_fee`), the activity
@@ -300,6 +301,7 @@ class AlpacaBroker:
         cls,
         settings: Settings,
         *,
+        orders_enabled: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
         close_s: float = BROKER_CLOSE_S,
     ) -> "AlpacaBroker":
@@ -310,7 +312,7 @@ class AlpacaBroker:
         the account check fails or is cancelled, both clients are closed, for at most
         `close_s` (`close_quietly`: a close that hangs or raises is logged as
         `alpaca.close_failed`), before the original error is re-raised.
-        Order writes stay off: nothing here can enable them (spec 3.8).
+        `orders_enabled` (default off) is passed to the broker; a non-paper URL refuses it.
         """
         paper = settings.alpaca_paper
         if not paper and not settings.allow_live:
@@ -345,7 +347,7 @@ class AlpacaBroker:
         except BaseException:
             await close_quietly(http.aclose, timeout_s=close_s, event="alpaca.close_failed")
             raise
-        return cls(http, fees=FEE_TIERS[tier])
+        return cls(http, fees=FEE_TIERS[tier], orders_enabled=orders_enabled)
 
     async def aclose(self) -> None:
         """Close both HTTP clients (the runtime's teardown and `cli_repair` call it)."""
@@ -662,7 +664,9 @@ class AlpacaBroker:
 
     def _writes_enabled(self) -> None:
         if not self._orders_enabled:
-            raise OrderMethodsUnavailable("AlpacaBroker order writes are disabled until WP 1.6d-2")
+            raise OrderMethodsUnavailable(
+                "AlpacaBroker order writes are disabled (broker.orders: off)"
+            )
 
     def _state(self, raw: Any, request_id: str | None) -> tuple[OrderState, Decimal]:
         """The order's state and `filled_qty` from a response body. The status is classified

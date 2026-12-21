@@ -33,6 +33,7 @@ from autotrader.core.types import Bar
 from autotrader.journal import models as m
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
+from autotrader.risk.reads import ReadSequence
 from autotrader.risk.types import OrderResolution, OrderUpdate, SyncResult
 from tests.dbhooks import CommitHook, hooked_sessionmaker
 from tests.sim_helpers import sell_free
@@ -1735,6 +1736,7 @@ async def bare_row(
     broker_order_id: str | None = None,
     incident: str | None = None,
     resolve_since: datetime | None = None,
+    settled_at: datetime | None = None,
     symbol: str = BTC,
     status: str = "pending",
 ) -> int:
@@ -1762,6 +1764,7 @@ async def bare_row(
         o.incident = incident
         o.incident_at = None if incident is None else T0
         o.resolve_since = resolve_since
+        o.settled_at = settled_at
         await s.commit()
         return row.id
 
@@ -1846,6 +1849,92 @@ async def test_incident_writes_once_clears_the_clock_and_logs(
     assert [(e["order_row"], e["symbol"], e["reason"], e["log_level"]) for e in found] == [
         (row, BTC, "not_found", "error")
     ]
+
+
+async def test_start_clock_persists_with_no_event(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    row = await bare_row(sessions)
+    await ledger.apply_resolutions([start_clock(row, T1)])
+    assert (await order_row(sessions, row)).resolve_since == T1
+    assert await event_types(sessions) == []
+
+
+async def test_start_clock_guard_unchanged(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    clocked = await bare_row(sessions, resolve_since=T0)
+    marked = await bare_row(sessions, incident="not_found")
+    settled = await bare_row(sessions, settled_at=T0)
+    await ledger.apply_resolutions(
+        [start_clock(clocked, T1), start_clock(marked, T1), start_clock(settled, T1)]
+    )
+    assert (await order_row(sessions, clocked)).resolve_since == T0
+    assert (await order_row(sessions, marked)).resolve_since is None
+    assert (await order_row(sessions, settled)).resolve_since is None
+    assert await event_types(sessions) == []
+
+
+def read_ledger(
+    bus: EventBus, sessions: async_sessionmaker[AsyncSession]
+) -> tuple[Ledger, ReadSequence]:
+    reads = ReadSequence()
+    return Ledger(bus, sessions, clock=lambda: T0, reads=reads), reads
+
+
+def superseded(logs: list[MutableMapping[str, Any]]) -> list[tuple[int, str]]:
+    return [
+        (e["order_row"], e["decision"]) for e in logs if e["event"] == "risk.decision_superseded"
+    ]
+
+
+async def test_superseded_clock_start_leaves_resolve_since_unset(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    """WP 1.6d-2 spec 6.2: a full read of the row after the decision's read started drops the
+    clock start at the write; a clock start decided after that read persists, eventless."""
+    ledger, reads = read_ledger(bus, sessions)
+    row = await bare_row(sessions)
+    seq = reads.start()
+    reads.full_read(row)
+    with capture_logs() as logs:
+        await ledger.apply_resolutions([start_clock(row, T1).model_copy(update={"read_seq": seq})])
+    assert (await order_row(sessions, row)).resolve_since is None
+    assert superseded(logs) == [(row, "start_clock")]
+    later = reads.start()
+    await ledger.apply_resolutions([start_clock(row, T1).model_copy(update={"read_seq": later})])
+    assert (await order_row(sessions, row)).resolve_since == T1
+    assert await event_types(sessions) == []
+
+
+async def test_superseded_type_b_incident_is_dropped_at_the_build(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    ledger, reads = read_ledger(bus, sessions)
+    row = await bare_row(sessions, resolve_since=T0)
+    other = await bare_row(sessions, resolve_since=T0)
+    seq = reads.start()
+    reads.full_read(row)
+    with capture_logs() as logs:
+        await ledger.apply_resolutions(
+            [
+                incident(r, "unreadable_order", clock=T0).model_copy(update={"read_seq": seq})
+                for r in (row, other)
+            ]
+        )
+    assert superseded(logs) == [(row, "unreadable_order")]
+    dropped = await order_row(sessions, row)
+    assert (dropped.incident, dropped.resolve_since) == (None, T0)
+    assert (await order_row(sessions, other)).incident == "unreadable_order"
+    assert await event_types(sessions) == ["OrderIncident"]
+
+
+async def test_a_ledger_without_reads_never_drops(
+    sessions: async_sessionmaker[AsyncSession], ledger: Ledger
+) -> None:
+    row = await bare_row(sessions)
+    await ledger.apply_resolutions([start_clock(row, T1).model_copy(update={"read_seq": 1})])
+    assert (await order_row(sessions, row)).resolve_since == T1
 
 
 async def test_start_clock_never_moves_an_existing_clock(

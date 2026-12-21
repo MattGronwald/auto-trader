@@ -985,3 +985,19 @@ async def test_latest_backoff_log_names_the_symbol(make: Make) -> None:
 
     (line,) = [x for x in logs if x["event"] == "alpaca.data_backoff"]
     assert (line["call"], line["symbol"], line["remaining_s"]) == ("latest", "BTC/USD", 3.0)
+
+
+async def test_data_client_logs_api_data() -> None:
+    h = AlpacaDataHttp(
+        key_id=KEY,
+        secret_key=SECRET,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={}, headers={"X-RateLimit-Limit": "200"})
+        ),
+        clock=lambda: datetime(2026, 12, 19, 12, 0, 5, tzinfo=UTC),
+    )
+    with capture_logs() as logs:
+        await h.get("/bars", "/bars")
+        await h.aclose()
+    (line,) = [x for x in logs if x["event"] == "alpaca.request_rate"]
+    assert line["api"] == "data" and line["requests"] == 1 and line["limit"] == "200"

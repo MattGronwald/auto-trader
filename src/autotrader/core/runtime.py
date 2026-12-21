@@ -15,7 +15,9 @@ snapshot and a day-start baseline within `2 x snapshot_s`.
 
 WP 1.5c (spec 2026-10-19, 4.7-4.8): `exit()` is called by the Position Manager in the
 supervised `positions.manage` loop (every 1 s), and the `ledger.sync` loop reads every unsettled
-order and books its fills every 2 s through the shared `Ledger`; a hung order read never delays
+order and books its fills every 2 s (every 3 s while a flatten request is pending or a kill
+with `kill.flatten` is active, when each Position Manager step reads the holdings: spec
+2026-12-19 7.3) through the shared `Ledger`; a hung order read never delays
 the Position Manager. With `shutdown.flatten`, teardown runs a bounded `flatten` step after the
 startup and `runner.close` steps: it requests a flatten (keeping a pending CLI request) and waits
 up to half the remaining budget for the still-running loops to reach flat, then teardown
@@ -27,11 +29,20 @@ backfill does not stop the core: it logs `feed.backfill_failed`, leaves the scan
 and disables admission until a restart. `start()` builds the Cycle Runner with admission closed
 and runs `recover()` before the stream starts; a failing `recover()` disables admission and a
 drop-only handler logs every candidate in place of the runner. A broker that cannot place orders
-also disables admission. The supervised `admission.ready` loop opens admission once
-`AdmissionReadiness` (`core/admission.py`) sees a completed cash check, a later Position Manager
-step that evaluated every held position and a passed holdings check. The exits never depend on
-admission, the backfill or `recover()`. Teardown closes the runner first (`runner.close`); a
-cycle it had to abandon makes the exit unclean (`cycle:<id>`).
+also disables admission: with `AlpacaBroker` that is `broker.orders: "off"`, since the CLI
+connects it with `orders_enabled = broker.orders != "off"` (spec 2026-12-19 4, paper only);
+startup logs `core.orders` right after `core.broker_connected`. The runner gets
+`broker.orders`: it admits scanner candidates only under `on`. Operator entries (spec 2026-12-19
+5.2): after `recover()` and before any loop, `OperatorEntries.start()` writes a fresh core
+instance id and settles a stranded `taken`; then the supervised `operator.entries` loop polls
+for a request every `ENTRY_POLL_S` and awaits its admission inline, so a slow admission delays
+only the next poll, never an exit. A failing `start()` logs `operator.disabled` and leaves the
+loop out (no request is taken until a restart); everything else still starts. The supervised
+`admission.ready` loop opens admission once `AdmissionReadiness` (`core/admission.py`) sees a
+completed cash check, a later Position Manager step that evaluated every held position and a
+passed holdings check. The exits never depend on admission, the backfill, `recover()` or the
+operator poll. Teardown closes the runner first (`runner.close`); a cycle it had to abandon makes
+the exit unclean (`cycle:<id>`).
 
 WP 1.5a (spec 2026-10-14):
 - The caller (the CLI) holds the single-writer journal lock (`core/lock.py`) before the
@@ -89,6 +100,7 @@ from autotrader.core.flatten import request_flatten, wait_for_result
 from autotrader.core.kill import ControlGate, ControlStatus
 from autotrader.core.ledger import CashGuard, CashResult, Ledger
 from autotrader.core.lock import JournalLock, canonical_journal
+from autotrader.core.operator import ENTRY_POLL_S, OperatorEntries
 from autotrader.core.position_manager import PositionManager
 from autotrader.core.scanner import CandidateSignal, Scanner
 from autotrader.core.shutdown import EXIT_CLEAN, EXIT_FAILED, ShutdownControl
@@ -96,6 +108,7 @@ from autotrader.core.supervise import Freshness, Loop, Supervisor
 from autotrader.journal import repo
 from autotrader.journal.db import make_engine, make_sessionmaker
 from autotrader.risk.engine import RiskEngine
+from autotrader.risk.reads import ReadSequence
 
 log = structlog.get_logger(__name__)
 
@@ -107,6 +120,7 @@ SUPERVISE_S = 1.0  # stall/freshness checks and stream supervision
 FEED_STALL_S = 30.0
 CONTROL_STALL_S = 10.0
 SYNC_S = 2.0  # order sync: broker reads and ledger bookings
+SYNC_SLOW_S = 3.0  # order sync while the Position Manager reads holdings every step (7.3)
 SYNC_STALL_S = 30.0
 MANAGE_S = 1.0  # Position Manager step
 MANAGE_STALL_S = 30.0
@@ -335,6 +349,7 @@ async def run_core(
     snapshot_s: float = SNAPSHOT_S,
     supervise_s: float = SUPERVISE_S,
     sync_s: float = SYNC_S,
+    sync_slow_s: float = SYNC_SLOW_S,
     manage_s: float = MANAGE_S,
 ) -> int:
     """Run until shutdown is requested. Returns EXIT_CLEAN, or EXIT_FAILED when a teardown
@@ -357,6 +372,7 @@ async def run_core(
             strategy = await repo.register_strategy(session, profile, profile_yaml)
         broker = await _check_broker(connect_broker, settings)
         holder.close = broker.aclose  # no await in between: from here on teardown closes it
+        log.info("core.orders", orders=cfg.broker.orders)
         if broker.mode() != cfg.mode:  # exit() would reject every exit: nothing to protect
             raise RuntimeError(
                 f"broker mode {broker.mode()!r} does not match config mode {cfg.mode!r}"
@@ -389,7 +405,10 @@ async def run_core(
                 timeframe=profile.timeframes.signal,
                 rules=[r.id for r in profile.signal_rules],
             )
-        ledger = Ledger(bus, sessions)  # shared by the engine and the sync loop
+        # one read order for both, so the ledger drops a type (b) decision a newer full read
+        # superseded (WP 1.6d-2 spec 6.2)
+        reads = ReadSequence()
+        ledger = Ledger(bus, sessions, reads=reads)  # shared by the engine and the sync loop
         risk = RiskEngine(
             broker,
             profile=profile,
@@ -401,6 +420,7 @@ async def run_core(
             ledger=ledger,
             trading_day_tz=cfg.trading_day_tz,
             snapshot_interval_s=snapshot_s,  # freshness bound and baseline window: 2x this
+            reads=reads,
         )
         log.info("risk.engine_ready", mode=cfg.mode)
         can_trade = risk.can_place_orders()
@@ -414,6 +434,7 @@ async def run_core(
             bus=bus,
             sessions=sessions,
             trading_day_tz=cfg.trading_day_tz,
+            orders=cfg.broker.orders,
         )
         disabled: list[str] = []
         if not can_trade:
@@ -434,6 +455,18 @@ async def run_core(
         bus.subscribe(
             CandidateSignal, runner.on_candidate if recovered else _dropping("recover failed")
         )
+        # The instance id and a stranded `taken` are settled before the first poll (spec
+        # 2026-12-19 5.2); without them no request is ever taken, the rest still starts.
+        operator = OperatorEntries(sessions, runner)
+        operator_loops: list[Loop] = []
+        try:
+            await operator.start()
+        except Exception:
+            log.error("operator.disabled", exc_info=True)
+        else:
+            operator_loops.append(
+                Loop("operator.entries", operator.step, ENTRY_POLL_S, SYNC_STALL_S)
+            )
         if control.requested:  # no await from here on: nothing starts after a stop request
             return None
         poller = ControlPoller(gate, cfg.control.kill_file)
@@ -457,7 +490,12 @@ async def run_core(
                     snapshot_s,
                     2 * snapshot_s,
                 ),
-                Loop("ledger.sync", partial(_sync_step, risk, ledger), sync_s, SYNC_STALL_S),
+                Loop(
+                    "ledger.sync",
+                    partial(_sync_step, risk, ledger),
+                    lambda: sync_slow_s if pm.reads_holdings_every_step else sync_s,
+                    SYNC_STALL_S,
+                ),
                 Loop(
                     "positions.manage",
                     partial(readiness.manage, pm.step),
@@ -471,6 +509,7 @@ async def run_core(
                     tick_s,
                     SYNC_STALL_S,  # a holdings read is a broker read like ledger.sync's
                 ),
+                *operator_loops,
             ],
             [Freshness("risk.snapshot", lambda: risk.last_snapshot_at, 2 * snapshot_s)],
         )

@@ -22,6 +22,11 @@ class EntryIntent(_Frozen):
     take_profit: Dec = Field(gt=0)
     confidence: Dec = Field(ge=0, le=1)
     size_fraction: Dec = Field(gt=0, le=1)
+    # Operator requests only (WP 1.6d-2 spec 5.2): `check()` refuses the entry once either
+    # deadline has passed, at entry and again just before the send. `not_after` is on the
+    # engine's wall clock, `not_after_mono` on its monotonic clock. A scanner intent has neither.
+    not_after: AwareDatetime | None = None
+    not_after_mono: float | None = None
 
 
 ExitReason = Literal["stop", "take_profit", "time", "trailing", "kill", "flatten", "stale"]
@@ -154,6 +159,10 @@ class OrderResolution(_Frozen):
     reason: IncidentReason | None = None  # incident only
     # clear_clock and type (b) incidents: the resolve_since the decision observed
     clock: AwareDatetime | None = None
+    # start_clock and type (b) incidents: the `ReadSequence` value at the start of the read
+    # the decision came from; the ledger drops the decision when a newer full read of the row
+    # superseded it (WP 1.6d-2 spec 6.2). None for every other resolution.
+    read_seq: int | None = None
 
 
 class SyncResult(_Frozen):

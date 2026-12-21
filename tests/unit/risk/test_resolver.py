@@ -43,6 +43,7 @@ from autotrader.risk.engine import (
     read_order_by_client_id,
     read_order_status,
 )
+from autotrader.risk.reads import ReadSequence
 from autotrader.risk.resolve import entry_client_id
 from autotrader.risk.types import ExitRequest, SyncResult
 from tests.health import seed_baseline
@@ -148,6 +149,7 @@ class Rig:
     ledger: Ledger
     engine: RiskEngine
     gate: ControlGate
+    bus: EventBus  # the real ledger's bus
 
     async def sync(self) -> SyncResult:
         result = await self.engine.sync_orders()
@@ -180,11 +182,20 @@ def rig(
 ) -> Rig:
     clock = clock or te.Clock(NOW)
     mono = mono or te.Mono()
-    real = Ledger(EventBus(sessions), sessions, clock=clock)
+    reads = ReadSequence()  # one per process, shared by the ledger and the engine
+    bus = EventBus(sessions)
+    real = Ledger(bus, sessions, clock=clock, reads=reads)
     engine = te.make_engine_(
-        sim, sessions, gate, view=View(), clock=clock, monotonic=mono, ledger=ledger or real
+        sim,
+        sessions,
+        gate,
+        view=View(),
+        clock=clock,
+        monotonic=mono,
+        ledger=ledger or real,
+        reads=reads,
     )
-    return Rig(sim, sessions, clock, mono, real, engine, gate)
+    return Rig(sim, sessions, clock, mono, real, engine, gate, bus)
 
 
 @pytest.fixture
@@ -492,6 +503,27 @@ async def test_rows_without_ownership_proof_are_incidents_without_lookup(
     assert actions(result) == [(i, "incident", "no_ownership_proof") for i in rows]
     assert spy(r).lookups == []
     assert [(await order(sessions, i)).incident for i in rows] == ["no_ownership_proof"] * 3
+
+
+async def test_type_a_rows_unaffected(r: Rig) -> None:
+    """WP 1.6d-2 spec 6.2: a type (a) row is never read, so its link and incident carry no
+    read counter and no full read can supersede them; a type (b) decision carries one."""
+    r.sim.fail_submit_after_accept()
+    await r.entry()
+    (lost,) = await te.orders(r.sessions)
+    orphan = await insert_row(r.sessions, cid=None)
+    linked = await r.engine.sync_orders()
+    assert [(x.order_row_id, x.action, x.read_seq) for x in linked.resolutions] == [
+        (lost.id, "link", None),
+        (orphan, "incident", None),
+    ]
+    await r.ledger.apply_all(linked)
+    assert (await order(r.sessions, lost.id)).broker_order_id is not None
+    assert (await order(r.sessions, orphan)).incident == "no_ownership_proof"
+    b_row = await insert_row(r.sessions, cid=None, status="new", broker_order_id="sim-404")
+    decided = await r.engine.sync_orders()
+    seqs = [x.read_seq for x in decided.resolutions if x.order_row_id == b_row]
+    assert len(seqs) == 2 and all(s is not None for s in seqs)
 
 
 async def test_b_row_from_not_found_without_client_id_is_no_ownership_proof_at_once(

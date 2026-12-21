@@ -186,10 +186,10 @@ class HidesARow(SimBroker):
 class CountingReads(RiskEngine):
     def __init__(self, *args: Any, **kw: Any) -> None:
         super().__init__(*args, **kw)
-        self.reads = 0
+        self.sellable_reads = 0
 
     async def sellable_positions(self) -> Sellable:
-        self.reads += 1
+        self.sellable_reads += 1
         return await super().sellable_positions()
 
 
@@ -961,7 +961,7 @@ async def test_kill_only_flatten_sells_parsed_holdings_despite_an_unparsed_row(
     await h.pm.step()
     (sell,) = await h.sells(ETH)
     assert (sell.external, sell.exit_reason) == (True, "kill")
-    assert isinstance(h.engine, CountingReads) and h.engine.reads == 1
+    assert isinstance(h.engine, CountingReads) and h.engine.sellable_reads == 1
     assert await result_of(h) is None
 
 
@@ -981,7 +981,7 @@ async def test_ordinary_step_reads_no_positions(
     h.quote(BTC, 100.0)
     await h.pm.step()
     assert (await h.position(pid)).exit_trigger is None
-    assert counting(h).reads == 0
+    assert counting(h).sellable_reads == 0
 
 
 async def test_kill_only_flatten_step_reads_once_and_still_sells_external(
@@ -992,7 +992,7 @@ async def test_kill_only_flatten_step_reads_once_and_still_sells_external(
     await hold_externally(h, ETH)
     h.controls.latest = KILLED
     await h.pm.step()
-    assert counting(h).reads == 1  # the position's own exit read is not a sellable read
+    assert counting(h).sellable_reads == 1  # the position's own exit read is not a sellable read
     assert (await h.position(pid)).exit_trigger == "kill"
     (sell,) = await h.sells(ETH)
     assert (sell.external, sell.exit_reason) == (True, "kill")
@@ -1005,7 +1005,7 @@ async def test_kill_without_kill_flatten_reads_no_positions(
     await hold_externally(h, ETH)
     h.controls.latest = KILLED
     await h.pm.step()
-    assert counting(h).reads == 0
+    assert counting(h).sellable_reads == 0
     assert await h.sells(ETH) == []
 
 
@@ -1057,14 +1057,14 @@ async def test_flatten_request_step_reads_once(
     h = Harness(sessions, bus, engine_cls=CountingReads)
     await ask_flatten(h)
     await h.pm.step()
-    assert counting(h).reads == 1  # shared by the external sales and the flat check
+    assert counting(h).sellable_reads == 1  # shared by the external sales and the flat check
     assert await pending_request(h) is None
     assert len(await event_payloads(sessions, "FlattenCompleted")) == 1
 
 
 class CountingDown(CountingReads):
     async def sellable_positions(self) -> Sellable:
-        self.reads += 1
+        self.sellable_reads += 1
         raise RuntimeError("broker down")
 
 
@@ -1075,7 +1075,7 @@ async def test_failed_shared_read_is_not_retried_and_the_step_is_not_flat(
     await ask_flatten(h)
     with capture_logs() as logs:
         await h.pm.step()
-    assert counting(h).reads == 1
+    assert counting(h).sellable_reads == 1
     assert len(named(logs, "positions.flatten_read_failed")) == 1
     result = await result_of(h)
     assert result is not None and result["flat"] is False
@@ -1116,7 +1116,7 @@ async def test_failed_generation_read_never_blocks_the_external_sale(
         await h.pm.step()
     (sale,) = await h.sells(ETH)
     assert (sale.external, sale.exit_reason) == (True, "flatten")
-    assert counting(h).reads == 1
+    assert counting(h).sellable_reads == 1
     (failed,) = named(logs, "positions.flatten_read_failed")
     assert failed["what"] == "generation"
     assert await pending_request(h) is not None
@@ -1177,3 +1177,42 @@ async def test_a_failing_control_source_never_stops_the_position_loop(
     assert len(named(logs, "positions.control_failed")) == 1
     assert (await h.position(pid)).exit_trigger == "stop"
     assert len(await h.sells(BTC)) == 1
+
+
+# --- the sync-cadence flag (spec 2026-12-19 7.3) ---------------------------------------
+
+
+async def test_flag_set_while_flatten_pending_and_cleared_after(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    assert h.pm.reads_holdings_every_step is False
+    await h.open_position(BTC)
+    await ask_flatten(h)
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is True
+    h.bar(BTC, 100.0)
+    await h.sync()
+    await h.pm.step()  # flat: the request is answered and cleared
+    assert await pending_request(h) is None
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is False
+
+
+async def test_flag_set_under_kill_with_kill_flatten(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus, config=app_config(kill_flatten=True))
+    h.controls.latest = KILLED
+    assert h.pm.reads_holdings_every_step is False
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is True
+
+
+async def test_flag_false_under_kill_without_kill_flatten(
+    sessions: async_sessionmaker[AsyncSession], bus: EventBus
+) -> None:
+    h = Harness(sessions, bus)
+    h.controls.latest = KILLED
+    await h.pm.step()
+    assert h.pm.reads_holdings_every_step is False

@@ -4,10 +4,12 @@ import dataclasses
 import gc
 import io
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,7 +34,13 @@ from autotrader.broker.sim import SimBroker
 from autotrader.core import runtime
 from autotrader.core.admission import AdmissionReadiness
 from autotrader.core.bus import CommitUncertain, DomainEvent, EventBus
-from autotrader.core.config import AppConfig, Settings, load_config, load_profile
+from autotrader.core.config import (
+    OPERATOR_RULE_ID,
+    AppConfig,
+    Settings,
+    load_config,
+    load_profile,
+)
 from autotrader.core.cycle import CloseReport, CycleRunner
 from autotrader.core.feed import HISTORY_DEADLINE_S, BarClosed, Latest, MarketFeed
 from autotrader.core.flatten import request_flatten
@@ -40,6 +48,8 @@ from autotrader.core.kill import PAUSED_KEY, ControlGate, ControlStatus
 from autotrader.core.ledger import CashGuard, CashResult, Ledger
 from autotrader.core.lock import JournalLock, acquire
 from autotrader.core.logging import configure_logging
+from autotrader.core.operator import EntryRequest, OperatorEntries, request_entry
+from autotrader.core.position_manager import PositionManager
 from autotrader.core.resample import bucket_start
 from autotrader.core.runtime import ControlPoller, _snapshot_step, _sync_step, run_core
 from autotrader.core.scanner import CandidateSignal, Scanner
@@ -52,7 +62,7 @@ from autotrader.journal.db import make_engine, make_sessionmaker, upgrade
 from autotrader.risk.engine import RiskEngine
 from tests.dbhooks import CommitHook, hooked_sessionmaker
 from tests.health import seed_baseline
-from tests.pm_harness import Harness, make_sim
+from tests.pm_harness import T0, Harness, make_sim
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -161,6 +171,11 @@ def cfg(tmp_path: Path) -> AppConfig:
     config = load_config(path, Settings(_env_file=None))
     upgrade(config.database.url)
     return config
+
+
+def _orders_on(cfg: AppConfig) -> AppConfig:
+    """The repo's config.yaml keeps `broker.orders: "off"`; scanner admission needs `on`."""
+    return cfg.model_copy(update={"broker": cfg.broker.model_copy(update={"orders": "on"})})
 
 
 @pytest.fixture
@@ -272,6 +287,39 @@ async def test_run_core_persists_bars_and_responds_to_kill_file(
     # Only the 1m announcements are deterministic: depending on the wall-clock minute, the
     # bars' 5m/15m buckets may already have ended and are then (correctly) closed too.
     assert [p["timeframe"] for p in closed].count("1m") == 2
+
+
+async def test_ledger_and_engine_share_one_read_sequence(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP 1.6d-2 spec 6.2: the ledger asks the engine's read order under the bus lock."""
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    ledgers: list[Ledger] = []
+    engines: list[RiskEngine] = []
+
+    class RecordingLedger(Ledger):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            ledgers.append(self)
+
+    class RecordingEngine(RiskEngine):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            engines.append(self)
+
+    monkeypatch.setattr(runtime, "Ledger", RecordingLedger)
+    monkeypatch.setattr(runtime, "RiskEngine", RecordingEngine)
+    control, _ = make_control()
+    task = start_core(cfg, lock, control)
+    try:
+        await _wait_for(lambda: bool(_named(buf, "core.started")))
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=5) == EXIT_CLEAN
+    (ledger,) = ledgers
+    (risk,) = engines
+    assert ledger._reads is risk.reads
 
 
 async def test_dead_stream_stops_the_core_with_an_error(cfg: AppConfig, lock: JournalLock) -> None:
@@ -2127,6 +2175,7 @@ async def test_candidate_before_readiness_is_dropped_and_after_is_admitted(
     """Spec test 12 through the scanner: BarClosed -> scanner -> CandidateSignal -> runner.
     The 5m BarClosed is published on the core's bus (the feed announces a 5m bar only when
     a wall-clock window closes), for a breakout bar the backfill put in the feed's history."""
+    cfg = _orders_on(cfg)
     buf = io.StringIO()
     configure_logging(stream=buf)
     buses = _record_bus(monkeypatch)
@@ -2386,6 +2435,7 @@ async def _hang_a_check_and_stop(
 ) -> int:
     """Admission opens for real, one candidate is admitted and hangs in `check()`'s submit,
     then the stop is requested with a 3 s shutdown budget. Returns the exit code."""
+    cfg = _orders_on(cfg)
     engine = make_engine(cfg.database.url)
     try:  # a trusted day-start baseline, so check() approves the entry
         await seed_baseline(make_sessionmaker(engine), datetime.now(UTC))
@@ -2553,3 +2603,448 @@ async def test_readiness_cannot_open_admission_after_close_began(
     assert await asyncio.wait_for(task, timeout=5) == EXIT_CLEAN
     assert opened == [1]  # the late tick reached open_admission() ...
     assert _named(buf, "cycle.admission_open") == []  # ... which was a no-op
+
+
+# --- WP 1.6d-2: broker.orders and operator entries (spec 2026-12-19 4, 5.2) ------------------
+
+
+def _orders(cfg: AppConfig, orders: str) -> AppConfig:
+    return cfg.model_copy(update={"broker": cfg.broker.model_copy(update={"orders": orders})})
+
+
+def _fast_operator_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime, "ENTRY_POLL_S", 0.01)
+
+
+async def _seed_baseline(cfg: AppConfig) -> None:
+    engine = make_engine(cfg.database.url)
+    try:  # a trusted day-start baseline, so check() approves the entry
+        await seed_baseline(make_sessionmaker(engine), datetime.now(UTC))
+    finally:
+        await engine.dispose()
+
+
+async def _request(cfg: AppConfig, symbol: str = "BTC/USD") -> EntryRequest:
+    """What `autotrader accept entry` writes, against the running core's instance."""
+    engine = make_engine(cfg.database.url)
+    try:
+        return await request_entry(
+            make_sessionmaker(engine),
+            symbol=symbol,
+            stop_pct=Decimal("2"),
+            tp_pct=Decimal("4"),
+            size_fraction=Decimal("0.5"),
+            reason="runtime test",
+            now=datetime.now(UTC),
+            mono=time.monotonic(),
+        )
+    finally:
+        await engine.dispose()
+
+
+async def _operator_cycle(cfg: AppConfig) -> tuple[m.Cycle, list[m.Order]]:
+    engine = make_engine(cfg.database.url)
+    try:
+        async with make_sessionmaker(engine)() as s:
+            cycle = (
+                await s.scalars(select(m.Cycle).where(m.Cycle.rule_id == OPERATOR_RULE_ID))
+            ).one()
+            orders = list(await s.scalars(select(m.Order).where(m.Order.cycle_id == cycle.id)))
+            return cycle, orders
+    finally:
+        await engine.dispose()
+
+
+async def _wait_for_async(predicate: Callable[[], Awaitable[bool]], timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not await predicate():
+            await asyncio.sleep(0.02)
+
+
+async def test_core_logs_orders_value(cfg: AppConfig, lock: JournalLock) -> None:
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    control, _ = make_control()
+    task = start_core(_orders(cfg, "operator"), lock, control)
+    try:
+        await _wait_for(lambda: bool(_named(buf, "core.started")))
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=5) == EXIT_CLEAN
+    events = [ln["event"] for ln in _log_lines(buf)]
+    assert events.index("core.orders") == events.index("core.broker_connected") + 1
+    (orders,) = _named(buf, "core.orders")
+    assert (orders["orders"], orders["level"]) == ("operator", "info")
+
+
+async def test_operator_mode_core_drops_scanner_candidate_after_readiness_opens(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _orders(cfg, "operator")
+    await _seed_baseline(cfg)
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    buses = _record_bus(monkeypatch)
+    control, _ = make_control()
+    task = start_core(
+        cfg,
+        lock,
+        control,
+        source=QuotingSource(UNIVERSE_BIDS, warm=True),
+        connect_broker=sim_connect(make_sim()),
+        sync_s=0.01,
+        manage_s=0.01,
+    )
+    try:
+        await _wait_for(lambda: bool(_named(buf, "cycle.admission_open")))
+        await buses[0].publish(_candidate())
+        await _wait_for(lambda: bool(_named(buf, "cycle.dropped")))
+    finally:
+        control.begin("stop")
+        code = await asyncio.wait_for(task, timeout=5)
+    (dropped,) = _named(buf, "cycle.dropped")
+    assert dropped["reason"] == "scanner admission off (broker.orders: operator)"
+    assert _named(buf, "cycle.admission_disabled") == []
+    assert await _count(cfg, m.Cycle) == 0
+    assert code == EXIT_CLEAN
+
+
+async def test_operator_entries_loop_runs_and_admits(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Request -> take -> admission -> check() -> SimBroker order; a fill the sync books."""
+    cfg = _orders(cfg, "operator")
+    await _seed_baseline(cfg)
+    _fast_operator_poll(monkeypatch)
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    sim = make_sim()
+    control, _ = make_control()
+    task = start_core(
+        cfg,
+        lock,
+        control,
+        source=QuotingSource(UNIVERSE_BIDS, warm=True),
+        connect_broker=sim_connect(sim),
+        sync_s=0.01,
+        manage_s=0.01,
+    )
+
+    async def answered() -> bool:
+        result = await _control_value(cfg, "entry_result")
+        return isinstance(result, dict) and result.get("outcome") not in (None, "taken")
+
+    async def cycle_state(state: str) -> bool:
+        return (await _operator_cycle(cfg))[0].state == state
+
+    try:
+        await _wait_for(lambda: bool(_named(buf, "cycle.admission_open")))
+        request = await _request(cfg)
+        await _wait_for_async(answered)
+        await _wait_for_async(partial(cycle_state, "SUBMITTED"))
+        cycle, orders = await _operator_cycle(cfg)
+        result = await _control_value(cfg, "entry_result")
+        assert result == {
+            "request_id": request.request_id,
+            "request_ts": request.ts.isoformat(),
+            "outcome": "admitted",
+            "cycle_id": cycle.id,
+        }
+        ((order_id, status, side),) = [(o.id, o.status, o.side) for o in orders]
+        assert (status, side) == ("new", "buy")
+        assert sim.process_bar(  # the next bar trades through the limit: the order fills
+            Bar(
+                symbol="BTC/USD",
+                timeframe="1m",
+                ts=T0 + timedelta(minutes=1),
+                open=100,
+                high=100,
+                low=100,
+                close=100,
+                volume=1,
+            )
+        )
+        await _wait_for_async(partial(cycle_state, "FILLED"))  # booked by ledger.sync
+    finally:
+        control.begin("stop")
+        code = await asyncio.wait_for(task, timeout=5)
+    _, orders = await _operator_cycle(cfg)
+    # (the fill is stamped on the sim's 2026-10-19 clock, so a time exit may follow: not this
+    # test's subject)
+    assert [(o.id, o.status) for o in orders if o.side == "buy"] == [(order_id, "filled")]
+    assert code == EXIT_CLEAN
+
+
+def _record_operator(
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[tuple[str, str]],
+    *,
+    fail_start: bool = False,
+) -> None:
+    """Records `start` / `step` with the instance id each saw; `fail_start` raises after the
+    real `start()` wrote the instance (so a request can still be written for it)."""
+
+    class RecordingOperator(OperatorEntries):
+        async def start(self) -> None:
+            await super().start()
+            calls.append(("start", self.instance))
+            if fail_start:
+                raise RuntimeError("journal unavailable")
+
+        async def step(self) -> None:
+            calls.append(("step", self.instance))
+            await super().step()
+
+    monkeypatch.setattr(runtime, "OperatorEntries", RecordingOperator)
+
+
+async def test_core_instance_written_before_first_poll(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fast_operator_poll(monkeypatch)
+    calls: list[tuple[str, str]] = []
+    _record_operator(monkeypatch, calls)
+    control, _ = make_control()
+    task = start_core(_orders(cfg, "operator"), lock, control)
+    try:
+        await _wait_for(lambda: len(calls) >= 3)
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=5) == EXIT_CLEAN
+    instance = await _control_value(cfg, "core_instance")
+    assert isinstance(instance, str) and instance
+    assert calls[0] == ("start", instance)
+    assert {c for c in calls[1:]} == {("step", instance)}
+
+
+async def test_operator_start_failure_disables_operator_entries_only(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fast_operator_poll(monkeypatch)
+    calls: list[tuple[str, str]] = []
+    _record_operator(monkeypatch, calls, fail_start=True)
+    syncs = _spy(monkeypatch, "_sync_step")
+    admits = _spy(monkeypatch, "_admission_step")
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    sim = CountingBroker()
+    control, _ = make_control()
+    task = start_core(
+        _orders(cfg, "operator"),
+        lock,
+        control,
+        connect_broker=sim_connect(sim),
+        sync_s=0.01,
+        manage_s=0.01,
+    )
+    try:
+        await _wait_for(lambda: bool(_named(buf, "core.started")))
+        request = await _request(cfg)
+        seen = sim.can_calls
+        await _wait_for(lambda: sim.can_calls >= seen + 3)  # positions.manage steps
+        await _wait_for(lambda: len(syncs) >= 3 and len(admits) >= 3)
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=5) == EXIT_CLEAN
+    (disabled,) = _named(buf, "operator.disabled")
+    assert disabled["level"] == "error" and "journal unavailable" in disabled["exception"]
+    assert [c[0] for c in calls] == ["start"]  # the loop was never added
+    pending = await _control_value(cfg, "entry_requested")
+    assert pending is not None and pending["request_id"] == request.request_id  # not taken
+    assert await _control_value(cfg, "entry_result") is None
+
+
+async def test_operator_poll_never_blocks_exits(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An admission that never returns holds only the operator loop: positions.manage and
+    ledger.sync keep stepping."""
+    _fast_operator_poll(monkeypatch)
+    admitting = asyncio.Event()
+
+    async def hung(self: CycleRunner, request: EntryRequest) -> Any:
+        admitting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(CycleRunner, "on_operator", hung)
+    manages: list[int] = []
+
+    class CountingManager(PositionManager):
+        async def step(self) -> Any:
+            manages.append(1)
+            return await super().step()
+
+    monkeypatch.setattr(runtime, "PositionManager", CountingManager)
+    syncs = _spy(monkeypatch, "_sync_step")
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    control, _ = make_control(timeout_s=1.0)
+    task = start_core(
+        _orders(cfg, "operator"),
+        lock,
+        control,
+        connect_broker=sim_connect(make_sim()),
+        sync_s=0.01,
+        manage_s=0.01,
+    )
+    try:
+        await _wait_for(lambda: bool(_named(buf, "core.started")))
+        await _request(cfg)
+        await asyncio.wait_for(admitting.wait(), timeout=5)
+        seen_manage, seen_sync = len(manages), len(syncs)
+        await _wait_for(lambda: len(manages) >= seen_manage + 5 and len(syncs) >= seen_sync + 5)
+    finally:
+        control.begin("stop")
+        code = await asyncio.wait_for(task, timeout=10)
+    assert (await _control_value(cfg, "entry_result"))["outcome"] == "taken"
+    (forced,) = _named(buf, "core.shutdown_forced")  # of the loops, only the hung poll
+    assert [step for step in forced["steps"] if step.startswith("loop:")] == [
+        "loop:operator.entries"
+    ]
+    assert code == EXIT_FAILED
+
+
+SYNC_FAST_S, SYNC_SLOW_S = 0.02, 0.4
+SYNC_MID_S = (SYNC_FAST_S + SYNC_SLOW_S) / 2  # splits a fast gap from a slow one
+
+
+def _record_sync_starts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    starts: list[float] = []
+
+    async def recording(risk: Any, ledger: Any) -> None:
+        starts.append(time.monotonic())
+
+    monkeypatch.setattr("autotrader.core.runtime._sync_step", recording)
+    return starts
+
+
+def _capture_pm(monkeypatch: pytest.MonkeyPatch) -> list[PositionManager]:
+    """Records the core's Position Manager so a test can wait for its cadence flag."""
+    made: list[PositionManager] = []
+
+    class Capturing(PositionManager):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(runtime, "PositionManager", Capturing)
+    return made
+
+
+def _gaps(starts: list[float], since: int) -> list[float]:
+    return [b - a for a, b in zip(starts[since:], starts[since + 1 :], strict=False)]
+
+
+def _median(values: list[float]) -> float:
+    return sorted(values)[len(values) // 2]
+
+
+async def _flag_flips(
+    starts: list[float], made: list[PositionManager], to: bool, timeout: float = 10.0
+) -> int:
+    """Waits for the cadence flag to read `to` and returns the index of the first sync start
+    whose interval was read after the flip: the gaps from there on use the new cadence."""
+    await _wait_for(lambda: bool(made) and made[0].reads_holdings_every_step is to, timeout)
+    return len(starts)
+
+
+async def _start_cadence_core(
+    cfg: AppConfig, lock: JournalLock, control: ShutdownControl, broker: Any
+) -> tuple[asyncio.Task[int], io.StringIO]:
+    async def connect(_: Settings) -> Any:
+        return broker
+
+    buf = io.StringIO()
+    configure_logging(stream=buf)
+    task = start_core(
+        cfg,
+        lock,
+        control,
+        connect_broker=connect,
+        sync_s=SYNC_FAST_S,
+        sync_slow_s=SYNC_SLOW_S,
+        manage_s=0.01,
+    )
+    await _wait_for(lambda: bool(_named(buf, "core.started")), timeout=10)
+    return task, buf
+
+
+async def _pending_flatten(cfg: AppConfig) -> None:
+    engine = make_engine(cfg.database.url)
+    try:
+        await request_flatten(
+            make_sessionmaker(engine), source="cli", reason="t", now=datetime.now(UTC)
+        )
+    finally:
+        await engine.dispose()
+
+
+async def test_sync_step_starts_3s_apart_under_pending_flatten(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _record_sync_starts(monkeypatch)
+    made = _capture_pm(monkeypatch)
+    control, _ = make_control()
+    # cannot trade, holds BTC: the request stays pending
+    task, _ = await _start_cadence_core(cfg, lock, control, HoldingBroker())
+    try:
+        await _wait_for(lambda: len(starts) >= 6)
+        assert made[0].reads_holdings_every_step is False
+        assert _median(_gaps(starts, 0)) < SYNC_MID_S  # the fast cadence
+        await _pending_flatten(cfg)  # after core.started: no race with startup's writes
+        since = await _flag_flips(starts, made, True)
+        await _wait_for(lambda: len(starts) >= since + 4, timeout=10)
+        assert all(gap >= SYNC_MID_S for gap in _gaps(starts, since))
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
+
+
+async def test_sync_step_starts_3s_apart_under_kill_flatten(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _record_sync_starts(monkeypatch)
+    made = _capture_pm(monkeypatch)
+    kill_cfg = cfg.model_copy(update={"kill": cfg.kill.model_copy(update={"flatten": True})})
+    control, _ = make_control()
+    task, _ = await _start_cadence_core(kill_cfg, lock, control, HoldingBroker())
+    try:
+        await _wait_for(lambda: len(starts) >= 6)
+        assert made[0].reads_holdings_every_step is False
+        assert _median(_gaps(starts, 0)) < SYNC_MID_S
+        kill_cfg.control.kill_file.parent.mkdir(parents=True, exist_ok=True)
+        kill_cfg.control.kill_file.touch()
+        since = await _flag_flips(starts, made, True)
+        await _wait_for(lambda: len(starts) >= since + 4, timeout=10)
+        assert all(gap >= SYNC_MID_S for gap in _gaps(starts, since))
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)
+
+
+async def test_sync_step_back_to_2s_once_cleared(
+    cfg: AppConfig, lock: JournalLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _record_sync_starts(monkeypatch)
+    made = _capture_pm(monkeypatch)
+    broker = HoldingBroker()
+    flat = False
+
+    def released() -> bool:
+        return flat
+
+    broker.release = released
+    control, _ = make_control()
+    task, _ = await _start_cadence_core(cfg, lock, control, broker)
+    try:
+        await _pending_flatten(cfg)
+        since = await _flag_flips(starts, made, True)
+        await _wait_for(lambda: len(starts) >= since + 3, timeout=10)
+        assert all(gap >= SYNC_MID_S for gap in _gaps(starts, since))  # slow while pending
+        flat = True  # the broker holds nothing: the request is answered and cleared
+        since = await _flag_flips(starts, made, False)
+        await _wait_for(lambda: len(starts) >= since + 6, timeout=10)
+        assert _median(_gaps(starts, since)) < SYNC_MID_S
+    finally:
+        control.begin("stop")
+        assert await asyncio.wait_for(task, timeout=15) in (EXIT_CLEAN, EXIT_FAILED)

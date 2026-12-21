@@ -139,6 +139,7 @@ async def make_rig(
         bus=bus,
         sessions=sessions,
         clock=clock,
+        orders="on",
     )
     rig = Rig(runner, engine, ledger, bus, sim, clock)
     rigs.append(rig)
