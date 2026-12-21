@@ -788,6 +788,30 @@ async def test_malformed_request_is_taken_and_dropped(
     assert admitter.calls == [req]
 
 
+async def test_request_whose_mono_overflows_a_float_is_dropped_as_malformed(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """A `mono` too large for a float is malformed: the take answers it and clears the key,
+    never a take that raises and rolls back on every poll while new requests stay refused."""
+    clocks = Clocks()
+    admitter = FakeAdmitter(sessions)
+    core = await started(sessions, admitter, clocks)
+    await put(sessions, ENTRY_REQUESTED_KEY, request().as_json() | {"mono": 10**310})
+    await core.step()
+    assert admitter.calls == []
+    assert await pending(sessions) is None
+    got = await result(sessions)
+    assert got is not None
+    assert (got["request_id"], got["outcome"], got["reason"]) == (
+        request().request_id,
+        "dropped",
+        "malformed request",
+    )
+    req = await ask(sessions, clocks)  # `request_entry` accepts the next request
+    await core.step()
+    assert admitter.calls == [req]
+
+
 def test_parse_entry_request_refuses_bad_fields() -> None:
     good = request().as_json()
     assert parse_entry_request(good) == request()
@@ -799,6 +823,7 @@ def test_parse_entry_request_refuses_bad_fields() -> None:
         good | {"ts": "2026-12-19T12:00:00"},  # naive
         good | {"mono": True},
         good | {"mono": "1.0"},
+        good | {"mono": 10**310},  # too large for a float: OverflowError, never raised
         good | {"reason": 5},
         good | {"symbol": None},
         good | {"core_instance": 5},

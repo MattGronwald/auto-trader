@@ -139,6 +139,18 @@ def _aware(value: object) -> datetime | None:
     return ts if ts.tzinfo is not None else None
 
 
+def _finite(value: object) -> float | None:
+    """A finite JSON number as a float; None for anything else, an int too large for a float
+    included (`float()` raises `OverflowError` on it)."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def parse_entry_request(value: object) -> EntryRequest | None:
     """Parse a non-null `entry_requested` value; None (logged) when malformed.
 
@@ -149,7 +161,7 @@ def parse_entry_request(value: object) -> EntryRequest | None:
         tp_pct = _decimal(value.get("tp_pct"))
         size_fraction = _decimal(value.get("size_fraction"))
         ts = _aware(value.get("ts"))
-        mono = value.get("mono")
+        mono = _finite(value.get("mono"))
         instance = value.get("core_instance", "")
         if (
             isinstance(value.get("request_id"), str)
@@ -157,9 +169,7 @@ def parse_entry_request(value: object) -> EntryRequest | None:
             and isinstance(value.get("source"), str)
             and isinstance(value.get("reason"), str | None)
             and isinstance(instance, str | None)
-            and isinstance(mono, int | float)
-            and not isinstance(mono, bool)
-            and math.isfinite(mono)
+            and mono is not None
             and stop_pct is not None
             and tp_pct is not None
             and size_fraction is not None
@@ -174,7 +184,7 @@ def parse_entry_request(value: object) -> EntryRequest | None:
                 reason=value["reason"],
                 source=value["source"],
                 ts=ts,
-                mono=float(mono),
+                mono=mono,
                 core_instance=instance or "",
             )
     log.error("operator.request_malformed", value=repr(value))
