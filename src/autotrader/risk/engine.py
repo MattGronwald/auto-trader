@@ -73,7 +73,8 @@ from the status's `avg_fill_price`. Its failing status read still fails it.
 
 Unknown status (spec 3.4): a status read or lookup that meets an unmapped broker status
 (`UnknownOrderStatus`) means the order exists in a state we cannot book. A row whose direct read
-or client-id lookup raised it is remembered in memory (`_status_unknown`) until a direct read of
+or client-id lookup raised it is remembered in memory (`_status_unknown`), unless that pass is
+superseded (below), until a direct read of
 it succeeds, a lookup links it (type (a)), or it leaves resolution (neither a candidate nor a
 failed read); while remembered, every inconclusive outcome at the bound (`lookup_failed`,
 `not_found`, `lookup_inconsistent`, not looked up) becomes the incident `unknown_status`, which
@@ -124,7 +125,11 @@ read that decoded the status and then failed on its fills proves nothing and sup
 the pass's own included. `_resolve` asks after `_decide`; the ledger asks again under the bus
 lock, inside the incident's build and the clock start's write (`read_seq` on the resolution). A
 dropped decision logs `risk.decision_superseded` (`order_row`, `decision`), only when something
-was decided: the row stays in `failed` and the next pass decides it again. A read that completes
+was decided: the row stays in `failed` and the next pass decides it again. A superseded pass
+also remembers nothing for later passes: neither an unmapped status its direct read or lookup
+met (`_status_unknown`, checked when the read raises and after the lookup) nor its lookup
+outcome (`_last_outcome`), so evidence the newer full read cleared stays cleared; only
+`risk.order_status_unknown` still logs what the broker answered. A read that completes
 after that build started supersedes nothing: the incident or clock start stands (fail closed).
 Type (a) rows are never read, so never superseded. Not covered: a concurrent read that decodes
 the status and then fails on its fills clears `_status_unknown` (by design, above) without
@@ -417,11 +422,13 @@ class RiskEngine:
         self._visibility_allowance = timedelta(seconds=order_visibility_allowance_s)
         self._resolution_timeout = timedelta(seconds=order_resolution_timeout_s)
         # Last lookup outcome per candidate row, for the incident reason when a later pass
-        # cannot look it up (spent budget). Per process: after a restart the reason defaults.
+        # cannot look it up (spent budget); a superseded pass stores none. Per process: after
+        # a restart the reason defaults.
         self._last_outcome: dict[int, IncidentReason] = {}
         # Rows whose direct read or client-id lookup raised `UnknownOrderStatus` (Codex P2-3,
-        # r2, r3; Fable I1): kept until a direct read succeeds, a lookup links the row, or it
-        # leaves resolution. Per process, like _last_outcome.
+        # r2, r3; Fable I1), unless a newer full read superseded that read (spec 6.2 of WP
+        # 1.6d-2): kept until a direct read succeeds, a lookup links the row, or it leaves
+        # resolution. Per process, like _last_outcome.
         self._status_unknown: set[int] = set()
         # `risk.order_sync_failed` rate limit (spec 4.1, plan call 8): the exception types
         # already logged per row and the monotonic time of each row's last line; pruned to
@@ -807,7 +814,9 @@ class RiskEngine:
                 read.candidates.append((row, "b"))
             except UnknownOrderStatus as e:  # known but unmapped: bounded path, type (b)
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
-                self._status_unknown.add(row.id)
+                # a full read that completed meanwhile cleared the evidence: not restored
+                if not self._reads.superseded(row.id, read.read_start[row.id]):
+                    self._status_unknown.add(row.id)
                 read.unknown.add(row.id)
                 ahead.add(sym)
                 read.failed.append(row.id)
@@ -882,6 +891,7 @@ class RiskEngine:
             start_clock = kind == "b" and row.resolve_since is None
             since = now if row.resolve_since is None or kind == "a" else row.resolve_since
             clock = since if kind == "b" else None
+            seq = read.read_start[row.id] if kind == "b" else None
             reason = await self._decide(
                 row,
                 kind,
@@ -893,8 +903,8 @@ class RiskEngine:
                 read.not_found,
                 read.malformed,
                 read.unknown,
+                seq,
             )
-            seq = read.read_start[row.id] if kind == "b" else None
             if seq is not None and self._reads.superseded(row.id, seq):
                 # a newer full read of the row (WP 1.6d-2 spec 6.2): it stays in `failed`
                 if start_clock or reason is not None:
@@ -1023,6 +1033,7 @@ class RiskEngine:
         not_found: set[int],
         malformed: set[int],
         unknown: set[int],
+        seq: int | None,
     ) -> IncidentReason | None:
         """One candidate: appends a link, or returns the incident reason (None = wait).
         A direct read or a lookup (either kind of row, type (a) included) that met an
@@ -1036,7 +1047,8 @@ class RiskEngine:
         `no_ownership_proof` at once, except a type (b) row in `unknown`, `_status_unknown` or
         `malformed` whose direct read this pass was not `OrderNotFound` (`not_found`): it skips
         the lookup and waits for the bound, then is `unknown_status` / `unreadable_order`
-        (spec 4.2)."""
+        (spec 4.2). A type (b) pass superseded by the time its lookup returns (`seq`, spec 6.2
+        of WP 1.6d-2) adds nothing to `_status_unknown` or `_last_outcome`."""
         cid = row.client_order_id
         provable = cid is not None and owns(cid, jid)
         if not provable and not (
@@ -1053,8 +1065,7 @@ class RiskEngine:
                 )
             except UnknownOrderStatus as e:  # found, but in a state we do not map
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
-                self._status_unknown.add(row.id)  # remembered like a direct read (Fable I1)
-                outcome = "unknown_status"
+                outcome = "unknown_status"  # remembered like a direct read (Fable I1), below
             except Exception:  # "don't know", never a zero match
                 log.warning("risk.order_lookup_failed", order_row=row.id, exc_info=True)
                 outcome = "lookup_failed"
@@ -1088,7 +1099,12 @@ class RiskEngine:
                     return None
                 else:  # type (b): the broker knows the order but cannot read it (3.7)
                     outcome = "lookup_inconsistent"
-            self._last_outcome[row.id] = outcome
+            # a superseded pass (spec 6.2 of WP 1.6d-2) remembers nothing: its decision is
+            # dropped, and a newer full read may already have cleared the evidence
+            if seq is None or not self._reads.superseded(row.id, seq):
+                if outcome == "unknown_status":
+                    self._status_unknown.add(row.id)
+                self._last_outcome[row.id] = outcome
         start = row.submitted_at if kind == "a" else since
         if now >= start + self._resolution_timeout:
             # only no_ownership_proof and client_id_mismatch (both returned before this check) win

@@ -60,8 +60,8 @@ class Unreadable(SimBroker):
     `MalformedResponse`; `hidden` ids read no fills. `read_steps` scripts the next `get_order`
     calls of any id (an exception is raised, None reads for real). The asset rules raise
     `MalformedResponse` while `bad_rules` is set; the client-id lookup raises a 429
-    (`lookup_fails`) or `MalformedResponse` (`lookup_malformed`), and with `lookup_gate`
-    (started, go) it sets `started` and waits for `go` first; so does `get_order` with
+    (`lookup_fails`), `MalformedResponse` (`lookup_malformed`) or `lookup_raise`, and with
+    `lookup_gate` (started, go) it sets `started` and waits for `go` first; so does `get_order` with
     `read_gate`. Records every `get_order`
     (`reads`), `order_fills` (`fill_reads`) and lookup (`lookups`)."""
 
@@ -74,6 +74,7 @@ class Unreadable(SimBroker):
         self.bad_rules = False
         self.lookup_fails = False
         self.lookup_malformed = False
+        self.lookup_raise: Exception | None = None
         self.lookup_gate: tuple[asyncio.Event, asyncio.Event] | None = None
         self.read_gate: tuple[asyncio.Event, asyncio.Event] | None = None
         self.reads: list[str] = []
@@ -118,6 +119,8 @@ class Unreadable(SimBroker):
             raise BrokerError("alpaca GET /orders:by_client_order_id returned 429 (request r)")
         if self.lookup_malformed:
             raise malformed("GET /orders:by_client_order_id")
+        if self.lookup_raise is not None:
+            raise self.lookup_raise
         return await super().get_order_by_client_id(client_order_id)
 
 
@@ -1101,3 +1104,82 @@ async def test_waiting_row_logs_no_superseded(r: Rig, monkeypatch: pytest.Monkey
         decided = await asyncio.wait_for(sync, 1.0)
     assert [a for a in tr.actions(decided) if a[0] == row] == []
     assert superseded(logs) == []
+
+
+# --- a superseded read restores no evidence a newer full read cleared ----------------------
+
+
+async def superseded_unknown_at_0(r: Rig, source: str) -> tuple[int, str]:
+    """A linked `new` entry; the sync pass at 0 s meets an unmapped status after a `check()`
+    read the row in full: from its paused direct read (`source == "read"`), or from its client-id
+    lookup, paused after a malformed direct read (`source == "lookup"`). The pass's clock start
+    is dropped; the ledger applies the rest."""
+    row, oid = await tr.acked_entry(r)
+    started, go = asyncio.Event(), asyncio.Event()
+    if source == "read":
+        sim(r).read_gate = (started, go)
+    else:
+        sim(r).bad_reads.add(oid)
+        sim(r).lookup_gate = (started, go)
+    r.clock.now, r.mono.t = NOW, 0
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(started.wait(), 1.0)
+    sim(r).read_gate = sim(r).lookup_gate = None
+    sim(r).bad_reads.discard(oid)
+    await r.entry(ETH)  # a full read of the row: clears `_status_unknown`, still `new`
+    assert (await tr.order(r.sessions, row)).status == "new"
+    if source == "read":
+        sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    else:
+        sim(r).lookup_raise = UnknownOrderStatus("held", "rid-1")
+    with capture_logs() as logs:
+        go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+    sim(r).lookup_raise = None
+    assert [a for a in tr.actions(decided) if a[0] == row] == []
+    assert superseded(logs) == [(row, "start_clock")]
+    assert [e["order_row"] for e in logs if e["event"] == "risk.order_status_unknown"] == [row]
+    await r.ledger.apply_all(decided)
+    assert r.engine._status_unknown == set()
+    return row, oid
+
+
+@pytest.mark.parametrize("source", ["read", "lookup"])
+async def test_a_superseded_unmapped_status_leaves_malformed_reads_unreadable_order(
+    r: Rig, source: str
+) -> None:
+    """The older read (or its lookup) meets an unmapped status after a newer full read cleared
+    the evidence: nothing is remembered, so later malformed direct reads end
+    `unreadable_order` at the bound, not `unknown_status` (which stops the automatic
+    re-reads)."""
+    row, oid = await superseded_unknown_at_0(r, source)
+    sim(r).bad_reads.add(oid)
+    assert tr.actions(await at(r, 2)) == [(row, "start_clock", None)]
+    assert tr.actions(await at(r, 82)) == [(row, "incident", "unreadable_order")]
+    (incident,) = await tr.events(r.sessions, "OrderIncident")
+    assert incident.payload["reason"] == "unreadable_order"
+    assert (await tr.order(r.sessions, row)).incident == "unreadable_order"
+
+
+async def not_found_without_budget(r: Rig, t: float) -> SyncResult:
+    """A sync pass at `t` whose direct read is `OrderNotFound` and spends the whole budget, so
+    no lookup runs."""
+    started, go = asyncio.Event(), asyncio.Event()
+    sim(r).read_gate = (started, go)
+    sim(r).read_steps = [OrderNotFound("gone (request rid-6)")]
+    r.mono.t = t
+    sync = asyncio.create_task(r.sync_at(t))
+    await asyncio.wait_for(started.wait(), 1.0)
+    sim(r).read_gate = None
+    r.mono.t = t + 60  # past the pass's budget: no lookup
+    go.set()
+    return await asyncio.wait_for(sync, 1.0)
+
+
+async def test_a_superseded_lookup_outcome_is_not_the_later_reason(r: Rig) -> None:
+    """The superseded pass's lookup met an unmapped status: its outcome is not remembered, so a
+    pass at the bound that could not look up falls back to `lookup_failed`."""
+    row, _ = await superseded_unknown_at_0(r, "lookup")
+    assert r.engine._last_outcome == {}
+    assert tr.actions(await not_found_without_budget(r, 2)) == [(row, "start_clock", None)]
+    assert tr.actions(await not_found_without_budget(r, 82)) == [(row, "incident", "lookup_failed")]
