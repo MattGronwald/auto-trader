@@ -6,6 +6,7 @@ never mistakes an unimplemented command for a successful one.
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -194,6 +195,8 @@ def flatten_command(
 ) -> None:
     """Pause entries and close all open positions via reduce-only exits."""
     cfg = _load_config(config)
+    if not (math.isfinite(wait_s) and wait_s >= 0):  # nan/inf would never end the wait
+        _refuse(f"--wait-s must be a finite number >= 0 s, got {wait_s:g}")
     url = cfg.database.url
 
     async def run() -> tuple[str, str | None, dict[str, Any] | None]:
@@ -359,8 +362,8 @@ def accept_entry(
         _refuse(f"--tp-pct must be > 0, got {tp}")
     if not 0 < fraction <= 1:
         _refuse(f"--size-fraction must be > 0 and <= 1, got {fraction}")
-    if wait_s < ENTRY_MIN_WAIT_S:
-        _refuse(f"--wait-s must be at least {ENTRY_MIN_WAIT_S:g} s, got {wait_s:g}")
+    if not (math.isfinite(wait_s) and wait_s >= ENTRY_MIN_WAIT_S):  # nan passes a `<` test
+        _refuse(f"--wait-s must be a finite number >= {ENTRY_MIN_WAIT_S:g} s, got {wait_s:g}")
     url = cfg.database.url
 
     async def run() -> tuple[_EntryOutcome, bool | None]:

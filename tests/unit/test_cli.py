@@ -673,6 +673,18 @@ def test_flatten_with_a_running_core_waits_and_reports_pending(tmp_path: Path) -
     assert "pending" in result.output
 
 
+@pytest.mark.parametrize("wait", ["nan", "inf", "-1"])
+def test_flatten_bad_wait_refused_before_writing_exits_2(tmp_path: Path, wait: str) -> None:
+    config = _tmp_config(tmp_path)
+    runner.invoke(app, ["db", "upgrade", "-c", str(config)])
+
+    result = runner.invoke(app, ["flatten", "-c", str(config), "--wait-s", wait])
+
+    assert result.exit_code == 2
+    assert "--wait-s must be a finite number >= 0 s" in result.output
+    assert _read_flatten_state(config) == (None, None, None)
+
+
 def test_flatten_cancel_clears_the_request_and_keeps_the_pause(tmp_path: Path) -> None:
     config = _tmp_config(tmp_path)
     runner.invoke(app, ["db", "upgrade", "-c", str(config)])
@@ -936,6 +948,17 @@ def test_accept_wait_below_minimum_refused_exits_2(tmp_path: Path) -> None:
 
     assert result.exit_code == 2
     assert "40 s" in result.output
+    assert _entry_state(config) == (None, None)
+
+
+@pytest.mark.parametrize("wait", ["nan", "inf"])
+def test_accept_non_finite_wait_refused_exits_2(tmp_path: Path, wait: str) -> None:
+    config = _entry_config(tmp_path)
+
+    result = runner.invoke(app, [*ENTRY, "-c", str(config), "--wait-s", wait])
+
+    assert result.exit_code == 2
+    assert f"--wait-s must be a finite number >= 40 s, got {wait}" in result.output
     assert _entry_state(config) == (None, None)
 
 

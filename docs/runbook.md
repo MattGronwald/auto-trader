@@ -110,7 +110,7 @@ below and the take-profit `Q` % above the estimated entry (`ask × (1 + entry_sl
 10,000)`), and `F` (default 1) the fraction of the size the Risk Engine computes. The confidence is
 the stub's (prior + 0.10); the operator cannot set it. Needs `broker.orders` `"operator"` or `"on"`
 and `mode: paper`. The CLI never places an order: it writes `control_state.entry_requested` and
-waits up to 60 s (`--wait-s`, hidden, at least 40 s) for the core's answer, then for the cycle to
+waits up to 60 s (`--wait-s`, hidden, a finite number of at least 40 s) for the core's answer, then for the cycle to
 leave `NEW` ... `RISK_CHECK`.
 
 The core polls every second, takes the request at most once, and runs it through the same
@@ -123,7 +123,7 @@ A request written while no core runs, or for an earlier core process, expires at
 
 | Situation | Output | Exit |
 |---|---|---|
-| Bad input (symbol not in the universe, `P` not in (0, 100), `Q` <= 0, `F` not in (0, 1], `--wait-s` < 40) | the reason on stderr | 2 |
+| Bad input (symbol not in the universe, `P` not in (0, 100), `Q` <= 0, `F` not in (0, 1], `--wait-s` not a finite number >= 40) | the reason on stderr | 2 |
 | `broker.orders` is `"off"`, or `mode` is not `paper` | `refused: ...` on stderr | 2 |
 | Invalid config | `invalid config: ...` on stderr | 1 |
 | No core has ever started against this journal | `no core has run against this journal` | 1 |
