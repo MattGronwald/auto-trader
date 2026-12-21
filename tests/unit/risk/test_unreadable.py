@@ -62,7 +62,8 @@ class Unreadable(SimBroker):
     `MalformedResponse` while `bad_rules` is set; the client-id lookup raises a 429
     (`lookup_fails`), `MalformedResponse` (`lookup_malformed`) or `lookup_raise`, and with
     `lookup_gate` (started, go) it sets `started` and waits for `go` first; so does `get_order` with
-    `read_gate`. Records every `get_order`
+    `read_gate`, and the first `asset_rules` after a `get_order` once `rules_gate_next` is set
+    (`rules_gate`). Records every `get_order`
     (`reads`), `order_fills` (`fill_reads`) and lookup (`lookups`)."""
 
     def __init__(self, **kw: Any) -> None:
@@ -77,6 +78,9 @@ class Unreadable(SimBroker):
         self.lookup_raise: Exception | None = None
         self.lookup_gate: tuple[asyncio.Event, asyncio.Event] | None = None
         self.read_gate: tuple[asyncio.Event, asyncio.Event] | None = None
+        self.rules_gate: tuple[asyncio.Event, asyncio.Event] | None = None
+        self.rules_gate_next = False
+        self._rules_armed = False
         self.reads: list[str] = []
         self.fill_reads: list[str] = []
         self.lookups: list[str] = []
@@ -92,7 +96,10 @@ class Unreadable(SimBroker):
             raise step
         if order_id in self.bad_reads:
             raise malformed(f"GET /orders/{order_id}")
-        return await super().get_order(order_id)
+        status = await super().get_order(order_id)
+        if self.rules_gate_next:
+            self.rules_gate_next, self._rules_armed = False, True
+        return status
 
     async def order_fills(
         self, order_id: str, *, since: datetime | None = None, filled_qty: D | None = None
@@ -107,6 +114,11 @@ class Unreadable(SimBroker):
     async def asset_rules(self, symbol: str) -> AssetRules:
         if self.bad_rules:
             raise malformed(f"GET /assets/{symbol}")
+        if self._rules_armed and self.rules_gate is not None:
+            self._rules_armed = False
+            started, go = self.rules_gate
+            started.set()
+            await go.wait()
         return await super().asset_rules(symbol)
 
     async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrderView | None:
@@ -1180,6 +1192,63 @@ async def test_a_superseded_lookup_outcome_is_not_the_later_reason(r: Rig) -> No
     """The superseded pass's lookup met an unmapped status: its outcome is not remembered, so a
     pass at the bound that could not look up falls back to `lookup_failed`."""
     row, _ = await superseded_unknown_at_0(r, "lookup")
+    assert r.engine._last_outcome == {}
+    assert tr.actions(await not_found_without_budget(r, 2)) == [(row, "start_clock", None)]
+    assert tr.actions(await not_found_without_budget(r, 82)) == [(row, "incident", "lookup_failed")]
+
+
+@pytest.mark.parametrize("stamp_first", [True, False])
+async def test_unmapped_status_inside_the_newer_reads_rules_read_is_cleared_at_its_stamp(
+    r: Rig, stamp_first: bool
+) -> None:
+    """The older sync read returns an unmapped status after a `check()` decoded the row's
+    status but before it stamped its full read (it still awaits the asset rules): the guard
+    sees no stamp yet and remembers it, and the stamp clears it again. The pass's clock start
+    is dropped when the stamp comes first and stands when the ledger wrote it first (fail
+    closed); either way later malformed reads end `unreadable_order`."""
+    row, oid = await tr.acked_entry(r)
+    a_started, a_go = asyncio.Event(), asyncio.Event()
+    sim(r).read_gate = (a_started, a_go)
+    r.clock.now, r.mono.t = NOW, 0
+    sync = asyncio.create_task(r.engine.sync_orders())
+    await asyncio.wait_for(a_started.wait(), 1.0)
+    sim(r).read_gate = None
+    b_started, b_go = asyncio.Event(), asyncio.Event()
+    sim(r).rules_gate, sim(r).rules_gate_next = (b_started, b_go), True
+    check = asyncio.create_task(r.entry(ETH))
+    await asyncio.wait_for(b_started.wait(), 1.0)  # decoded, in its asset rules read
+    assert r.engine._status_unknown == set()
+    sim(r).read_steps = [UnknownOrderStatus("held", "rid-1")]
+    with capture_logs() as logs:
+        a_go.set()
+        decided = await asyncio.wait_for(sync, 1.0)
+        assert r.engine._status_unknown == {row}  # no stamp yet: remembered
+        if stamp_first:
+            b_go.set()
+            await asyncio.wait_for(check, 1.0)
+            await r.ledger.apply_all(decided)
+        else:
+            await r.ledger.apply_all(decided)
+            b_go.set()
+            await asyncio.wait_for(check, 1.0)
+    assert superseded(logs) == ([(row, "start_clock")] if stamp_first else [])
+    assert r.engine._status_unknown == set()
+    since = (await tr.order(r.sessions, row)).resolve_since
+    assert since == (None if stamp_first else NOW)
+    sim(r).bad_reads.add(oid)
+    start = 2 if stamp_first else 0
+    assert tr.actions(await at(r, 2)) == ([(row, "start_clock", None)] if stamp_first else [])
+    assert tr.actions(await at(r, start + 80)) == [(row, "incident", "unreadable_order")]
+    assert (await tr.order(r.sessions, row)).incident == "unreadable_order"
+
+
+async def test_a_full_read_drops_the_last_lookup_outcome(r: Rig) -> None:
+    """A pass's lookup outcome is forgotten once a later full read shows the row readable: a
+    pass at the bound that cannot look up ends `lookup_failed`, not the old outcome."""
+    row, oid = await unreadable_entry(r)  # its lookup finds the order
+    assert r.engine._last_outcome == {row: "lookup_inconsistent"}
+    sim(r).bad_reads.discard(oid)
+    await r.entry(ETH)  # a full read of the row, which stays `new`
     assert r.engine._last_outcome == {}
     assert tr.actions(await not_found_without_budget(r, 2)) == [(row, "start_clock", None)]
     assert tr.actions(await not_found_without_budget(r, 82)) == [(row, "incident", "lookup_failed")]

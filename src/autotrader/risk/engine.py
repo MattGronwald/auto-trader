@@ -93,7 +93,8 @@ A type (a) row (no broker id, e.g. the submit ack carried the unmapped status) i
 from its first lookup that meets the status, so a later failed lookup cannot downgrade it to
 `lookup_failed` (Fable review I1, 2026-11-23). `repair not-submitted` refuses an `unknown_status`
 row. A direct read whose status decodes clears the marker at once, even if its executions read
-then fails; a malformed status read does not (no status decoded).
+then fails, and a full read clears it again when it is stamped (superseded, below); a malformed
+status read does not (no status decoded).
 
 Unreadable order (WP 1.6d-1 spec 4.1): a `MalformedResponse` from a linked row's `get_order` or
 `order_fills` (the broker answered about this order and the answer cannot be used) makes it a
@@ -127,9 +128,12 @@ lock, inside the incident's build and the clock start's write (`read_seq` on the
 dropped decision logs `risk.decision_superseded` (`order_row`, `decision`), only when something
 was decided: the row stays in `failed` and the next pass decides it again. A superseded pass
 also remembers nothing for later passes: neither an unmapped status its direct read or lookup
-met (`_status_unknown`, checked when the read raises and after the lookup) nor its lookup
-outcome (`_last_outcome`), so evidence the newer full read cleared stays cleared; only
-`risk.order_status_unknown` still logs what the broker answered. A read that completes
+met (`_status_unknown`) nor its lookup outcome (`_last_outcome`). What it met after the newer
+read was stamped is not stored (checked when the read raises and after the lookup); what it
+stored before, also while the newer read awaited its rules or fills after decoding the status,
+the stamp clears, as it clears any earlier pass's lookup outcome. So evidence the newer full
+read cleared stays cleared; only `risk.order_status_unknown` still logs what the broker
+answered. A read that completes
 after that build started supersedes nothing: the incident or clock start stands (fail closed).
 Type (a) rows are never read, so never superseded. Not covered: a concurrent read that decodes
 the status and then fails on its fills clears `_status_unknown` (by design, above) without
@@ -422,13 +426,13 @@ class RiskEngine:
         self._visibility_allowance = timedelta(seconds=order_visibility_allowance_s)
         self._resolution_timeout = timedelta(seconds=order_resolution_timeout_s)
         # Last lookup outcome per candidate row, for the incident reason when a later pass
-        # cannot look it up (spent budget); a superseded pass stores none. Per process: after
-        # a restart the reason defaults.
+        # cannot look it up (spent budget); a superseded pass stores none and a full read of
+        # the row drops it. Per process: after a restart the reason defaults.
         self._last_outcome: dict[int, IncidentReason] = {}
-        # Rows whose direct read or client-id lookup raised `UnknownOrderStatus` (Codex P2-3,
-        # r2, r3; Fable I1), unless a newer full read superseded that read (spec 6.2 of WP
-        # 1.6d-2): kept until a direct read succeeds, a lookup links the row, or it leaves
-        # resolution. Per process, like _last_outcome.
+        # Rows whose direct read or client-id lookup raised `UnknownOrderStatus`, unless a newer
+        # full read superseded that read (spec 6.2 of WP 1.6d-2): kept until a direct read
+        # decodes the status (again when its full read is stamped), a lookup links the row, or
+        # it leaves resolution. Per process, like _last_outcome.
         self._status_unknown: set[int] = set()
         # `risk.order_sync_failed` rate limit (spec 4.1, plan call 8): the exception types
         # already logged per row and the monotonic time of each row's last line; pruned to
@@ -1065,7 +1069,7 @@ class RiskEngine:
                 )
             except UnknownOrderStatus as e:  # found, but in a state we do not map
                 log.warning("risk.order_status_unknown", order_row=row.id, status=e.status)
-                outcome = "unknown_status"  # remembered like a direct read (Fable I1), below
+                outcome = "unknown_status"  # remembered like a direct read, below
             except Exception:  # "don't know", never a zero match
                 log.warning("risk.order_lookup_failed", order_row=row.id, exc_info=True)
                 outcome = "lookup_failed"
@@ -1157,7 +1161,9 @@ class RiskEngine:
         evidence follows the read stage). An asset rules failure is never `MalformedResponse`
         here: it says nothing about this order, so it never makes the row a candidate. A read
         that returns stamps the row as a full read (`ReadSequence.full_read`, WP 1.6d-2 spec
-        6.2), except a `fills_override` status passed on without its fills."""
+        6.2), except a `fills_override` status passed on without its fills; with `track` the
+        stamp also clears the unmapped-status evidence again and the row's last lookup outcome
+        (`_last_outcome`), in the same step."""
         status = await self._within(deadline, partial(self._broker.get_order, broker_id))
         if track:
             self._status_unknown.discard(row.id)
@@ -1185,6 +1191,12 @@ class RiskEngine:
                 log.warning("risk.override_fills_unread", order_row=row.id, error=type(e).__name__)
                 full = False  # a status without fills is no full read
         if full:
+            # One synchronous step with the stamp: an older read or lookup that met an unmapped
+            # status while this read awaited its rules or fills saw no stamp yet and remembered
+            # it; the row was readable, so neither that nor an older lookup outcome stands.
+            if track:
+                self._status_unknown.discard(row.id)
+                self._last_outcome.pop(row.id, None)
             self._reads.full_read(row.id)
         return OrderUpdate(
             order_row_id=row.id,

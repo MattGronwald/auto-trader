@@ -663,7 +663,8 @@ unsettled. A (b) clock start or incident is dropped, with `risk.decision_superse
 read it was decided from started (checked when the pass decides and again under the bus lock
 right before the write); the row stays in resolution and the next pass decides again. Such a
 pass also keeps none of its evidence: an unmapped status its read or lookup met, or its lookup
-outcome, is not remembered (the `risk.order_status_unknown` line still shows it).
+outcome, is not remembered (a full read clears both; the `risk.order_status_unknown` line
+still shows the status).
 No action is needed. A read that completes after the write does not undo it. While a (b) row is within its bound, entries fail closed on all symbols; afterwards
 the incident itself blocks only its own symbol, like an (a) incident. That holds only while the
 core keeps running: after a restart (and every repair needs one, the core must be stopped) the
